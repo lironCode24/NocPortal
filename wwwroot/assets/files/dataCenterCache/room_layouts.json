@@ -1,0 +1,83 @@
+{
+  "rooms": [
+    {
+      "id": "a4b949e80286477a9a1c6505f43aed37",
+      "siteName": "\u05E0\u05EA\u05E0\u05D9\u05D4",
+      "orientation": "portrait",
+      "defaultUSize": 52,
+      "racksPerRow": 4,
+      "rows": [
+        {
+          "id": "a131b3f1a50841d5b8cf0a94db52ecb4",
+          "roomId": "a4b949e80286477a9a1c6505f43aed37",
+          "index": 1,
+          "racks": [
+            {
+              "id": "dbcd57af0492408485ffa0f8c8101397",
+              "rowId": "a131b3f1a50841d5b8cf0a94db52ecb4",
+              "positionIndex": 1,
+              "uSize": 52,
+              "label": "A1"
+            },
+            {
+              "id": "e11e5ad6eeb84246bb2dbe54cb27c2f0",
+              "rowId": "a131b3f1a50841d5b8cf0a94db52ecb4",
+              "positionIndex": 2,
+              "uSize": 52,
+              "label": "A2"
+            },
+            {
+              "id": "f5427fe644f042b685d34b0a055e80b2",
+              "rowId": "a131b3f1a50841d5b8cf0a94db52ecb4",
+              "positionIndex": 3,
+              "uSize": 52,
+              "label": "A3"
+            },
+            {
+              "id": "eeccb9a916924fc3aa2d87a9c93fa181",
+              "rowId": "a131b3f1a50841d5b8cf0a94db52ecb4",
+              "positionIndex": 4,
+              "uSize": 52,
+              "label": "A4"
+            }
+          ]
+        },
+        {
+          "id": "48eca309e871429bb09f4023b918ff82",
+          "roomId": "a4b949e80286477a9a1c6505f43aed37",
+          "index": 2,
+          "racks": [
+            {
+              "id": "4569c150a37c4ab5b023a8355871cc9d",
+              "rowId": "48eca309e871429bb09f4023b918ff82",
+              "positionIndex": 1,
+              "uSize": 52,
+              "label": "B1"
+            },
+            {
+              "id": "18cd28e5b1b14c3baccf52c6dad53347",
+              "rowId": "48eca309e871429bb09f4023b918ff82",
+              "positionIndex": 2,
+              "uSize": 52,
+              "label": "B2"
+            },
+            {
+              "id": "3a84cd33067844f6a028da7b68c289c1",
+              "rowId": "48eca309e871429bb09f4023b918ff82",
+              "positionIndex": 3,
+              "uSize": 52,
+              "label": "B3"
+            },
+            {
+              "id": "d19457d8c64843dd9bb1ffea4b052d93",
+              "rowId": "48eca309e871429bb09f4023b918ff82",
+              "positionIndex": 4,
+              "uSize": 52,
+              "label": "B4"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -628,6 +628,10 @@ class DataCenterManager {
         // Add event listeners to buttons
         this.setupEventListeners();
 
+        if (typeof this.initRoomLayouts === 'function') {
+            this.initRoomLayouts();
+        }
+
         // Check for changes in source files
         this.updateRefreshButton();
 
@@ -717,6 +721,456 @@ class DataCenterManager {
     }
 
     /**
+     * טעינת אינדיקטורי תיעוד לכל הארונות הנראים במפה
+     * נקרא אחרי שהמפה נטענת
+     * @param {string} dataCenterType - סוג חדר השרתים
+     */
+    async loadAllRacksDocumentationIndicators(dataCenterType) {
+        try {
+            // ── שלב 1: קבל את כל מזהי הארונות הנראים במפה ──
+            const rackElements = document.querySelectorAll(
+                '#dataCenterContainer .room.clickable, ' +
+                '#dataCenterContainer .rack.clickable'
+            );
+
+            if (rackElements.length === 0) return;
+
+            // ── ניקוי כל הסימונים הקיימים לפני עדכון ──
+            rackElements.forEach(el => {
+                el.removeAttribute('data-doc-level');
+                el.classList.remove('has-documentation');
+                el.style.removeProperty('--rack-doc-bg');
+                el.style.removeProperty('--rack-doc-border');
+                el.querySelector('.rack-doc-badge')?.remove();
+            });
+
+            // ── שלב 2: שלוף נתוני תיעוד לכל הארונות מהשרת בקריאה אחת ──
+            let allConnPositions  = {}; // rackId → Set<number>
+            let allPowerPositions = {}; // rackId → Set<number>
+
+            const rackIds = Array.from(rackElements)
+                .map(el => el.getAttribute('data-rack-id'))
+                .filter(id => !!id);
+
+            // ── שלוף במקביל - קריאה לכל ארון ──
+            // נגביל ל-10 קריאות מקביליות כדי לא להעמיס
+            const BATCH_SIZE = 10;
+
+            for (let i = 0; i < rackIds.length; i += BATCH_SIZE) {
+                const batch = rackIds.slice(i, i + BATCH_SIZE);
+                await Promise.allSettled(
+                    batch.map(async rackId => {
+                        try {
+                            const [connRes, powerRes] = await Promise.all([
+                                fetch(
+                                    `/DataCenter/GetEquipmentWithConnections` +
+                                    `?rackId=${encodeURIComponent(rackId)}` +
+                                    `&dataCenterType=${dataCenterType}`
+                                ),
+                                fetch(
+                                    `/DataCenter/GetEquipmentWithPowerFeeds` +
+                                    `?rackId=${encodeURIComponent(rackId)}` +
+                                    `&dataCenterType=${dataCenterType}`
+                                )
+                            ]);
+
+                        if (connRes.ok) {
+                            const connData = await connRes.json();
+                            if (connData.success && connData.positions?.length) {
+                                // סנן רק מיקומים חיוביים ותקינים
+                                const validPositions = connData.positions.filter(
+                                    p => p !== null && p !== undefined && p > 0
+                                );
+                                if (validPositions.length > 0) {
+                                    allConnPositions[rackId] = new Set(validPositions);
+                                }
+                            }
+                        }
+
+                        if (powerRes.ok) {
+                            const powerData = await powerRes.json();
+                            if (powerData.success && powerData.positions?.length) {
+                                // סנן רק מיקומים חיוביים ותקינים
+                                const validPositions = powerData.positions.filter(
+                                    p => p !== null && p !== undefined && p > 0
+                                );
+                                if (validPositions.length > 0) {
+                                    allPowerPositions[rackId] = new Set(validPositions);
+                                }
+                            }
+                        }               
+                        } catch (err) {
+                            // דלג על ארון שנכשל - לא קריטי
+                            console.warn(
+                                `[DocIndicators] Failed for rack ${rackId}:`,
+                                err.message
+                            );
+                        }
+                    })
+                );
+            }
+
+            // ── שלב 3: עדכן את כל הארונות במפה ──
+            rackIds.forEach(rackId => {
+                const connPositions  = allConnPositions[rackId]  || new Set();
+                const powerPositions = allPowerPositions[rackId] || new Set();
+                // עדכן רק אם יש תיעוד
+                if (connPositions.size > 0 || powerPositions.size > 0) {
+                    this._updateRackIndicatorColor(
+                        rackId, connPositions, powerPositions
+                    );
+                }
+                // אם אין תיעוד - ודא שהארון נקי
+                else {
+                    const rackEl = document.querySelector(
+                        `.room[data-rack-id="${CSS.escape(rackId)}"],` +
+                        `.rack[data-rack-id="${CSS.escape(rackId)}"]`
+                    );
+                    if (rackEl) {
+                        rackEl.removeAttribute('data-doc-level');
+                        rackEl.classList.remove('has-documentation');
+                        rackEl.style.removeProperty('--rack-doc-bg');
+                        rackEl.style.removeProperty('--rack-doc-border');
+                        rackEl.querySelector('.rack-doc-badge')?.remove();
+                    }
+                }
+            });
+
+            console.info(
+                `[DocIndicators] Updated ${rackIds.length} racks in ` +
+                `${dataCenterType}`
+            );
+
+            
+            // ── שלב 4: טעינת badges "הושלם" ──
+            try {
+                const statusRes = await fetch(
+                    `/DataCenter/GetAllCompletionStatuses` +
+                    `?dataCenterType=${dataCenterType}`
+                );
+
+                if (statusRes.ok) {
+                    const statusData = await statusRes.json();
+
+                    if (statusData.success &&
+                        Array.isArray(statusData.statuses)) {
+
+                        statusData.statuses.forEach(summary => {
+                            this._updateRackCompletionBadge(
+                                summary.rackId,
+                                {
+                                    connectionsCompleted:
+                                        summary.hasConnectionsCompleted,
+                                    powerFeedsCompleted:
+                                        summary.hasPowerFeedsCompleted
+                                }
+                            );
+                        });
+
+                        console.info(
+                            `[CompletionBadges] Applied to ` +
+                            `${statusData.statuses.length} racks`
+                        );
+                    }
+                }
+            } catch (err) {
+                console.warn(
+                    '[CompletionBadges] Could not load:', err.message);
+            }
+
+        } catch (error) {
+            // לא קריטי - אינדיקטורים הם פיצ'ר נוחות בלבד
+            console.warn('[DocIndicators] Could not load indicators:', error);
+        }
+    }
+
+    /**
+     * עדכון badge "הושלם" על הציוד הנוכחי בתצוגת הארון
+     * נקרא אחרי שמירת סטטוס הושלם
+     * @param {Object} status - { connectionsCompleted, powerFeedsCompleted }
+     * @private
+     */
+    _updateCurrentEquipmentBadge(status) {
+        if (!this.currentEquipment) return;
+
+        // מצא את הציוד הנוכחי בתצוגת הארון לפי מיקום
+        const equipmentItem = document.querySelector(
+            `#rackContainer .equipment-item` +
+            `[data-position="${this.currentEquipment.startPosition}"]`
+        );
+
+        if (!equipmentItem) return;
+
+        this._addEquipmentCompletionBadge(equipmentItem, status);
+    }
+
+    /**
+     * טעינת אינדיקטורי חיבורים לציוד בארון
+     * מסמן ציוד לפי סוג החיבורים: חשמל, רשת, או שניהם
+     * @param {string} rackId - מזהה הארון
+     */
+    async loadEquipmentConnectionsIndicators(rackId) {
+        try {
+            // ── שלב 1: שלוף ציוד עם חיבורים ──
+            const connResponse = await fetch(
+                `/DataCenter/GetEquipmentWithConnections` +
+                `?rackId=${encodeURIComponent(rackId)}` +
+                `&dataCenterType=${this.currentDataCenter}`
+            );
+
+            // ── שלב 2: שלוף ציוד עם חשמל ──
+            const powerResponse = await fetch(
+                `/DataCenter/GetEquipmentWithPowerFeeds` +
+                `?rackId=${encodeURIComponent(rackId)}` +
+                `&dataCenterType=${this.currentDataCenter}`
+            );
+
+            // מיפויים: position → bool
+            const connPositions  = new Set();
+            const powerPositions = new Set();
+
+            if (connResponse.ok) {
+                const connData = await connResponse.json();
+                if (connData.success && connData.positions?.length) {
+                    connData.positions
+                        .filter(p => p !== null && p !== undefined && p > 0)
+                        .forEach(p => connPositions.add(p));
+                }
+            }
+
+            if (powerResponse.ok) {
+                const powerData = await powerResponse.json();
+                if (powerData.success && powerData.positions?.length) {
+                    powerData.positions
+                        .filter(p => p !== null && p !== undefined && p > 0)
+                        .forEach(p => powerPositions.add(p));
+                }
+            }
+
+            if (connPositions.size === 0 && powerPositions.size === 0) return;
+
+            // ── שלב 3: עבור על פריטי הציוד ──
+            const equipmentItems = document.querySelectorAll(
+                '#rackContainer .equipment-item'
+            );
+
+            equipmentItems.forEach(item => {
+                const startPos = parseInt(
+                    item.getAttribute('data-position') || '0'
+                );
+                if (startPos <= 0) return;
+
+                const hasConn  = connPositions.has(startPos);
+                const hasPower = powerPositions.has(startPos);
+                if (hasConn || hasPower) {
+                    this._addConnectionIndicator(item, hasConn, hasPower);
+                }
+            });
+
+            // ── שלב 4: עדכן צבע הארון ──
+            this._updateRackIndicatorColor(
+                rackId, connPositions, powerPositions
+            );
+
+        } catch (error) {
+            console.warn('[Connections] Could not load indicators:', error);
+        }
+    }
+
+    /**
+     * הוספת אינדיקטור חיבורים לפריט ציוד
+     * @param {HTMLElement} item      - אלמנט הציוד
+     * @param {boolean}     hasConn  - יש חיבורי רשת
+     * @param {boolean}     hasPower - יש חיבורי חשמל
+     * @private
+     */
+    _addConnectionIndicator(item, hasConn = false, hasPower = false) {
+        // מניעת כפילות
+        if (item.querySelector('.connection-indicator')) return;
+
+        const indicator = document.createElement('span');
+        indicator.className = 'connection-indicator';
+
+        // ── קביעת צבע ותווית לפי שילוב ──
+        let color, title, ariaLabel;
+
+        if (hasConn && hasPower) {
+            // חיבורי רשת + חשמל → ירוק
+            color      = '#22c55e';
+            title      = 'לציוד זה מוגדרים חיבורי רשת והזנות חשמל';
+            ariaLabel  = 'יש חיבורי רשת וחשמל';
+            item.classList.add('has-connections', 'has-power', 'has-both');
+        } else if (hasConn) {
+            // חיבורי רשת בלבד → כחול
+            color      = '#3b82f6';
+            title      = 'לציוד זה מוגדרים חיבורי רשת';
+            ariaLabel  = 'יש חיבורי רשת';
+            item.classList.add('has-connections');
+        } else {
+            // חשמל בלבד → צהוב-כתום
+            color      = '#f59e0b';
+            title      = 'לציוד זה מוגדרות הזנות חשמל';
+            ariaLabel  = 'יש הזנות חשמל';
+            item.classList.add('has-power');
+        }
+
+        // ── עיצוב האינדיקטור ──
+        indicator.style.cssText = `
+            display: inline-block;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: ${color};
+            box-shadow: 0 0 3px ${color}88;
+            flex-shrink: 0;
+            margin-left: 3px;
+            vertical-align: middle;
+        `;
+        indicator.title        = title;
+        indicator.setAttribute('aria-label', ariaLabel);
+
+        const info = item.querySelector('.equipment-info');
+        if (info) {
+            info.insertBefore(indicator, info.firstChild);
+        } else {
+            item.appendChild(indicator);
+        }
+    }
+
+    /**
+     * עדכון צבע הארון במפה לפי כמות הציודים עם תיעוד
+     * סקאלה עדינה: ללא → אפור בהיר, חלקי → אפור-כחלחל, הכל → אפור-ירקרק
+     * @param {string}  rackId         - מזהה הארון
+     * @param {Set}     connPositions  - מיקומים עם חיבורי רשת
+     * @param {Set}     powerPositions - מיקומים עם חשמל
+     * @private
+     */
+    _updateRackIndicatorColor(rackId, connPositions, powerPositions) {
+        // ── הגנה: וודא שמקבלים Set תקין ──
+        const safeConn  = (connPositions  instanceof Set) ? connPositions  : new Set();
+        const safePower = (powerPositions instanceof Set) ? powerPositions : new Set();
+
+        const connCount = safeConn.size;
+        const powCount  = safePower.size;
+
+        const rackEl = document.querySelector(
+            `.room[data-rack-id="${CSS.escape(rackId)}"],` +
+            `.rack[data-rack-id="${CSS.escape(rackId)}"]`
+        );
+        if (!rackEl) return;
+
+        // ── אין תיעוד כלל ──
+        if (connCount === 0 && powCount === 0) {
+            rackEl.removeAttribute('data-doc-level');
+            rackEl.classList.remove('has-documentation');
+            rackEl.style.removeProperty('--rack-doc-bg');
+            rackEl.style.removeProperty('--rack-doc-border');
+            rackEl.querySelector('.rack-doc-badge')?.remove();
+            return;
+        }
+
+        const rackData       = this.racksData[this.currentDataCenter]?.[rackId] || [];
+        const totalEquipment = rackData.length;
+        if (totalEquipment === 0) {
+            const badgeColor = (connCount > 0 && powCount > 0) ? '#22c55e'
+                            : connCount > 0 ? '#3b82f6'
+                            : '#f59e0b';
+            rackEl.classList.add('has-documentation');
+            rackEl.setAttribute('data-doc-level', 'partial');
+            this._addRackDocBadge(rackEl, badgeColor, connCount + powCount, 0);
+            return;
+        }
+
+        const docCount     = new Set([...safeConn, ...safePower]).size;
+        const allHaveConn  = connCount >= totalEquipment;
+        const allHavePower = powCount  >= totalEquipment;
+
+        let bgColor, borderColor, titleSuffix, badgeColor;
+
+        if (allHaveConn && allHavePower) {
+            bgColor     = 'rgba(90, 223, 156, 0.3)';
+            borderColor = 'rgba(22, 163, 74, 0.3)';
+            badgeColor  = '#22c55e';
+            titleSuffix = `תיעוד מלא - רשת וחשמל (${totalEquipment}/${totalEquipment})`;
+            rackEl.setAttribute('data-doc-level', 'full-both');
+
+        } else if (allHaveConn) {
+            bgColor     = 'rgba(150, 193, 247, 0.3)';
+            borderColor = 'rgba(37, 99, 235, 0.3)';
+            badgeColor  = '#3b82f6';
+            titleSuffix = `כל הציודים מחוברים לרשת (${connCount}/${totalEquipment})`;
+            rackEl.setAttribute('data-doc-level', 'full-conn');
+
+        } else if (allHavePower) {
+            bgColor     = 'rgba(234, 179, 8, 0.2)';
+            borderColor = 'rgba(202, 138, 4, 0.5)';
+            badgeColor  = '#eab308';
+            titleSuffix = `כל הציודים מחוברים לחשמל (${powCount}/${totalEquipment})`;
+            rackEl.setAttribute('data-doc-level', 'full-power');
+
+        } else {
+            bgColor     = 'rgba(99, 102, 241, 0.06)';
+            borderColor = 'rgba(99, 102, 241, 0.15)';
+            badgeColor  = (connCount > 0 && powCount > 0) ? '#22c55e'
+                        : connCount > 0 ? '#3b82f6'
+                        : '#f59e0b';
+            titleSuffix = `תיעוד חלקי | רשת: ${connCount} | חשמל: ${powCount} | סה"כ: ${totalEquipment}`;
+            rackEl.setAttribute('data-doc-level', 'partial');
+        }
+
+        rackEl.style.setProperty('--rack-doc-bg',     bgColor);
+        rackEl.style.setProperty('--rack-doc-border', borderColor);
+        rackEl.classList.add('has-documentation');
+
+        const cleanTitle = (rackEl.getAttribute('title') || rackId).replace(/\s*\|.*$/, '');
+        rackEl.setAttribute('title', `${cleanTitle} | ${titleSuffix}`);
+
+        this._addRackDocBadge(rackEl, badgeColor, docCount, totalEquipment);
+    }
+
+    /**
+     * הוספת badge קטן לפינת הארון במפה
+     * @param {HTMLElement} rackEl    - אלמנט הארון
+     * @param {string}      color     - צבע הנקודה
+     * @param {number}      docCount  - כמות מתועדים
+     * @param {number}      total     - סה"כ ציוד
+     * @private
+     */
+    _addRackDocBadge(rackEl, color, docCount, total) {
+        // הסרת badge ישן
+        rackEl.querySelector('.rack-doc-badge')?.remove();
+
+        // וודא שהarack יכול להכיל אלמנט מוחלט
+        const currentPosition = getComputedStyle(rackEl).position;
+        if (currentPosition === 'static') {
+            rackEl.style.position = 'relative';
+        }
+
+        const badge = document.createElement('span');
+        badge.className = 'rack-doc-badge';
+
+        badge.style.cssText = `
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 4px;
+        height: 4px;
+        min-width: 2px;
+        min-height: 2px;
+        padding: 0;
+        margin: 0;
+        border: 0;
+        border-radius: 50%;
+        background: ${color};
+        pointer-events: none;
+        z-index: 2;
+        `;
+        badge.title = `${docCount} מתוך ${total} פריטים מתועדים`;
+
+        rackEl.appendChild(badge);
+    }
+
+    /**
  * הוספת אירועי לחיצה על פריטי ציוד
  */
     setupEquipmentEventListeners() {
@@ -749,22 +1203,101 @@ class DataCenterManager {
     <div id="equipmentConnectionsModal" class="modal-overlay">
         <div class="modal-content equipment-connections-modal">
             <div class="modal-header">
-                <h3><i class="fas fa-network-wired"></i> <span id="equipmentConnectionsTitle">חיבורי ציוד</span></h3>
-                <button class="modal-close" onclick="dataCenterManager.closeEquipmentConnectionsModal()">
+                <h3><i class="fas fa-network-wired"></i> 
+                    <span id="equipmentConnectionsTitle">חיבורי ציוד</span>
+                </h3>
+                <button class="modal-close" 
+                        onclick="dataCenterManager.closeEquipmentConnectionsModal()">
                     <i class="fas fa-times"></i>
                 </button>
             </div>
             <div class="modal-body">
-                <div class="connections-upload-container" style="display:none;">
-                    <div class="file-upload-wrapper">
-                        <label class="btn-primary" for="connectionsFileInput" class="file-upload-label">
-                            <i class="fas fa-upload"></i> העלה קובץ חיבורים (Excel/CSV)
-                        </label>
-                        <input type="file" id="connectionsFileInput" accept=".xlsx,.xls,.csv" style="display:none;"
-                               onchange="dataCenterManager.handleConnectionsFileUpload(event)">
+
+                <!-- ===== POWER FEEDS SECTION ===== -->
+                <div id="powerFeedsSection" style="margin-bottom:16px;">
+                    <div style="
+                        display:flex;
+                        align-items:center;
+                        justify-content:space-between;
+                        margin-bottom:8px;
+                    ">
+                       <h4 style="margin:0; font-size:0.95rem;">
+                            <i class="fas fa-bolt" style="color:#f59e0b;"></i>
+                            הזנות חשמל
+                        </h4>
+                        <button id="markPowerFeedsCompleteBtn"
+                                class="btn-complete not-completed"
+                                onclick="dataCenterManager.toggleCompletionStatus('powerfeeds')"
+                                title="סמן את כל טבלת הזנות החשמל כהושלמה">
+                            <i class="fas fa-bolt" style="color:#f59e0b;"></i>
+                            סמן חשמל כהושלם
+                        </button>
+                        <div style="display:flex; gap:8px; align-items:center;">
+                            <button id="addPowerFeedBtn"
+                                    class="btn-add-connection"
+                                    onclick="dataCenterManager.addPowerFeedRow()">
+                                <i class="fas fa-plus"></i> הוסף הזנה
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="connections-table-container power-table-container">
+                        <table id="powerFeedsTable" 
+                            class="connections-table">
+                            <thead>
+                                <tr>
+                                    <th>סוג שקע</th>
+                                    <th>מתח (V)</th>
+                                    <th>זרם</th>
+                                    <th>צריכה</th>
+                                    <th>PDU</th>
+                                    <th>הערות</th>
+                                    <th class="actions-column pf-actions-column" 
+                                        style="display:none;">פעולות</th>
+                                </tr>
+                            </thead>
+                            <tbody id="powerFeedsTableBody">
+                            </tbody>
+                        </table>
                     </div>
                 </div>
-                
+
+                <hr style="border:none; border-top:1px solid #dee2e6; 
+                        margin:12px 0;">
+
+                <div style="display:flex; align-items:center;
+                            justify-content:space-between; margin-bottom:8px;">
+                    <h4 style="margin:0; font-size:0.95rem;">
+                        <i class="fas fa-plug" style="color:#3b82f6;"></i>
+                        חיבורים
+                    </h4>
+                    <button id="markConnectionsCompleteBtn"
+                            class="btn-complete not-completed"
+                            onclick="dataCenterManager.toggleCompletionStatus('connections')"
+                            title="סמן את כל טבלת החיבורים כהושלמה">
+                        <i class="fas fa-plug" style="color:#3b82f6;"></i>
+                        סמן חיבורים כהושלם
+                    </button>
+                </div>
+
+                <!-- ===== CONNECTIONS SECTION ===== -->
+                <div class="connections-upload-container" style="display:none;">
+                    <div class="file-upload-wrapper">
+                        <label class="btn-primary" 
+                            for="connectionsFileInput" 
+                            class="file-upload-label">
+                            <i class="fas fa-upload"></i> 
+                            העלה קובץ חיבורים (Excel/CSV)
+                        </label>
+                        <input type="file" 
+                            id="connectionsFileInput" 
+                            accept=".xlsx,.xls,.csv" 
+                            style="display:none;"
+                            onchange="dataCenterManager
+                                .handleConnectionsFileUpload(event)">
+                    </div>
+                </div>
+
                 <div class="connections-table-container">
                     <table id="connectionsTable" class="connections-table">
                         <thead>
@@ -774,32 +1307,49 @@ class DataCenterManager {
                                 <th>מהירות</th>
                                 <th>מחובר אל</th>
                                 <th>תיאור</th>
-                                <th class="actions-column" style="display:none;">פעולות</th>
+                                <th class="actions-column" 
+                                    style="display:none;">פעולות</th>
                             </tr>
                         </thead>
                         <tbody id="connectionsTableBody">
-                            <!-- כאן יתווספו שורות החיבורים -->
                         </tbody>
                     </table>
-                    
-                    <div class="add-connection-container" style="display:none;">
-                        <button class="btn-add-connection" onclick="dataCenterManager.addNewConnectionRow()">
-                            <i class="fas fa-plus"></i> הוסף חיבור חדש
-                        </button>
-                    </div>
                 </div>
             </div>
+
             <div class="modal-footer">
-                <button id="editConnectionsBtn" class="btn-primary" onclick="dataCenterManager.switchToEditMode()">
-                    <i class="fas fa-edit"></i> ערוך חיבורים
+                <button id="editConnectionsBtn" 
+                        class="btn-primary" 
+                        onclick="dataCenterManager.switchToEditMode()">
+                    <i class="fas fa-edit"></i> ערוך
                 </button>
-                <button id="saveConnectionsBtn" class="btn-primary" style="display:none;" onclick="dataCenterManager.saveEquipmentConnections()">
-                    <i class="fas fa-save"></i> שמור חיבורים
+                <button id="saveConnectionsBtn" 
+                        class="btn-primary" 
+                        style="display:none;" 
+                        onclick="dataCenterManager.saveEquipmentConnections()">
+                    <i class="fas fa-save"></i> שמור
                 </button>
-                <button id="cancelEditBtn" class="btn-cancel" style="display:none;" onclick="dataCenterManager.cancelEdit()">
+                <button id="cancelEditBtn" 
+                        class="btn-cancel" 
+                        style="display:none;" 
+                        onclick="dataCenterManager.cancelEdit()">
                     <i class="fas fa-times"></i> בטל עריכה
                 </button>
-                <button id="closeConnectionsBtn" class="btn-cancel" onclick="dataCenterManager.closeEquipmentConnectionsModal()">
+                <button id="exportConnectionsBtn"
+                        class="btn-primary"
+                        onclick="dataCenterManager.exportConnectionsToPrint()">
+                    <i class="fas fa-print"></i> הדפס
+                </button>
+                <button id="exportConnectionsExcelBtn"
+                        class="btn-primary"
+                        style="background:#1d6f42; border-color:#1d6f42;"
+                        onclick="dataCenterManager.exportConnectionsToExcel()">
+                    <i class="fas fa-file-excel"></i> ייצא לאקסל
+                </button>
+                <button id="closeConnectionsBtn" 
+                        class="btn-cancel" 
+                        onclick="dataCenterManager
+                            .closeEquipmentConnectionsModal()">
                     <i class="fas fa-times"></i> סגור
                 </button>
             </div>
@@ -807,6 +1357,687 @@ class DataCenterManager {
     </div>`;
 
         document.body.insertAdjacentHTML('beforeend', modalHTML);
+    }
+
+    /**
+     * ייצוא חיבורים והזנות חשמל לקובץ אקסל
+     */
+    async exportConnectionsToExcel() {
+        if (!this.currentEquipment) {
+            this._notify('לא נבחר ציוד', 'error');
+            return;
+        }
+
+        // ── איסוף נתוני חיבורים ──
+        const connections = [];
+
+        document.querySelectorAll('#connectionsTableBody tr.view-mode-row')
+            .forEach(row => {
+                const cells = row.querySelectorAll('td.view-mode-cell');
+
+                if (cells.length >= 5) {
+
+                const connectedText = cells[3]?.textContent || '';
+
+                const equipmentName =
+                    connectedText.match(/שם ציוד:\s*([\s\S]*?)\s*ארון:/)?.[1]?.trim() || '';
+
+                const rackId =
+                    connectedText.match(/ארון:\s*([\s\S]*?)\s*מיקום U:/)?.[1]?.trim() || '';
+
+                const position =
+                    connectedText.match(/מיקום U:\s*([\s\S]*?)\s*פורט:/)?.[1]?.trim() || '';
+
+                const targetPort =
+                    connectedText.match(/פורט:\s*([\s\S]*?)$/)?.[1]?.trim() || '';
+
+                connections.push({
+                    port: cells[0]?.textContent.trim() || '',
+                    type: cells[1]?.textContent.trim() || '',
+                    speed: cells[2]?.textContent.trim() || '',
+                    equipmentName,
+                    rackId,
+                    position,
+                    targetPort,
+                    description: cells[4]?.textContent.trim() || ''
+                });
+                }
+            });
+
+        // ── איסוף הזנות חשמל ──
+        const feeds = [];
+
+        document.querySelectorAll(
+            '#powerFeedsTableBody tr.pf-view-mode-row'
+        ).forEach(row => {
+
+            const cells = row.querySelectorAll('td.pf-view-mode-cell');
+
+            if (cells.length >= 6) {
+                feeds.push({
+                    socketType: cells[0]?.textContent.trim() || '',
+                    voltage: cells[1]?.textContent.trim() || '',
+                    current: cells[2]?.textContent.trim() || '',
+                    consumption: cells[3]?.textContent.trim() || '',
+                    pdu: cells[4]?.textContent.trim() || '',
+                    notes: cells[5]?.textContent.trim() || ''
+                });
+            }
+        });
+
+        if (connections.length === 0 && feeds.length === 0) {
+            this._notify('אין נתונים לייצוא', 'info');
+            return;
+        }
+
+        this.showGlobalLoader('מכין קובץ אקסל...');
+
+        try {
+
+            await this._loadScriptIfNeeded(
+                '/lib/xlsx/exceljs.min.js',
+                () => typeof ExcelJS !== 'undefined'
+            );
+
+            await this._loadScriptIfNeeded(
+                '/lib/xlsx/FileSaver.min.js',
+                () => typeof saveAs !== 'undefined'
+            );
+
+            const workbook = new ExcelJS.Workbook();
+
+            const siteName =
+                this.currentDataCenter === 'PT'
+                    ? 'פתח תקווה'
+                    : 'רמת גן';
+
+            const sheetName =
+                `${this.currentEquipment.name}`.substring(0, 31);
+
+            const ws = workbook.addWorksheet(sheetName);
+
+            // ─────────────────────────────────────
+            // כותרת ראשית
+            // ─────────────────────────────────────
+
+            ws.mergeCells('A1:H1');
+
+            const titleCell = ws.getCell('A1');
+
+            titleCell.value =
+                `תיעוד ציוד: ${this.currentEquipment.name}`;
+
+            titleCell.font = {
+                bold: true,
+                size: 14,
+                color: { argb: 'FF1d4ed8' }
+            };
+
+            titleCell.alignment = {
+                horizontal: 'center'
+            };
+
+            // ─────────────────────────────────────
+            // פרטי ציוד
+            // ─────────────────────────────────────
+
+            // ארון
+            ws.mergeCells('A2:B2');
+            ws.getCell('A2').value =
+                `ארון: ${this.currentEquipment.rackId}`;
+
+            // מיקום
+            ws.mergeCells('C2:D2');
+            ws.getCell('C2').value =
+                `מיקום: U${this.currentEquipment.startPosition}`;
+
+
+            // אתר
+            ws.mergeCells('E2:F2');
+            ws.getCell('E2').value =
+                `אתר: ${siteName}`;
+            // עיצוב
+            ['A2', 'C2', 'E2'].forEach(cellRef => {
+                const cell = ws.getCell(cellRef);
+
+                cell.alignment = {
+                    horizontal: 'center',
+                    vertical: 'middle'
+                };
+            });
+
+            ws.getRow(2).font = {
+                italic: true,
+                color: { argb: 'FF555555' }
+            };
+
+            let currentRow = 4;
+
+            // ─────────────────────────────────────
+            // הזנות חשמל
+            // ─────────────────────────────────────
+
+            if (feeds.length > 0) {
+
+                ws.mergeCells(`A${currentRow}:F${currentRow}`);
+
+                const pfHeader = ws.getCell(`A${currentRow}`);
+
+                pfHeader.value = '⚡ הזנות חשמל';
+
+                pfHeader.font = {
+                    bold: true,
+                    size: 12,
+                    color: { argb: 'FFb45309' }
+                };
+
+                pfHeader.fill = {
+                    type: 'pattern',
+                    pattern: 'solid',
+                    fgColor: { argb: 'FFFFF7ED' }
+                };
+
+                pfHeader.alignment = {
+                    horizontal: 'center',
+                    vertical: 'middle'
+                };
+
+                currentRow++;
+
+                const pfCols = [
+                    'סוג שקע',
+                    'מתח',
+                    'זרם',
+                    'צריכה',
+                    'PDU',
+                    'הערות'
+                ];
+
+                pfCols.forEach((col, i) => {
+
+                    const cell = ws.getCell(currentRow, i + 1);
+
+                    cell.value = col;
+
+                    cell.font = {
+                        bold: true,
+                        color: { argb: 'FFFFFFFF' }
+                    };
+
+                    cell.fill = {
+                        type: 'pattern',
+                        pattern: 'solid',
+                        fgColor: { argb: 'FFb45309' }
+                    };
+
+                    cell.alignment = {
+                        horizontal: 'center'
+                    };
+                });
+
+                currentRow++;
+
+                feeds.forEach((f, idx) => {
+
+                    const rowData = [
+                        f.socketType,
+                        f.voltage,
+                        f.current,
+                        f.consumption,
+                        f.pdu,
+                        f.notes
+                    ];
+
+                    rowData.forEach((val, i) => {
+
+                        const cell = ws.getCell(currentRow, i + 1);
+
+                        cell.value = val;
+
+                        cell.fill = {
+                            type: 'pattern',
+                            pattern: 'solid',
+                            fgColor: {
+                                argb: idx % 2 === 0
+                                    ? 'FFFFF7ED'
+                                    : 'FFFEF3C7'
+                            }
+                        };
+
+                        cell.alignment = {
+                            horizontal: 'center'
+                        };
+                    });
+
+                    currentRow++;
+                });
+
+                currentRow += 2;
+            }
+
+            // ─────────────────────────────────────
+            // חיבורים
+            // ─────────────────────────────────────
+
+            if (connections.length > 0) {
+
+                ws.mergeCells(`A${currentRow}:H${currentRow}`);
+
+                const connHeader = ws.getCell(`A${currentRow}`);
+
+                connHeader.value = '🔌 חיבורים';
+
+                connHeader.font = {
+                    bold: true,
+                    size: 12,
+                    color: { argb: 'FF1d4ed8' }
+                };
+
+                connHeader.fill = {
+                    type: 'pattern',
+                    pattern: 'solid',
+                    fgColor: { argb: 'FFEFF6FF' }
+                };
+
+                connHeader.alignment = {
+                    horizontal: 'center',
+                    vertical: 'middle'
+                };
+
+                currentRow++;
+
+                const connCols = [
+                    'פורט',
+                    'סוג',
+                    'מהירות',
+                    'שם ציוד',
+                    'ארון',
+                    'מיקום',
+                    'פורט יעד',
+                    'תיאור'
+                ];
+
+                connCols.forEach((col, i) => {
+
+                    const cell = ws.getCell(currentRow, i + 1);
+
+                    cell.value = col;
+
+                    cell.font = {
+                        bold: true,
+                        color: { argb: 'FFFFFFFF' }
+                    };
+
+                    cell.fill = {
+                        type: 'pattern',
+                        pattern: 'solid',
+                        fgColor: { argb: 'FF1d4ed8' }
+                    };
+
+                    cell.alignment = {
+                        horizontal: 'center'
+                    };
+                });
+
+                currentRow++;
+
+                connections.forEach((c, idx) => {
+
+                    const rowData = [
+                        c.port,
+                        c.type,
+                        c.speed,
+                        c.equipmentName,
+                        c.rackId,
+                        c.position,
+                        c.targetPort,
+                        c.description
+                    ];
+
+                    rowData.forEach((val, i) => {
+
+                        const cell = ws.getCell(currentRow, i + 1);
+
+                        cell.value = val;
+
+                        cell.fill = {
+                            type: 'pattern',
+                            pattern: 'solid',
+                            fgColor: {
+                                argb: idx % 2 === 0
+                                    ? 'FFEFF6FF'
+                                    : 'FFDBEAFE'
+                            }
+                        };
+                    });
+
+                    currentRow++;
+                });
+            }
+
+            // ─────────────────────────────────────
+            // רוחב עמודות
+            // ─────────────────────────────────────
+
+            ws.columns = [
+                { width: 15 }, // פורט
+                { width: 15 }, // סוג
+                { width: 12 }, // מהירות
+                { width: 35 }, // שם ציוד
+                { width: 12 }, // ארון
+                { width: 12 }, // מיקום
+                { width: 15 }, // פורט יעד
+                { width: 30 }  // תיאור
+            ];
+
+            // ─────────────────────────────────────
+            // גבולות לתאים
+            // ─────────────────────────────────────
+
+            ws.eachRow((row, rIdx) => {
+
+                if (rIdx < 3) return;
+
+                row.eachCell(cell => {
+
+                    if (
+                        cell.value !== null &&
+                        cell.value !== undefined
+                    ) {
+                        cell.border = {
+                            top: { style: 'thin' },
+                            left: { style: 'thin' },
+                            bottom: { style: 'thin' },
+                            right: { style: 'thin' }
+                        };
+                    }
+                });
+            });
+
+            const fileName =
+                `חיבורים - ${this.currentEquipment.name} ` +
+                `(${this.currentEquipment.rackId}).xlsx`;
+
+            const buffer =
+                await workbook.xlsx.writeBuffer();
+
+            saveAs(new Blob([buffer]), fileName);
+
+            this.hideGlobalLoader();
+
+            this._notify(
+                'קובץ אקסל נוצר בהצלחה',
+                'success'
+            );
+
+        } catch (error) {
+
+            this.hideGlobalLoader();
+
+            console.error(
+                'Error exporting connections to Excel:',
+                error
+            );
+
+            this._notify(
+                `שגיאה ביצירת קובץ אקסל: ${error.message}`,
+                'error'
+            );
+        }
+    }
+
+    /**
+ * יצוא והדפסה של חיבורים והזנות חשמל
+ */
+    async exportConnectionsToPrint() {
+        if (!this.currentEquipment) {
+            this._notify('לא נבחר ציוד', 'error');
+            return;
+        }
+
+        // ── איסוף נתוני חיבורים מהטבלה (מצב צפייה) ──
+        const connections = [];
+        document.querySelectorAll('#connectionsTableBody tr.view-mode-row')
+            .forEach(row => {
+                const cells = row.querySelectorAll('td.view-mode-cell');
+                if (cells.length >= 5) {
+                    connections.push({
+                        port:        cells[0]?.textContent.trim() || '',
+                        type:        cells[1]?.textContent.trim() || '',
+                        speed:       cells[2]?.textContent.trim() || '',
+                        connectedTo: cells[3]?.textContent.trim() || '',
+                        description: cells[4]?.textContent.trim() || ''
+                    });
+                }
+            });
+
+        // ── איסוף הזנות חשמל ──
+        const feeds = [];
+        document.querySelectorAll(
+            '#powerFeedsTableBody tr.pf-view-mode-row').forEach(row => {
+            const cells = row.querySelectorAll('td.pf-view-mode-cell');
+            if (cells.length >= 6) {
+                feeds.push({
+                    socketType:  cells[0]?.textContent.trim() || '',
+                    voltage:     cells[1]?.textContent.trim() || '',
+                    current:     cells[2]?.textContent.trim() || '',
+                    consumption: cells[3]?.textContent.trim() || '',
+                    pdu:         cells[4]?.textContent.trim() || '',
+                    notes:       cells[5]?.textContent.trim() || ''
+                });
+            }
+        });
+
+        const siteName = this.currentDataCenter === 'PT'
+            ? 'פתח תקווה' : 'רמת גן';
+
+        const printDate = new Date().toLocaleDateString('he-IL', {
+            day: '2-digit', month: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit'
+        });
+
+        // ── בניית HTML להדפסה ──
+        const feedsHTML = feeds.length > 0 ? `
+            <h3 style="color:#b45309; border-bottom:2px solid #f59e0b;
+                    padding-bottom:4px; margin-top:28px;">
+                <span style="font-size:1.1rem;">⚡</span> הזנות חשמל
+            </h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>סוג שקע</th>
+                        <th>מתח</th>
+                        <th>זרם</th>
+                        <th>צריכה</th>
+                        <th>PDU</th>
+                        <th>הערות</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${feeds.map(f => `
+                        <tr>
+                            <td>${f.socketType}</td>
+                            <td>${f.voltage}</td>
+                            <td>${f.current}</td>
+                            <td>${f.consumption}</td>
+                            <td>${f.pdu}</td>
+                            <td>${f.notes}</td>
+                        </tr>`).join('')}
+                </tbody>
+            </table>` : '';
+
+        const connectionsHTML = connections.length > 0 ? `
+            <h3 style="color:#1d4ed8; border-bottom:2px solid #3b82f6;
+                    padding-bottom:4px; margin-top:28px;">
+                <span style="font-size:1.1rem;">🔌</span> חיבורים
+            </h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>פורט</th>
+                        <th>סוג</th>
+                        <th>מהירות</th>
+                        <th>מחובר אל</th>
+                        <th>תיאור</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${connections.map(c => `
+                        <tr>
+                            <td>${c.port}</td>
+                            <td>${c.type}</td>
+                            <td>${c.speed}</td>
+                            <td style="font-size:0.85em; 
+                                    white-space:pre-wrap;">
+                                ${c.connectedTo
+                                    .replace(/<[^>]*>/g, '')
+                                    .replace(/\s+/g, ' ')
+                                    .trim()}
+                            </td>
+                            <td>${c.description}</td>
+                        </tr>`).join('')}
+                </tbody>
+            </table>` : '';
+
+        const printContent = `
+    <!DOCTYPE html>
+    <html dir="rtl" lang="he">
+    <head>
+        <meta charset="UTF-8">
+        <title>תיעוד ציוד - ${this.currentEquipment.name}</title>
+        <style>
+            @page { size: A4; margin: 1.5cm; }
+            * { box-sizing: border-box; }
+            body {
+                font-family: Arial, sans-serif;
+                direction: rtl;
+                font-size: 12px;
+                color: #111;
+                background: white;
+            }
+            .print-header {
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-start;
+                border-bottom: 3px solid #1d4ed8;
+                padding-bottom: 10px;
+                margin-bottom: 18px;
+            }
+            .print-header h1 {
+                margin: 0 0 4px 0;
+                font-size: 1.3rem;
+                color: #1d4ed8;
+            }
+            .print-header .meta {
+                font-size: 0.82rem;
+                color: #555;
+                line-height: 1.6;
+            }
+            .print-header .date {
+                font-size: 0.8rem;
+                color: #777;
+                text-align: left;
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                margin-top: 8px;
+                font-size: 11px;
+            }
+            th {
+                background: #1e40af;
+                color: white;
+                padding: 6px 8px;
+                text-align: right;
+                font-weight: 600;
+            }
+            tr:nth-child(even) td { background: #f0f4ff; }
+            td {
+                padding: 6px 8px;
+                border: 1px solid #d1d5db;
+                vertical-align: top;
+            }
+            h3 { font-size: 1rem; margin-bottom: 6px; }
+            .no-data {
+                color: #888;
+                font-style: italic;
+                padding: 12px 0;
+            }
+            .print-footer {
+                margin-top: 30px;
+                border-top: 1px solid #ccc;
+                padding-top: 8px;
+                font-size: 0.78rem;
+                color: #888;
+                display: flex;
+                justify-content: space-between;
+            }
+            @media print {
+                body { margin: 0; }
+                button { display: none !important; }
+            }
+        </style>
+    </head>
+    <body>
+        <div class="print-header">
+            <div>
+                <h1>${this.currentEquipment.name}</h1>
+                <div class="meta">
+                    <div>
+                        <strong>ארון:</strong> 
+                        ${this.currentEquipment.rackId}
+                    </div>
+                    <div>
+                        <strong>מיקום:</strong> 
+                        U${this.currentEquipment.startPosition}
+                    </div>
+                    <div>
+                        <strong>אתר:</strong> ${siteName}
+                    </div>
+                </div>
+            </div>
+            <div class="date">
+                <div>הופק: ${printDate}</div>
+                <div style="margin-top:4px;">
+                    ${feeds.length} הזנות חשמל | 
+                    ${connections.length} חיבורים
+                </div>
+            </div>
+        </div>
+
+        ${feeds.length === 0 && connections.length === 0 ? `
+            <div class="no-data">
+                אין תיעוד חיבורים או הזנות חשמל לציוד זה.
+            </div>` : ''}
+
+        ${feedsHTML}
+        ${connectionsHTML}
+
+        <div class="print-footer">
+            <span>NOC Portal - תיעוד ציוד חדר שרתים</span>
+            <span>${this.currentEquipment.rackId} / 
+                U${this.currentEquipment.startPosition} / 
+                ${siteName}</span>
+        </div>
+
+        <script>
+            window.onload = function() {
+                window.print();
+                setTimeout(function() { window.close(); }, 800);
+            };
+        <\/script>
+    </body>
+    </html>`;
+
+        const printWindow = window.open('', '_blank');
+        if (!printWindow) {
+            this._notify(
+                'חלון הדפסה נחסם. אנא אפשר פופאפים לאתר זה.',
+                'error');
+            return;
+        }
+        printWindow.document.write(printContent);
+        printWindow.document.close();
     }
 
     /**
@@ -843,292 +2074,39 @@ class DataCenterManager {
   * מעבר למצב עריכת חיבורים
   */
     switchToEditMode() {
-        // הצגת עמודת פעולות בטבלה
+        // הצגת עמודת פעולות בטבלת חיבורים
         const actionsCells = document.querySelectorAll('.actions-cell');
         actionsCells.forEach(cell => cell.style.display = '');
-        document.querySelector('.actions-column').style.display = '';
+        
+        const actionsCol = document.querySelector('.actions-column:not(.pf-actions-column)');
+        if (actionsCol) actionsCol.style.display = '';
+
+        // הצגת עמודת פעולות בהזנות חשמל
+        const pfActionsCells = document.querySelectorAll('.pf-actions-cell');
+        pfActionsCells.forEach(cell => cell.style.display = '');
+        const pfActionsCol = document.querySelector('.pf-actions-column');
+        if (pfActionsCol) pfActionsCol.style.display = '';
+
+        // הצגת כפתור הוסף הזנה
+        const addPFBtn = document.getElementById('addPowerFeedBtn');
+        if (addPFBtn) addPFBtn.style.display = '';
 
         // הצגת כפתורי עריכה
-        document.querySelector('.connections-upload-container').style.display = '';
-        document.querySelector('.add-connection-container').style.display = '';
+        const uploadContainer = document.querySelector(
+            '.connections-upload-container');
+        if (uploadContainer) uploadContainer.style.display = '';
+        
+        const addContainer = document.querySelector(
+            '.add-connection-container');
+        if (addContainer) addContainer.style.display = '';
+        
         document.getElementById('saveConnectionsBtn').style.display = '';
         document.getElementById('cancelEditBtn').style.display = '';
-
-        // הסתרת כפתור עריכה
         document.getElementById('editConnectionsBtn').style.display = 'none';
-
-        // הוספת כפתור הנחיות
-        const modalHeader = document.querySelector('#equipmentConnectionsModal .connections-upload-container');
-
-        // בדיקה אם כפתור ההנחיות כבר קיים
-        if (!document.getElementById('showInstructionsBtn')) {
-            const instructionsButton = document.createElement('button');
-            instructionsButton.id = 'showInstructionsBtn';
-            instructionsButton.className = 'instructions-button';
-            instructionsButton.innerHTML = '<i class="fas fa-question-circle"></i> הנחיות';
-            instructionsButton.onclick = () => this.toggleInstructionsPopup();
-
-            // הוספת הכפתור לכותרת המודל
-            modalHeader.insertBefore(instructionsButton, modalHeader.querySelector('.modal-close'));
-        }
-
-        // יצירת פופאפ ההנחיות (אם לא קיים)
-        if (!document.getElementById('instructionsPopup')) {
-            const instructionsPopup = document.createElement('div');
-            instructionsPopup.id = 'instructionsPopup';
-            instructionsPopup.className = 'instructions-popup';
-            instructionsPopup.style.display = 'none';
-            instructionsPopup.innerHTML = `
-            <div class="instructions-popup-content">
-                <div class="instructions-popup-header">
-                    <h4><i class="fas fa-info-circle"></i> הנחיות לרישום חיבורים</h4>
-                    <button class="close-instructions" onclick="dataCenterManager.toggleInstructionsPopup()">
-                        <i class="fas fa-times"></i>
-                    </button>
-                </div>
-                <div class="instructions-popup-body">
-                    <p>המערכת מזהה באופן אוטומטי חיבורים הפוכים ומעדכנת את הציוד המחובר בשני הקצוות.</p>
-                    <h4>העלאת קובץ חיבורים (Excel/CSV):</h4>
-                    <p>הקובץ צריך לכלול את העמודות הבאות:</p>
-                    <table class="file-format-table">
-                        <thead>
-                            <tr>
-                                <th>Port</th>
-                                <th>Type</th>
-                                <th>Speed</th>
-                                <th>Connected To</th>
-                                <th>Description</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr>
-                                <td>1</td>
-                                <td>Optic</td>
-                                <td>10G</td>
-                                <td>Server Dell (B4-6 / U-15 / PORT 2)</td>
-                                <td>תיאור החיבור</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                    <p><strong>ערכי מהירות אפשריים:</strong> 1G, 10G, 16G, 25G, 32G, 100G</p>
-                    <p><strong>פורמט מומלץ לציון חיבור:</strong> "שם הציוד (מזהה ארון / U-מיקום / PORT מספר)"</p>
-                    <p><strong>לדוגמה:</strong></p>
-                    <ul>
-                        <p>Switch Cisco (B1-2 / U-10 / PORT 1)</p>
-                    </ul>
-                </div>
-            </div>
-        `;
-
-            // הוספת הפופאפ לגוף המסמך
-            document.body.appendChild(instructionsPopup);
-        }
-
-        // המרת תאי הטבלה לשדות עריכה
-        const rows = document.querySelectorAll('#connectionsTableBody tr.view-mode-row');
-        rows.forEach(row => {
-            // הסרת מחלקת מצב צפייה והוספת מחלקת מצב עריכה
-            row.classList.remove('view-mode-row');
-            row.classList.add('edit-mode-row');
-
-            const cells = row.querySelectorAll('td.view-mode-cell');
-
-            // המרת התא הראשון (פורט) לשדה מספרי
-            if (cells[0]) {
-                const portValue = cells[0].textContent.trim();
-                cells[0].className = 'edit-mode-cell';
-                cells[0].innerHTML = `<input type="number" class="connection-port" value="${portValue}" min="1">`;
-            }
-
-            // המרת התא השני (סוג) לתיבת בחירה
-            if (cells[1]) {
-                const typeValue = cells[1].textContent.trim();
-                cells[1].className = 'edit-mode-cell';
-                cells[1].innerHTML = `
-                <select class="connection-type">
-                    <option value="RJ45" ${typeValue === 'RJ45' ? 'selected' : ''}>RJ45</option>
-                    <option value="Optic" ${typeValue === 'Optic' ? 'selected' : ''}>Optic</option>
-                    <option value="IDRAC" ${typeValue === 'IDRAC' ? 'selected' : ''}>IDRAC</option>
-                    <option value="MGMT" ${typeValue === 'MGMT' ? 'selected' : ''}>MGMT</option>
-                    <option value="ILO" ${typeValue === 'ILO' ? 'selected' : ''}>ILO</option>
-                    <option value="MPO" ${typeValue === 'MPO' ? 'selected' : ''}>MPO</option>
-                    <option value="MTP" ${typeValue === 'MTP' ? 'selected' : ''}>MTP</option>
-                    <option value="DAC" ${typeValue === 'DAC' ? 'selected' : ''}>DAC</option>
-                    <option value="Other" ${typeValue === 'Other' || !typeValue ? 'selected' : ''}>Other</option>
-                </select>`;
-            }
-
-            // המרת התא השלישי (מהירות) לתיבת בחירה
-            if (cells[2]) {
-                const speedValue = cells[2].textContent.trim();
-                cells[2].className = 'edit-mode-cell';
-                cells[2].innerHTML = `
-                <select class="connection-speed">
-                    <option value="" ${!speedValue ? 'selected' : ''}>בחר</option>
-                    <option value="1G" ${speedValue === '1G' ? 'selected' : ''}>1G</option>
-                    <option value="10G" ${speedValue === '10G' ? 'selected' : ''}>10G</option>
-                    <option value="16G" ${speedValue === '16G' ? 'selected' : ''}>16G</option>
-                    <option value="25G" ${speedValue === '25G' ? 'selected' : ''}>25G</option>
-                    <option value="32G" ${speedValue === '32G' ? 'selected' : ''}>32G</option>
-                    <option value="100G" ${speedValue === '100G' ? 'selected' : ''}>100G</option>
-                </select>`;
-            }
-
-            // המרת התא הרביעי (מחובר אל) למספר שדות נפרדים
-            if (cells[3]) {
-                // חילוץ הערכים מהתצוגה המפורטת
-                const connectionDetails = cells[3].querySelectorAll('.connection-detail');
-                let equipmentName = '';
-                let rackId = '';
-                let position = '';
-                let port = '';
-
-                // חילוץ הערכים מהתצוגה המפורטת
-                connectionDetails.forEach(detail => {
-                    const text = detail.textContent.trim();
-                    if (text.includes('שם ציוד:')) {
-                        equipmentName = text.replace('שם ציוד:', '').trim();
-                    } else if (text.includes('ארון:')) {
-                        rackId = text.replace('ארון:', '').trim();
-                    } else if (text.includes('מיקום U:')) {
-                        position = text.replace('מיקום U:', '').trim();
-                    } else if (text.includes('פורט:')) {
-                        port = text.replace('פורט:', '').trim();
-                    }
-                });
-
-                // אם לא הצלחנו לחלץ מהתצוגה המפורטת, ננסה לחלץ מהפורמט הישן
-                if (!equipmentName) {
-                    const targetValue = cells[3].textContent.trim();
-                    const match = targetValue.match(/^(.*?)\s*\(([^\/]+)\/\s*U-?(\d+)\s*\/\s*PORT\s*(\d+)\)$/i);
-
-                    if (match) {
-                        equipmentName = match[1].trim();
-                        rackId = match[2].trim();
-                        position = match[3].trim();
-                        port = match[4].trim();
-                    } else {
-                        // אם הפורמט לא תואם, נשתמש בערך המלא כשם הציוד
-                        equipmentName = targetValue;
-                    }
-                }
-
-                // קבלת רשימת כל הציודים
-                const equipmentList = this.getAllEquipmentList();
-
-                // יצירת HTML עם שדות נפרדים
-                cells[3].className = 'edit-mode-cell';
-                cells[3].innerHTML = `
-                <div class="connection-target-fields" style="display: flex; flex-direction: row; gap: 5px;">
-                    <div class="target-field">
-                        <label>שם ציוד:</label>
-                        <div class="autocomplete-container">
-                            <input type="text" class="equipment-name-input" value="${equipmentName}" placeholder="הקלד לחיפוש...">
-                            <div class="autocomplete-dropdown" style="display: none;"></div>
-                        </div>
-                    </div>
-                    <div class="target-field">
-                        <label>ארון:</label>
-                        <input type="text" class="rack-id-input" value="${rackId}">
-                    </div>
-                    <div class="target-field">
-                        <label>מיקום U:</label>
-                        <input type="number" class="position-input" value="${position}" min="1" max="42">
-                    </div>
-                    <div class="target-field">
-                        <label>פורט:</label>
-                        <input type="number" class="target-port-input" value="${port || '1'}" min="1">
-                    </div>
-                </div>
-            `;
-
-                // הוספת פונקציונליות השלמה אוטומטית לשדה שם הציוד
-                const equipmentInput = cells[3].querySelector('.equipment-name-input');
-                const dropdown = cells[3].querySelector('.autocomplete-dropdown');
-                const rackInput = cells[3].querySelector('.rack-id-input');
-                const positionInput = cells[3].querySelector('.position-input');
-
-                // אירוע הקלדה - חיפוש והצגת תוצאות
-                equipmentInput.addEventListener('input', () => {
-                    const searchTerm = equipmentInput.value.toLowerCase();
-
-                    if (searchTerm.length < 2) {
-                        dropdown.style.display = 'none';
-                        return;
-                    }
-
-                    // סינון הציודים לפי מונח החיפוש
-                    const filteredEquipment = equipmentList.filter(equip =>
-                        equip.name.toLowerCase().includes(searchTerm)
-                    );
-
-                    // הצגת התוצאות בדרופדאון
-                    if (filteredEquipment.length > 0) {
-                        dropdown.innerHTML = filteredEquipment.slice(0, 10).map(equip => `
-                        <div class="autocomplete-item" 
-                            data-name="${equip.name}" 
-                            data-rack="${equip.rackId}" 
-                            data-position="${equip.position}">
-                        <span class="equip-name">${equip.name}</span> |
-                        <span class="equip-dataCenterType">${equip.dataCenterType}</span> |
-                        <span class="equip-rack">${equip.rackId}</span> | 
-                        <span class="equip-position">U${equip.position}</span>
-                        </div>
-                    `).join('');
-
-                        // הוספת אירועי לחיצה על פריטים
-                        dropdown.querySelectorAll('.autocomplete-item').forEach(item => {
-                            item.addEventListener('click', () => {
-                                const name = item.getAttribute('data-name');
-                                const rack = item.getAttribute('data-rack');
-                                const position = item.getAttribute('data-position');
-
-                                // עדכון הערכים בשדות המתאימים
-                                equipmentInput.value = name;
-                                rackInput.value = rack;
-                                positionInput.value = position;
-
-                                dropdown.style.display = 'none';
-                            });
-                        });
-
-                        dropdown.style.display = 'block';
-                    } else {
-                        dropdown.style.display = 'none';
-                    }
-                });
-
-                // סגירת הדרופדאון בלחיצה מחוץ לשדה
-                document.addEventListener('click', (e) => {
-                    // בדיקה שהתא קיים ומכיל את האלמנט הנדרש
-                    const container = cells[3] ? cells[3].querySelector('.autocomplete-container') : null;
-                    if (container && !container.contains(e.target)) {
-                        dropdown.style.display = 'none';
-                    }
-                });
-            }
-
-            // המרת התא החמישי (תיאור) לשדה טקסט
-            if (cells[4]) {
-                const descValue = cells[4].textContent.trim();
-                cells[4].className = 'edit-mode-cell';
-                cells[4].innerHTML = `<input type="text" class="connection-description" value="${descValue}">`;
-            }
-
-            // הוספת כפתור מחיקה לתא האחרון
-            const actionsCell = row.querySelector('.actions-cell');
-            if (actionsCell) {
-                actionsCell.innerHTML = `
-            <button class="btn-delete-connection" onclick="dataCenterManager.deleteConnectionRow(this)">
-                <i class="fas fa-trash"></i>
-            </button>`;
-                actionsCell.style.display = '';
-            }
-        });
-
-        // הוספת סגנון CSS לפופאפ ההנחיות
-        if (!document.getElementById('instructionsPopupStyle')) {
-            const style = document.createElement('style');
+        document.getElementById('exportConnectionsBtn').style.display = 'none';
+        const excelBtn = document.getElementById('exportConnectionsExcelBtn');
+        if (excelBtn) excelBtn.style.display = '';
+        const style = document.createElement('style');
             style.id = 'instructionsPopupStyle';
             style.textContent = `
             .instructions-button {
@@ -1141,8 +2119,10 @@ class DataCenterManager {
                 cursor: pointer;
                 display: flex;
                 align-items: center;
-                font-size: 16px;
-                height: 40px;
+                font-size: 13px;
+                height: 30px;
+                right: 30%;
+                position: fixed;
             }
             
             .instructions-button i {
@@ -1182,14 +2162,13 @@ class DataCenterManager {
                 from { opacity: 0; transform: translateY(-20px); }
                 to { opacity: 1; transform: translateY(0); }
             }
-            
+        
             .instructions-popup-header {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
                 padding: 15px 20px;
                 border-bottom: 1px solid #dee2e6;
-                background-color: #f8f9fa;
                 border-radius: 8px 8px 0 0;
             }
             
@@ -1240,10 +2219,7 @@ class DataCenterManager {
                 padding: 8px;
                 text-align: right;
             }
-            
-            .file-format-table th {
-                background-color: #f8f9fa;
-            }
+        
             
             .file-example {
                 background-color: #f8f9fa;
@@ -1266,7 +2242,597 @@ class DataCenterManager {
             }
         `;
             document.head.appendChild(style);
+        // ── תיקון באג: הכנסת כפתור הנחיות למקום הנכון ──
+        const uploadWrapper = document.querySelector(
+            '#equipmentConnectionsModal .connections-upload-container');
+
+        if (!document.getElementById('showInstructionsBtn') && uploadWrapper) {
+            const instructionsButton = document.createElement('button');
+            instructionsButton.id = 'showInstructionsBtn';
+            instructionsButton.className = 'instructions-button';
+            instructionsButton.innerHTML = 
+                '<i class="fas fa-question-circle"></i> הנחיות';
+            instructionsButton.onclick = () => this.toggleInstructionsPopup();
+            uploadWrapper.appendChild(instructionsButton);
         }
+
+        if (!document.getElementById('addConnection') && uploadWrapper) {
+            const addConnectionButton = document.createElement('button');
+            addConnectionButton.id = 'addConnection';
+            addConnectionButton.className = 'btn-add-connection';
+            addConnectionButton.innerHTML = 
+                '<i class="fas fa-plus"></i> הוסף חיבור חדש';
+            addConnectionButton.onclick = () => this.addNewConnectionRow();
+            uploadWrapper.appendChild(addConnectionButton);
+        }
+        
+
+        // יצירת פופאפ הנחיות (אם לא קיים)
+        if (!document.getElementById('instructionsPopup')) {
+            const instructionsPopup = document.createElement('div');
+            instructionsPopup.id = 'instructionsPopup';
+            instructionsPopup.className = 'instructions-popup';
+            instructionsPopup.style.display = 'none';
+            instructionsPopup.innerHTML = `
+                <div class="instructions-popup-content">
+                    <div class="instructions-popup-header">
+                        <h4>
+                            <i class="fas fa-info-circle"></i> 
+                            הנחיות לרישום חיבורים
+                        </h4>
+                        <button class="close-instructions" 
+                                onclick="dataCenterManager
+                                    .toggleInstructionsPopup()">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                    <div class="instructions-popup-body">
+                        <p>המערכת מזהה באופן אוטומטי חיבורים הפוכים.</p>
+                        <h4>העלאת קובץ חיבורים (Excel/CSV):</h4>
+                        <p>הקובץ צריך לכלול את העמודות הבאות:</p>
+                        <table class="file-format-table">
+                            <thead>
+                                <tr>
+                                    <th>Port</th><th>Type</th>
+                                    <th>Speed</th><th>Connected To</th>
+                                    <th>Description</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>1</td><td>Optic</td><td>10G</td>
+                                    <td>Server Dell (B4-6 / U-15 / PORT 2)</td>
+                                    <td>תיאור</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <p><strong>פורמט מומלץ:</strong> 
+                        "שם ציוד (ארון / U-מיקום / PORT מספר)"</p>
+                    </div>
+                </div>`;
+            document.body.appendChild(instructionsPopup);
+        }
+
+        // המרת שורות חיבורים למצב עריכה
+        const rows = document.querySelectorAll(
+            '#connectionsTableBody tr.view-mode-row');
+        rows.forEach(row => this._convertRowToEditMode(row));
+
+        // המרת שורות הזנות חשמל למצב עריכה
+        const pfRows = document.querySelectorAll(
+            '#powerFeedsTableBody tr.pf-view-mode-row');
+        pfRows.forEach(row => this._convertPFRowToEditMode(row));
+    }
+
+    /**
+     * המרת שורת הזנת חשמל למצב עריכה
+     * @param {HTMLElement} row
+     * @private
+     */
+    _convertPFRowToEditMode(row) {
+        row.classList.remove('pf-view-mode-row');
+        row.classList.add('pf-edit-mode-row');
+
+        const cells = row.querySelectorAll('td.pf-view-mode-cell');
+
+        // סוג שקע
+        if (cells[0]) {
+            const val = cells[0].textContent.trim();
+            cells[0].className = 'pf-edit-mode-cell';
+            cells[0].innerHTML = `
+                <select class="pf-socket-type">
+                    <option value="" 
+                        ${!val ? 'selected' : ''}>-- בחר --</option>
+                    <option value="C13" 
+                        ${val === 'C13' ? 'selected' : ''}>C13</option>
+                    <option value="C19" 
+                        ${val === 'C19' ? 'selected' : ''}>C19</option>
+                    <option value="C15" 
+                        ${val === 'C15' ? 'selected' : ''}>C15</option>
+                    <option value="C20" 
+                        ${val === 'C20' ? 'selected' : ''}>C20</option>
+                    <option value="C21" 
+                        ${val === 'C21' ? 'selected' : ''}>C21</option>
+                    <option value="C22" 
+                        ${val === 'C22' ? 'selected' : ''}>C22</option>
+                    <option value="Schuko" 
+                        ${val === 'Schuko' ? 'selected' : ''}>Schuko</option>
+                    <option value="Other" 
+                        ${val === 'Other' ? 'selected' : ''}>Other</option>
+                </select>`;
+        }
+
+        // מתח
+        if (cells[1]) {
+            const val = cells[1].textContent.trim();
+            cells[1].className = 'pf-edit-mode-cell';
+            cells[1].innerHTML = `
+                <select class="pf-voltage">
+                    <option value="230V" 
+                        ${val === '230V' || !val ? 'selected' : ''}>230V</option>
+                    <option value="120V" 
+                        ${val === '120V' ? 'selected' : ''}>120V</option>
+                    <option value="400V" 
+                        ${val === '400V' ? 'selected' : ''}>400V</option>
+                </select>`;
+        }
+
+        // זרם - טקסט חופשי
+        if (cells[2]) {
+            const val = cells[2].textContent.trim();
+            cells[2].className = 'pf-edit-mode-cell';
+            cells[2].innerHTML = `
+                <input type="text" 
+                    class="pf-current" 
+                    value="${this._escapeHtml(val)}" 
+                    placeholder="לדוגמה: 10A"
+                    style="width:70px;">`;
+        }
+
+        // צריכה - טקסט חופשי
+        if (cells[3]) {
+            const val = cells[3].textContent.trim();
+            cells[3].className = 'pf-edit-mode-cell';
+            cells[3].innerHTML = `
+                <input type="text" 
+                    class="pf-consumption" 
+                    value="${this._escapeHtml(val)}" 
+                    placeholder="לדוגמה: 500W"
+                    style="width:70px;">`;
+        }
+
+        // PDU
+        if (cells[4]) {
+            const val = cells[4].textContent.trim();
+            cells[4].className = 'pf-edit-mode-cell';
+            cells[4].innerHTML = `
+                <select class="pf-pdu">
+                    <option value="" 
+                        ${!val ? 'selected' : ''}>-- בחר --</option>
+                    <option value="R" 
+                        ${val === 'R' ? 'selected' : ''}>R (ימין)</option>
+                    <option value="L" 
+                        ${val === 'L' ? 'selected' : ''}>L (שמאל)</option>
+                    <option value="R+L" 
+                        ${val === 'R+L' ? 'selected' : ''}>R+L</option>
+                </select>`;
+        }
+
+        // הערות
+        if (cells[5]) {
+            const val = cells[5].textContent.trim();
+            cells[5].className = 'pf-edit-mode-cell';
+            cells[5].innerHTML = `
+                <input type="text" 
+                    class="pf-notes" 
+                    value="${this._escapeHtml(val)}" 
+                    placeholder="הערות חופשיות">`;
+        }
+
+        // כפתור מחיקה
+        const actionsCell = row.querySelector('.pf-actions-cell');
+        if (actionsCell) {
+            actionsCell.innerHTML = `
+                <button class="btn-delete-connection" 
+                        onclick="dataCenterManager.deletePowerFeedRow(this)">
+                    <i class="fas fa-trash"></i>
+                </button>`;
+            actionsCell.style.display = '';
+        }
+    }
+
+    _convertRowToEditMode(row) {
+        row.classList.remove('view-mode-row');
+        row.classList.add('edit-mode-row');
+
+        const cells = row.querySelectorAll('td.view-mode-cell');
+
+        // תא פורט - טקסט חופשי (שינוי מ-number ל-text)
+        if (cells[0]) {
+            const portValue = cells[0].textContent.trim();
+            cells[0].className = 'edit-mode-cell';
+            cells[0].innerHTML = `
+                <input type="text" 
+                    class="connection-port" 
+                    value="${portValue}" 
+                    placeholder="1 / 1-2 / SFP1">`;
+        }
+
+        // תא סוג
+        if (cells[1]) {
+            const typeValue = cells[1].textContent.trim();
+            cells[1].className = 'edit-mode-cell';
+            cells[1].innerHTML = `
+                <select class="connection-type">
+                    <option value="RJ45" 
+                        ${typeValue==='RJ45'?'selected':''}>RJ45</option>
+                    <option value="Optic" 
+                        ${typeValue==='Optic'?'selected':''}>Optic</option>
+                    <option value="IDRAC" 
+                        ${typeValue==='IDRAC'?'selected':''}>IDRAC</option>
+                    <option value="MGMT" 
+                        ${typeValue==='MGMT'?'selected':''}>MGMT</option>
+                    <option value="ILO" 
+                        ${typeValue==='ILO'?'selected':''}>ILO</option>
+                    <option value="MPO-3" 
+                        ${typeValue==='MPO-3'?'selected':''}>MPO-3</option>
+                    <option value="MPO-4" 
+                        ${typeValue==='MPO-4'?'selected':''}>MPO-4</option>
+                    <option value="MPO-12" 
+                        ${typeValue==='MPO-12'?'selected':''}>MPO-12</option>
+                    <option value="MTP" 
+                        ${typeValue==='MTP'?'selected':''}>MTP</option>
+                    <option value="DAC" 
+                        ${typeValue==='DAC'?'selected':''}>DAC</option>
+                    <option value="Other" 
+                        ${typeValue==='Other'||!typeValue
+                            ?'selected':''}>Other</option>
+                </select>`;
+        }
+
+        // תא מהירות
+        if (cells[2]) {
+            const speedValue = cells[2].textContent.trim();
+            cells[2].className = 'edit-mode-cell';
+            cells[2].innerHTML = `
+                <select class="connection-speed">
+                    <option value="" ${!speedValue?'selected':''}>בחר</option>
+                    <option value="1MB" 
+                        ${speedValue==='1MB'?'selected':''}>1MB</option>
+                    <option value="100MB" 
+                        ${speedValue==='100MB'?'selected':''}>100MB</option>
+                    <option value="1G" 
+                        ${speedValue==='1G'?'selected':''}>1G</option>
+                    <option value="10G" 
+                        ${speedValue==='10G'?'selected':''}>10G</option>
+                    <option value="16G" 
+                        ${speedValue==='16G'?'selected':''}>16G</option>
+                    <option value="25G" 
+                        ${speedValue==='25G'?'selected':''}>25G</option>
+                    <option value="32G" 
+                        ${speedValue==='32G'?'selected':''}>32G</option>
+                    <option value="100G" 
+                        ${speedValue==='100G'?'selected':''}>100G</option>
+                </select>`;
+        }
+
+        // תא "מחובר אל"
+        if (cells[3]) {
+            const connectionDetails = 
+                cells[3].querySelectorAll('.connection-detail');
+            let equipmentName = '', rackId = '', 
+                position = '', port = '';
+
+            connectionDetails.forEach(detail => {
+                const text = detail.textContent.trim();
+                if (text.includes('שם ציוד:'))
+                    equipmentName = text.replace('שם ציוד:', '').trim();
+                else if (text.includes('ארון:'))
+                    rackId = text.replace('ארון:', '').trim();
+                else if (text.includes('מיקום U:'))
+                    position = text.replace('מיקום U:', '').trim();
+                else if (text.includes('פורט:'))
+                    port = text.replace('פורט:', '').trim();
+            });
+
+            if (!equipmentName) {
+                const targetValue = cells[3].textContent.trim();
+                const match = targetValue.match(
+                    /^(.*?)\s*\(([^\/]+)\/\s*U-?(\d+)\s*\/\s*PORT\s*(\d+)\)$/i);
+                if (match) {
+                    equipmentName = match[1].trim();
+                    rackId        = match[2].trim();
+                    position      = match[3].trim();
+                    port          = match[4].trim();
+                } else {
+                    equipmentName = targetValue;
+                }
+            }
+
+            const equipmentList = this.getAllEquipmentList();
+            cells[3].className = 'edit-mode-cell';
+            cells[3].innerHTML = this._buildConnectionTargetHTML(
+                equipmentName, rackId, position, port);
+
+            this._setupAutocomplete(cells[3], equipmentList);
+        }
+
+        // תא תיאור
+        if (cells[4]) {
+            const descValue = cells[4].textContent.trim();
+            cells[4].className = 'edit-mode-cell';
+            cells[4].innerHTML = `
+                <input type="text" 
+                    class="connection-description" 
+                    value="${descValue}">`;
+        }
+
+        // כפתור מחיקה
+        const actionsCell = row.querySelector('.actions-cell');
+        if (actionsCell) {
+            actionsCell.innerHTML = `
+                <button class="btn-delete-connection" 
+                        onclick="dataCenterManager
+                            .deleteConnectionRow(this)">
+                    <i class="fas fa-trash"></i>
+                </button>`;
+            actionsCell.style.display = '';
+        }
+    }
+
+    _setupAutocomplete(cell, equipmentList) {
+        const equipmentInput = cell.querySelector('.equipment-name-input');
+        const dropdown       = cell.querySelector('.autocomplete-dropdown');
+        const rackInput      = cell.querySelector('.rack-id-input');
+        const positionInput  = cell.querySelector('.position-input');
+
+        if (!equipmentInput || !dropdown) return;
+
+        // *** תיקון: הגדרת סגנון הדרופדאון כך שיופיע מעל שאר האלמנטים ***
+        dropdown.style.cssText = `
+            display: none;
+            position: fixed;          /* ← שינוי מ-absolute ל-fixed */
+            background: white;
+            border: 1px solid #ced4da;
+            border-radius: 4px;
+            max-height: 200px;
+            overflow-y: auto;
+            z-index: 99999;           /* ← z-index גבוה מאוד */
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            min-width: 300px;
+        `;
+
+        equipmentInput.addEventListener('input', () => {
+            const searchTerm = equipmentInput.value.toLowerCase();
+            if (searchTerm.length < 2) {
+                dropdown.style.display = 'none';
+                return;
+            }
+
+            const filtered = equipmentList.filter(equip =>
+                equip.name.toLowerCase().includes(searchTerm)
+            );
+
+            if (filtered.length > 0) {
+                dropdown.innerHTML = filtered.slice(0, 10).map(equip => `
+                    <div class="autocomplete-item"
+                        data-name="${equip.name}"
+                        data-rack="${equip.rackId}"
+                        data-position="${equip.position}"
+                        style="
+                            padding: 8px 12px;
+                            cursor: pointer;
+                            border-bottom: 1px solid #f0f0f0;
+                            font-size: 0.88rem;
+                        "
+                        onmouseover="this.style.background='#f0f4ff'"
+                        onmouseout="this.style.background='white'">
+                        <span class="equip-name">${equip.name}</span> |
+                        <span class="equip-dataCenterType">
+                            ${equip.dataCenterType}</span> |
+                        <span class="equip-rack">${equip.rackId}</span> |
+                        <span class="equip-position">U${equip.position}</span>
+                    </div>`).join('');
+
+                // *** תיקון: מיקום דינמי לפי מיקום שדה הקלט במסך ***
+                const inputRect = equipmentInput.getBoundingClientRect();
+                dropdown.style.top  = `${inputRect.bottom + 2}px`;
+                dropdown.style.right = `${inputRect.left / 2 + 150}px`;
+                dropdown.style.width = `${Math.max(inputRect.width, 300)}px`;
+                dropdown.style.display = 'block';
+
+                dropdown.querySelectorAll('.autocomplete-item')
+                    .forEach(item => {
+                        item.addEventListener('click', () => {
+                            equipmentInput.value = 
+                                item.getAttribute('data-name');
+                            if (rackInput)
+                                rackInput.value = 
+                                    item.getAttribute('data-rack');
+                            if (positionInput)
+                                positionInput.value = 
+                                    item.getAttribute('data-position');
+                            dropdown.style.display = 'none';
+                        });
+                    });
+            } else {
+                dropdown.style.display = 'none';
+            }
+        });
+
+        // *** תיקון: עדכון מיקום בעת גלילה ***
+        document.addEventListener('scroll', () => {
+            if (dropdown.style.display !== 'none') {
+                const inputRect = equipmentInput.getBoundingClientRect();
+                dropdown.style.top  = `${inputRect.bottom + 2}px`;
+                dropdown.style.left = `${inputRect.left}px`;
+            }
+        }, true);
+
+        document.addEventListener('click', (e) => {
+            const container = cell.querySelector('.autocomplete-container');
+            if (container && !container.contains(e.target)) {
+                dropdown.style.display = 'none';
+            }
+        });
+    }
+
+    /**
+     * הוספת שורת הזנת חשמל חדשה
+     */
+    addPowerFeedRow() {
+        const tableBody = document.getElementById('powerFeedsTableBody');
+        if (!tableBody) return;
+
+        // הסרת שורת "אין נתונים" אם קיימת
+        const emptyCell = tableBody.querySelector('.empty-cell');
+        if (emptyCell) emptyCell.closest('tr').remove();
+
+        const row = document.createElement('tr');
+        row.className = 'pf-edit-mode-row';
+        row.innerHTML = `
+            <td class="pf-edit-mode-cell">
+                <select class="pf-socket-type">
+                    <option value="">-- בחר --</option>
+                    <option value="C13">C13</option>
+                    <option value="C19">C19</option>
+                    <option value="C15">C15</option>
+                    <option value="C20">C20</option>
+                    <option value="C21">C21</option>
+                    <option value="C22">C22</option>
+                    <option value="Schuko">Schuko</option>
+                    <option value="Other">Other</option>
+                </select>
+            </td>
+            <td class="pf-edit-mode-cell">
+                <select class="pf-voltage">
+                    <option value="230V" selected>230V</option>
+                    <option value="120V">120V</option>
+                    <option value="400V">400V</option>
+                </select>
+            </td>
+            <td class="pf-edit-mode-cell">
+                <input type="text" 
+                    class="pf-current" 
+                    value="" 
+                    placeholder="לדוגמה: 10A">
+            </td>
+            <td class="pf-edit-mode-cell">
+                <input type="text" 
+                    class="pf-consumption" 
+                    value="" 
+                    placeholder="לדוגמה: 500W">
+            </td>
+            <td class="pf-edit-mode-cell">
+                <select class="pf-pdu">
+                    <option value="">-- בחר --</option>
+                    <option value="R">R (ימין)</option>
+                    <option value="L">L (שמאל)</option>
+                    <option value="R+L">R+L</option>
+                </select>
+            </td>
+            <td class="pf-edit-mode-cell">
+                <input type="text" 
+                    class="pf-notes" 
+                    value="" 
+                    placeholder="הערות חופשיות">
+            </td>
+            <td class="pf-actions-cell">
+                <button class="btn-delete-connection"
+                        onclick="dataCenterManager.deletePowerFeedRow(this)">
+                    <i class="fas fa-trash"></i>
+                </button>
+            </td>`;
+
+        tableBody.appendChild(row);
+    }
+
+    /**
+     * מחיקת שורת הזנת חשמל
+     * @param {HTMLElement} button - כפתור המחיקה
+     */
+    deletePowerFeedRow(button) {
+        const row = button.closest('tr');
+        row.remove();
+
+        const tableBody = document.getElementById('powerFeedsTableBody');
+        if (tableBody && tableBody.children.length === 0) {
+            tableBody.innerHTML = `
+                <tr>
+                    <td colspan="7" class="empty-cell">
+                        <div class="empty-message">
+                            <i class="fas fa-info-circle"></i> 
+                            אין הזנות חשמל מוגדרות
+                        </div>
+                    </td>
+                </tr>`;
+        }
+    }
+
+    /**
+     * איסוף נתוני הזנות חשמל מהטבלה (מצב עריכה)
+     * @returns {Array} - מערך של הזנות
+     * @private
+     */
+    _collectPowerFeedsFromTable() {
+        const feeds = [];
+        const rows = document.querySelectorAll(
+            '#powerFeedsTableBody tr.pf-edit-mode-row');
+
+        rows.forEach(row => {
+            const socketType  = row.querySelector('.pf-socket-type')?.value  || '';
+            const voltage     = row.querySelector('.pf-voltage')?.value      || '';
+            const current     = row.querySelector('.pf-current')?.value.trim()     || '';
+            const consumption = row.querySelector('.pf-consumption')?.value.trim() || '';
+            const pdu         = row.querySelector('.pf-pdu')?.value          || '';
+            const notes       = row.querySelector('.pf-notes')?.value.trim() || '';
+
+            // הוסף שורה רק אם יש לפחות סוג שקע
+            if (socketType || current || consumption || pdu) {
+                feeds.push({ socketType, voltage, current, consumption, pdu, notes });
+            }
+        });
+
+        return feeds;
+    }
+
+    _buildConnectionTargetHTML(equipmentName='', rackId='', 
+                            position='', port='') {
+        return `
+            <div class="connection-target-fields" 
+                style="display:flex; flex-direction:row; gap:5px;">
+                <div class="target-field">
+                    <label>שם ציוד:</label>
+                    <div class="autocomplete-container">
+                        <input type="text" 
+                            class="equipment-name-input" 
+                            value="${equipmentName}" 
+                            placeholder="הקלד לחיפוש...">
+                        <div class="autocomplete-dropdown" 
+                            style="display:none;"></div>
+                    </div>
+                </div>
+                <div class="target-field">
+                    <label>ארון:</label>
+                    <input type="text" 
+                        class="rack-id-input" 
+                        value="${rackId}">
+                </div>
+                <div class="target-field">
+                    <label>מיקום U:</label>
+                    <input type="number" 
+                        class="position-input" 
+                        value="${position}" 
+                        min="1" max="42">
+                </div>
+                <div class="target-field">
+                    <label>פורט:</label>
+                    <input type="text" 
+                        class="target-port-input" 
+                        value="${port || '1'}"
+                        placeholder="1 / SFP1">
+                </div>
+            </div>`;
     }
 
     /**
@@ -1287,16 +2853,11 @@ class DataCenterManager {
   * ביטול מצב עריכה וחזרה למצב צפייה
   */
     cancelEdit() {
-        // הסרת פופאפ ההנחיות אם הוא פתוח
         const popup = document.getElementById('instructionsPopup');
-        if (popup) {
-            popup.style.display = 'none';
-        }
+        if (popup) popup.style.display = 'none';
 
-        // **שינוי: מחיקת נתונים זמניים**
         this.tempConnectionsData = null;
 
-        // טעינה מחדש של נתוני החיבורים המקוריים מהשרת
         this.showEquipmentConnectionsModal(
             this.currentEquipment.name,
             this.currentEquipment.rackId,
@@ -1310,62 +2871,75 @@ class DataCenterManager {
   */
     updateConnectionsTable(connections) {
         const tableBody = document.getElementById('connectionsTableBody');
-
-        // ניקוי הטבלה
         tableBody.innerHTML = '';
 
-        // אם אין חיבורים, הצג שורת "אין נתונים"
         if (connections.length === 0) {
             tableBody.innerHTML = `
-    <tr>
-        <td colspan="6" class="empty-cell"> <!-- עדכון מספר העמודות -->
-            <div class="empty-message"><i class="fas fa-info-circle"></i> אין חיבורים מוגדרים לציוד זה</div>
-        </td>
-    </tr>`;
+                <tr>
+                    <td colspan="6" class="empty-cell">
+                        <div class="empty-message">
+                            <i class="fas fa-info-circle"></i> 
+                            אין חיבורים מוגדרים לציוד זה
+                        </div>
+                    </td>
+                </tr>`;
             return;
         }
 
-        // הוספת שורות החיבורים במצב צפייה בלבד
-        connections.forEach((connection) => {
+        connections.forEach(connection => {
             const row = document.createElement('tr');
-            row.className = 'view-mode-row'; // הוספת מחלקה לזיהוי שורות במצב צפייה
+            row.className = 'view-mode-row';
 
-            // פירוק הערך של connectedTo לחלקים (אם הוא בפורמט המבוקש)
-            let equipmentName = '';
-            let rackId = '';
-            let position = '';
-            let port = '';
+            let equipmentName = '', rackId = '', position = '', port = '';
 
-            // ניסיון לחלץ את הערכים מהפורמט: "שם ציוד (ארון / U-מיקום / PORT מספר)"
-            const match = connection.connectedTo?.match(/^(.*?)\s*\(([^\/]+)\/\s*U-?(\d+)\s*\/\s*PORT\s*(\d+)\)$/i);
+            const match = connection.connectedTo?.match(
+                /^(.*?)\s*\(([^\/]+)\/\s*U-?(\d+)\s*\/\s*PORT\s*(\S+)\)$/i);
 
             if (match) {
                 equipmentName = match[1].trim();
-                rackId = match[2].trim();
-                position = match[3].trim();
-                port = match[4].trim();
+                rackId        = match[2].trim();
+                position      = match[3].trim();
+                port          = match[4].trim();
             } else {
-                // אם הפורמט לא תואם, נשתמש בערך המלא כשם הציוד
                 equipmentName = connection.connectedTo || '';
             }
 
-            // יצירת תצוגה מפורטת יותר
             const connectedToDisplay = `
-            <div class="connection-details">
-                <div class="connection-detail"><strong>שם ציוד:</strong> ${equipmentName}</div>
-                ${rackId ? `<div class="connection-detail"><strong>ארון:</strong> ${rackId}</div>` : ''}
-                ${position ? `<div class="connection-detail"><strong>מיקום U:</strong> ${position}</div>` : ''}
-                ${port ? `<div class="connection-detail"><strong>פורט:</strong> ${port}</div>` : ''}
-            </div>
-        `;
+                <div class="connection-details">
+                    <div class="connection-detail">
+                        <strong>שם ציוד:</strong> 
+                        ${this._escapeHtml(equipmentName)}
+                    </div>
+                    ${rackId ? `
+                        <div class="connection-detail">
+                            <strong>ארון:</strong> 
+                            ${this._escapeHtml(rackId)}
+                        </div>` : ''}
+                    ${position ? `
+                        <div class="connection-detail">
+                            <strong>מיקום U:</strong> 
+                            ${this._escapeHtml(position)}
+                        </div>` : ''}
+                    ${port ? `
+                        <div class="connection-detail">
+                            <strong>פורט:</strong> 
+                            ${this._escapeHtml(port)}
+                        </div>` : ''}
+                </div>`;
 
+            // port מוצג כטקסט (לא רק מספר)
             row.innerHTML = `
-        <td class="view-mode-cell">${connection.port}</td>
-        <td class="view-mode-cell">${connection.type || ''}</td>
-        <td class="view-mode-cell">${connection.speed || ''}</td>
-        <td class="view-mode-cell">${connectedToDisplay}</td>
-        <td class="view-mode-cell">${connection.description || ''}</td>
-        <td class="actions-cell" style="display:none;"></td>`;
+                <td class="view-mode-cell">
+                    ${this._escapeHtml(String(connection.port || ''))}</td>
+                <td class="view-mode-cell">
+                    ${this._escapeHtml(connection.type || '')}</td>
+                <td class="view-mode-cell">
+                    ${this._escapeHtml(connection.speed || '')}</td>
+                <td class="view-mode-cell">${connectedToDisplay}</td>
+                <td class="view-mode-cell">
+                    ${this._escapeHtml(connection.description || '')}</td>
+                <td class="actions-cell" style="display:none;"></td>`;
+
             tableBody.appendChild(row);
         });
     }
@@ -1376,62 +2950,136 @@ class DataCenterManager {
  * @param {string} rackId - מזהה הארון
  */
     async showEquipmentConnectionsModal(equipmentName, rackId, startPosition) {
-        // יצירת המודל אם לא קיים
         this.createEquipmentConnectionsModal();
 
-        // עדכון כותרת המודל
-        document.getElementById('equipmentConnectionsTitle').textContent = `חיבורי ${equipmentName} (U${startPosition}) בארון ${rackId}`;
+        document.getElementById('equipmentConnectionsTitle').textContent =
+            `חיבורי ${equipmentName} (U${startPosition}) בארון ${rackId}`;
 
-        // שמירת מידע על הציוד הנוכחי
-        this.currentEquipment = {
-            name: equipmentName,
-            rackId: rackId,
-            startPosition: startPosition
-        };
+        this.currentEquipment = { name: equipmentName, rackId, startPosition };
 
-        // הסתרת אלמנטים של מצב עריכה
-        document.querySelector('.connections-upload-container').style.display = 'none';
-        document.querySelector('.add-connection-container').style.display = 'none';
-        document.getElementById('saveConnectionsBtn').style.display = 'none';
-        document.getElementById('cancelEditBtn').style.display = 'none';
-        document.getElementById('editConnectionsBtn').style.display = '';
-        document.querySelector('.actions-column').style.display = 'none';
+        // איפוס מצב תצוגה
+        const uploadContainer = document.querySelector(
+            '.connections-upload-container');
+        if (uploadContainer) uploadContainer.style.display = 'none';
 
-        // הצגת מצב טעינה
+        const addContainer = document.querySelector(
+            '.add-connection-container');
+        if (addContainer) addContainer.style.display = 'none';
+
+        document.getElementById('saveConnectionsBtn').style.display    = 'none';
+        document.getElementById('cancelEditBtn').style.display         = 'none';
+        document.getElementById('editConnectionsBtn').style.display    = '';
+        document.getElementById('exportConnectionsBtn').style.display  = '';
+        const excelBtn = document.getElementById('exportConnectionsExcelBtn');
+        if (excelBtn) excelBtn.style.display = '';
+
+        const actionsCol = document.querySelector(
+            '.actions-column:not(.pf-actions-column)');
+        if (actionsCol) actionsCol.style.display = 'none';
+
+        const pfActionsCol = document.querySelector('.pf-actions-column');
+        if (pfActionsCol) pfActionsCol.style.display = 'none';
+
+        const addPFBtn = document.getElementById('addPowerFeedBtn');
+        if (addPFBtn) addPFBtn.style.display = 'none';
+
+        // הצגת טעינה בשתי הטבלאות
         document.getElementById('connectionsTableBody').innerHTML = `
-    <tr>
-        <td colspan="6" class="loading-cell">
-            <div class="loading-spinner"><i class="fas fa-spinner fa-spin"></i><span>טוען נתוני חיבורים...</span></div>
-        </td>
-    </tr>`;
+            <tr>
+                <td colspan="6" class="loading-cell">
+                    <div class="loading-spinner">
+                        <i class="fas fa-spinner fa-spin"></i>
+                        <span>טוען נתוני חיבורים...</span>
+                    </div>
+                </td>
+            </tr>`;
 
-        // הצגת המודל
+        document.getElementById('powerFeedsTableBody').innerHTML = `
+            <tr>
+                <td colspan="7" class="loading-cell">
+                    <div class="loading-spinner">
+                        <i class="fas fa-spinner fa-spin"></i>
+                        <span>טוען הזנות חשמל...</span>
+                    </div>
+                </td>
+            </tr>`;
+
         document.getElementById('equipmentConnectionsModal').style.display = 'flex';
 
         try {
-            // טעינת נתוני החיבורים מהשרת - כולל מיקום ה-U
-            const response = await fetch(`/DataCenter/GetEquipmentConnections?equipmentId=${encodeURIComponent(equipmentName)}&rackId=${encodeURIComponent(rackId)}&dataCenterType=${this.currentDataCenter}&startPosition=${startPosition}`);
+            // טעינת חיבורים והזנות חשמל במקביל
+            const [connResponse, feedsResponse, statusResponse] = await Promise.all([
+                fetch(`/DataCenter/GetEquipmentConnections` +
+                    `?equipmentId=${encodeURIComponent(equipmentName)}` +
+                    `&rackId=${encodeURIComponent(rackId)}` +
+                    `&dataCenterType=${this.currentDataCenter}` +
+                    `&startPosition=${startPosition}`),
+                fetch(`/DataCenter/GetPowerFeeds` +
+                    `?rackId=${encodeURIComponent(rackId)}` +
+                    `&dataCenterType=${this.currentDataCenter}` +
+                    `&startPosition=${startPosition}`),
+                fetch(`/DataCenter/GetCompletionStatus` +
+                    `?rackId=${encodeURIComponent(rackId)}` +
+                    `&dataCenterType=${this.currentDataCenter}` +
+                    `&startPosition=${startPosition}`)
+            ]);
 
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
+            // עדכון טבלת חיבורים
+            if (!connResponse.ok) {
+                throw new Error(`HTTP error! status: ${connResponse.status}`);
             }
-
-            const data = await response.json();
-
-            if (data.success) {
-                // עדכון טבלת החיבורים במצב צפייה בלבד
-                this.updateConnectionsTable(data.connections || []);
+            const connData = await connResponse.json();
+            if (connData.success) {
+                this.updateConnectionsTable(connData.connections || []);
             } else {
-                throw new Error(data.error || 'שגיאה בטעינת נתוני חיבורים');
+                throw new Error(connData.error || 'שגיאה בטעינת חיבורים');
             }
+
+            // עדכון טבלת הזנות חשמל
+            if (feedsResponse.ok) {
+                const feedsData = await feedsResponse.json();
+                if (feedsData.success) {
+                    this.updatePowerFeedsTable(feedsData.feeds || []);
+                } else {
+                    this.updatePowerFeedsTable([]);
+                }
+            } else {
+                // אם endpoint לא קיים עדיין - הצג ריק בשקט
+                this.updatePowerFeedsTable([]);
+            }
+
+            // ── עדכון סטטוס "הושלם" לשתי הטבלאות ──
+            this._currentCompletionStatus = {};
+
+            if (statusResponse.ok) {
+                try {
+                    const statusData = await statusResponse.json();
+                    if (statusData.success && statusData.status) {
+                        this._currentCompletionStatus = statusData.status;
+                        this._applyCompletionStatus(statusData.status);
+                    }
+                } catch (err) {
+                    console.warn('[Completion] Could not load status:', err);
+                }
+            } else {
+                // אין סטטוס - איפוס הכפתורים למצב ברירת מחדל
+                this._applyCompletionStatus({
+                    connectionsCompleted: false,
+                    powerFeedsCompleted:  false
+                });
+            }
+
         } catch (error) {
             console.error('Error loading equipment connections:', error);
             document.getElementById('connectionsTableBody').innerHTML = `
-        <tr>
-            <td colspan="5" class="error-cell">
-                <div class="error-message"><i class="fas fa-exclamation-triangle"></i> שגיאה בטעינת נתוני חיבורים: ${error.message}</div>
-            </td>
-        </tr>`;
+                <tr>
+                    <td colspan="6" class="error-cell">
+                        <div class="error-message">
+                            <i class="fas fa-exclamation-triangle"></i> 
+                            שגיאה בטעינת נתונים: ${error.message}
+                        </div>
+                    </td>
+                </tr>`;
         }
 
         // בדיקת הרשאת עריכה
@@ -1441,146 +3089,550 @@ class DataCenterManager {
     }
 
     /**
+     * הוספת badge "הושלם" לפריט ציוד
+     * @param {HTMLElement} item   - אלמנט הציוד
+     * @param {Object}      status - { connectionsCompleted, powerFeedsCompleted }
+     * @private
+     */
+    _addEquipmentCompletionBadge(item, status) {
+        // ── הסרת badge ישן ──
+        item.querySelector('.equipment-completion-badge')?.remove();
+
+        const connDone  = status?.connectionsCompleted ?? false;
+        const powerDone = status?.powerFeedsCompleted  ?? false;
+
+        if (!connDone && !powerDone) return;
+
+        // ── קבע צבע, תיאור ואייקון לפי שילוב ──
+        let color, titleText, symbol;
+
+        if (connDone && powerDone) {
+            color     = '#22c55e';
+            titleText = 'חיבורים וחשמל הושלמו';
+            symbol    = '✓✓';
+        } else if (connDone) {
+            color     = '#3b82f6';
+            titleText = 'חיבורים הושלמו';
+            symbol    = '✓';
+        } else {
+            color     = '#f59e0b';
+            titleText = 'הזנות חשמל הושלמו';
+            symbol    = '✓';
+        }
+
+        // ── וודא position: relative על הציוד ──
+        if (getComputedStyle(item).position === 'static') {
+            item.style.position = 'relative';
+        }
+
+        // ── צור badge ──
+        const badge = document.createElement('span');
+        badge.className = 'equipment-completion-badge';
+        badge.title     = titleText;
+        badge.textContent = symbol;
+
+        badge.style.cssText = `
+            position: absolute;
+            top: 50%;
+            left: 10px;
+            min-width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: ${color};
+            box-shadow: 0 0 4px ${color}99;
+            pointer-events: none;
+            z-index: 5;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: 1.5px solid white;
+            font-size: 7px;
+            font-weight: bold;
+            color: white;
+            line-height: 1;
+            padding: 0 1px;
+        `;
+
+        item.appendChild(badge);
+
+        // ── data attribute לסינון CSS עתידי ──
+        item.setAttribute('data-completion',
+            connDone && powerDone ? 'both'
+            : connDone  ? 'connections'
+            : 'powerfeeds'
+        );
+    }
+
+    /**
+     * טעינת אינדיקטורי "הושלם" לפריטי ציוד בארון
+     * @param {string} rackId - מזהה הארון
+     */
+    async loadEquipmentCompletionIndicators(rackId) {
+        try {
+            const response = await fetch(
+                `/DataCenter/GetAllCompletionStatuses` +
+                `?dataCenterType=${this.currentDataCenter}`
+            );
+
+            if (!response.ok) return;
+
+            const data = await response.json();
+            if (!data.success || !Array.isArray(data.statuses)) return;
+
+            const rackIdNorm = (rackId || '').trim().toLowerCase();
+
+            // ── בנה מפה: startPosition → status ──
+            const statusMap = {};
+
+            data.statuses.forEach(s => {
+                const sRackId = (
+                    s.RackId || s.rackId || ''
+                ).trim().toLowerCase();
+
+                const sStartPos = parseInt(
+                    s.StartPosition ?? s.startPosition ?? 0
+                );
+
+                const sConnDone =
+                    s.HasConnectionsCompleted ??
+                    s.hasConnectionsCompleted ??
+                    false;
+
+                const sPowerDone =
+                    s.HasPowerFeedsCompleted ??
+                    s.hasPowerFeedsCompleted ??
+                    false;
+
+                // ── התאם רק לארון הנוכחי ──
+                if (sRackId === rackIdNorm &&
+                    sStartPos > 0 &&
+                    (sConnDone || sPowerDone)) {
+
+                    statusMap[sStartPos] = {
+                        connectionsCompleted: sConnDone,
+                        powerFeedsCompleted:  sPowerDone
+                    };
+                }
+            });
+
+            if (Object.keys(statusMap).length === 0) return;
+
+            // ── עדכן פריטי ציוד לפי מיקום ──
+            const equipmentItems = document.querySelectorAll(
+                '#rackContainer .equipment-item'
+            );
+
+            equipmentItems.forEach(item => {
+                const itemPos = parseInt(
+                    item.getAttribute('data-position') || '0'
+                );
+                if (itemPos <= 0) return;
+
+                const status = statusMap[itemPos];
+                if (!status) return;
+
+                this._addEquipmentCompletionBadge(item, status);
+            });
+
+        } catch (error) {
+            console.warn(
+                '[CompletionIndicators] Could not load:', error.message
+            );
+        }
+    }
+
+    /**
+     * שינוי סטטוס "הושלם" לטבלה שלמה
+     * @param {string} tableType - 'connections' | 'powerfeeds'
+     */
+    async toggleCompletionStatus(tableType) {
+        if (!this.currentEquipment) {
+            this._notify('לא נבחר ציוד', 'error');
+            return;
+        }
+
+        const btnId = tableType === 'connections'
+            ? 'markConnectionsCompleteBtn'
+            : 'markPowerFeedsCompleteBtn';
+
+        const btn = document.getElementById(btnId);
+
+        // ── קבע את הסטטוס ההפוך ──
+        const currentStatus = this._currentCompletionStatus || {};
+        const currentlyCompleted = tableType === 'connections'
+            ? (currentStatus.connectionsCompleted ?? false)
+            : (currentStatus.powerFeedsCompleted  ?? false);
+
+        const newIsCompleted = !currentlyCompleted;
+
+        // ── נעל כפתור למניעת לחיצות כפולות ──
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> שומר...';
+        }
+
+        try {
+            const response = await fetch(
+                '/DataCenter/SetCompletionStatus', {
+                method:      'POST',
+                headers:     { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                    rackId:         this.currentEquipment.rackId,
+                    dataCenterType: this.currentDataCenter,
+                    startPosition:  this.currentEquipment.startPosition,
+                    tableType,
+                    isCompleted:    newIsCompleted
+                })
+            });
+
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const data = await response.json();
+
+            if (!data.success) {
+                throw new Error(data.error || 'שגיאה בשמירת הסטטוס');
+            }
+
+            // ── עדכן סטטוס מקומי ──
+            this._currentCompletionStatus = data.status;
+
+            // ── עדכן ויזואלי של הכפתורים ──
+            this._applyCompletionStatus(data.status);
+
+            // ── עדכן badge על הארון במפה ──
+            this._updateRackCompletionBadge(
+                this.currentEquipment.rackId,
+                data.status
+            );
+
+            // ── עדכן badge על הציוד בתצוגת הארון ──
+            this._updateEquipmentItemBadge(
+                this.currentEquipment.startPosition,
+                data.status
+            );
+
+            this._notify(data.message,
+                newIsCompleted ? 'success' : 'info');
+
+        } catch (error) {
+            console.error('[Completion] Error:', error);
+            this._notify(
+                `שגיאה בשמירת הסטטוס: ${error.message}`, 'error');
+
+            // ── שחזר את מצב הכפתור ──
+            if (btn) {
+                this._applyCompletionButton(
+                    btn, currentlyCompleted,
+                    null, null, tableType);
+            }
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    /**
+     * עדכון badge "הושלם" על פריט ציוד ספציפי בתצוגת הארון
+     * נקרא אחרי שמירת סטטוס הושלם - מעדכן בזמן אמת
+     * @param {number} startPosition - מיקום ה-U של הציוד
+     * @param {Object} status        - { connectionsCompleted, powerFeedsCompleted }
+     * @private
+     */
+    _updateEquipmentItemBadge(startPosition, status) {
+        if (!startPosition) return;
+
+        const item = document.querySelector(
+            `#rackContainer .equipment-item[data-position="${startPosition}"]`
+        );
+
+        if (!item) return;
+
+        this._addEquipmentCompletionBadge(item, status);
+    }
+
+    /**
+     * החלת סטטוס הושלם על שני הכפתורים
+     * @param {Object} status
+     * @private
+     */
+    _applyCompletionStatus(status) {
+        if (!status) return;
+
+        const connBtn  =
+            document.getElementById('markConnectionsCompleteBtn');
+        const powerBtn =
+            document.getElementById('markPowerFeedsCompleteBtn');
+
+        if (connBtn) {
+            this._applyCompletionButton(
+                connBtn,
+                status.connectionsCompleted  ?? false,
+                status.connectionsCompletedBy,
+                status.connectionsCompletedAt,
+                'connections'
+            );
+        }
+
+        if (powerBtn) {
+            this._applyCompletionButton(
+                powerBtn,
+                status.powerFeedsCompleted  ?? false,
+                status.powerFeedsCompletedBy,
+                status.powerFeedsCompletedAt,
+                'powerfeeds'
+            );
+        }
+    }
+
+    /**
+     * עדכון ויזואלי של כפתור הושלם אחד
+     * @param {HTMLElement} btn
+     * @param {boolean}     isCompleted
+     * @param {string|null} completedBy
+     * @param {string|null} completedAt  - ISO string
+     * @param {string}      tableType
+     * @private
+     */
+    _applyCompletionButton(btn, isCompleted,
+                        completedBy, completedAt, tableType) {
+        if (!btn) return;
+
+        btn.classList.remove('completed', 'not-completed');
+
+        const isConn = tableType === 'connections';
+        const icon   = isConn ? 'fa-plug'  : 'fa-bolt';
+        const color  = isConn ? '#3b82f6'  : '#f59e0b';
+        const label  = isConn ? 'חיבורים' : 'חשמל';
+
+        if (isCompleted) {
+            btn.classList.add('completed');
+
+            const dateStr = completedAt
+                ? new Date(completedAt).toLocaleDateString('he-IL', {
+                    day: '2-digit', month: '2-digit',
+                    year: 'numeric', hour: '2-digit',
+                    minute: '2-digit',
+                    timeZone: 'UTC'
+                })
+                : '';
+
+            btn.innerHTML = `
+                <i class="fas fa-check-circle"
+                style="color:#22c55e; font-size:1rem;"></i>
+                ${label} הושלם
+                ${completedBy || dateStr ? `
+                    <small style="
+                        display: block;
+                        font-size: 0.7rem;
+                        opacity: 0.8;
+                        margin-top: 2px;
+                        font-weight: normal;">
+                        ${completedBy
+                            ? this._escapeHtml(completedBy) : ''}
+                        ${dateStr ? `| ${dateStr}` : ''}
+                    </small>` : ''}`;
+
+            btn.title =
+                `סומן כהושלם` +
+                (completedBy ? ` ע"י ${completedBy}` : '') +
+                (dateStr ? ` ב-${dateStr}` : '') +
+                '\nלחץ לביטול הסימון';
+        } else {
+            btn.classList.add('not-completed');
+            btn.innerHTML = `
+                <i class="fas ${icon}"
+                style="color:${color};"></i>
+                סמן ${label} כהושלם`;
+            btn.title = `סמן את כל טבלת ה${label} כהושלמה`;
+        }
+    }
+
+    /**
+     * עדכון badge "הושלם" על הארון במפה
+     * @param {string} rackId
+     * @param {Object} status
+     * @private
+     */
+    _updateRackCompletionBadge(rackId, status) {
+        if (!rackId) return;
+
+        const rackEl = document.querySelector(
+            `.room[data-rack-id="${CSS.escape(rackId)}"],` +
+            `.rack[data-rack-id="${CSS.escape(rackId)}"]`
+        );
+        if (!rackEl) return;
+
+        // ── הסר badge קודם ──
+        rackEl.querySelector('.rack-completion-badge')?.remove();
+        rackEl.removeAttribute('data-completion');
+
+        const connDone  = status?.connectionsCompleted  ?? false;
+        const powerDone = status?.powerFeedsCompleted   ?? false;
+
+        if (!connDone && !powerDone) return;
+
+        // ── וודא position: relative ──
+        if (getComputedStyle(rackEl).position === 'static') {
+            rackEl.style.position = 'relative';
+        }
+
+        // ── קבע צבע ותיאור ──
+        let color, titleText;
+
+        if (connDone && powerDone) {
+            color     = '#22c55e';
+            titleText = 'חיבורים וחשמל הושלמו';
+        } else if (connDone) {
+            color     = '#3b82f6';
+            titleText = 'חיבורים הושלמו';
+        } else {
+            color     = '#f59e0b';
+            titleText = 'הזנות חשמל הושלמו';
+        }
+
+        // ── צור badge ──
+        const badge = document.createElement('span');
+        badge.className = 'rack-completion-badge';
+        badge.title     = titleText;
+
+        badge.style.cssText = `
+            position: absolute;
+            bottom: 2px;
+            left: 2px;
+            width: 6px;
+            height: 6px;
+            min-width: 6px;
+            min-height: 6px;
+            border-radius: 50%;
+            background: ${color};
+            box-shadow: 0 0 4px ${color}99;
+            pointer-events: none;
+            z-index: 3;
+            border: 1.5px solid white;
+        `;
+
+        rackEl.appendChild(badge);
+
+        // ── data attribute לסינון CSS ──
+        rackEl.setAttribute('data-completion',
+            connDone && powerDone ? 'both'
+            : connDone  ? 'connections'
+            : 'powerfeeds');
+    }
+
+    /**
+     * עדכון טבלת הזנות חשמל במצב צפייה
+     * @param {Array} feeds - מערך הזנות חשמל
+     */
+    updatePowerFeedsTable(feeds) {
+        const tableBody = document.getElementById('powerFeedsTableBody');
+        if (!tableBody) return;
+
+        tableBody.innerHTML = '';
+
+        if (!feeds || feeds.length === 0) {
+            tableBody.innerHTML = `
+                <tr>
+                    <td colspan="7" class="empty-cell">
+                        <div class="empty-message">
+                            <i class="fas fa-info-circle"></i> 
+                            אין הזנות חשמל מוגדרות
+                        </div>
+                    </td>
+                </tr>`;
+            return;
+        }
+
+        feeds.forEach(feed => {
+            const row = document.createElement('tr');
+            row.className = 'pf-view-mode-row';
+            row.innerHTML = `
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.socketType || '')}</td>
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.voltage || '')}</td>
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.current || '')}</td>
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.consumption || '')}</td>
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.pdu || '')}</td>
+                <td class="pf-view-mode-cell">
+                    ${this._escapeHtml(feed.notes || '')}</td>
+                <td class="pf-actions-cell" style="display:none;"></td>`;
+            tableBody.appendChild(row);
+        });
+    }
+
+    /**
  * הוספת שורת חיבור חדשה
  */
     addNewConnectionRow() {
         const tableBody = document.getElementById('connectionsTableBody');
 
-        // אם יש שורת "אין נתונים", נסיר אותה
         if (tableBody.querySelector('.empty-cell')) {
             tableBody.innerHTML = '';
         }
 
-        // יצירת שורה חדשה
         const row = document.createElement('tr');
-        row.className = 'edit-mode-row'; // הוספת מחלקת מצב עריכה
+        row.className = 'edit-mode-row';
         row.innerHTML = `
-    <td class="edit-mode-cell">
-        <input type="number" class="connection-port" value="1" min="1">
-    </td>
-    <td class="edit-mode-cell">
-        <select class="connection-type">
-            <option value="RJ45">RJ45</option>
-            <option value="Optic">Optic</option>
-            <option value="IDRAC">IDRAC</option>
-            <option value="MGMT">MGMT</option>
-            <option value="ILO">ILO</option>
-            <option value="MPO">MPO</option>
-            <option value="MTP">MTP</option>
-            <option value="DAC">DAC</option>
-            <option value="Other">Other</option>
-        </select>
-    </td>
-    <td class="edit-mode-cell">
-        <select class="connection-speed">
-            <option value="" selected>בחר</option>
-            <option value="1G">1G</option>
-            <option value="10G">10G</option>
-            <option value="16G">16G</option>
-            <option value="25G">25G</option>
-            <option value="32G">32G</option>
-            <option value="100G">100G</option>
-        </select>
-    </td>
-    <td class="edit-mode-cell">
-        <div class="connection-target-fields" style="display: flex; flex-direction: row; gap: 5px;">
-            <div class="target-field">
-                <label>שם ציוד:</label>
-                <div class="autocomplete-container">
-                    <input type="text" class="equipment-name-input" value="" placeholder="הקלד לחיפוש...">
-                    <div class="autocomplete-dropdown" style="display: none;"></div>
-                </div>
-            </div>
-            <div class="target-field">
-                <label>ארון:</label>
-                <input type="text" class="rack-id-input" value="">
-            </div>
-            <div class="target-field">
-                <label>מיקום U:</label>
-                <input type="number" class="position-input" value="" min="1" max="42">
-            </div>
-            <div class="target-field">
-                <label>פורט:</label>
-                <input type="number" class="target-port-input" value="1" min="1">
-            </div>
-        </div>
-    </td>
-    <td class="edit-mode-cell">
-        <input type="text" class="connection-description" value="">
-    </td>
-    <td class="actions-cell">
-        <button class="btn-delete-connection" onclick="dataCenterManager.deleteConnectionRow(this)">
-            <i class="fas fa-trash"></i>
-        </button>
-    </td>`;
+            <td class="edit-mode-cell">
+                <input type="text" 
+                    class="connection-port" 
+                    value="1" 
+                    placeholder="1 / SFP1 / 1-2">
+            </td>
+            <td class="edit-mode-cell">
+                <select class="connection-type">
+                    <option value="RJ45">RJ45</option>
+                    <option value="Optic">Optic</option>
+                    <option value="IDRAC">IDRAC</option>
+                    <option value="MGMT">MGMT</option>
+                    <option value="ILO">ILO</option>
+                    <option value="MPO-3">MPO-3</option>
+                    <option value="MPO-4">MPO-4</option>
+                    <option value="MPO-12">MPO-12</option>
+                    <option value="MTP">MTP</option>
+                    <option value="DAC">DAC</option>
+                    <option value="Other">Other</option>
+                </select>
+            </td>
+            <td class="edit-mode-cell">
+                <select class="connection-speed">
+                    <option value="" selected>בחר</option>
+                    <option value="1MB">1MB</option>
+                    <option value="100MB">100MB</option>
+                    <option value="1G">1G</option>
+                    <option value="10G">10G</option>
+                    <option value="16G">16G</option>
+                    <option value="25G">25G</option>
+                    <option value="32G">32G</option>
+                    <option value="100G">100G</option>
+                </select>
+            </td>
+            <td class="edit-mode-cell">
+                ${this._buildConnectionTargetHTML()}
+            </td>
+            <td class="edit-mode-cell">
+                <input type="text" class="connection-description" value="">
+            </td>
+            <td class="actions-cell">
+                <button class="btn-delete-connection" 
+                        onclick="dataCenterManager.deleteConnectionRow(this)">
+                    <i class="fas fa-trash"></i>
+                </button>
+            </td>`;
+
         tableBody.appendChild(row);
 
-        // הוספת פונקציונליות השלמה אוטומטית לשדה שם הציוד
-        const targetCell = row.querySelector('td:nth-child(4)'); // שינוי מ-3 ל-4 בגלל הוספת עמודת המהירות
-        const equipmentInput = targetCell.querySelector('.equipment-name-input');
-        const dropdown = targetCell.querySelector('.autocomplete-dropdown');
-        const rackInput = targetCell.querySelector('.rack-id-input');
-        const positionInput = targetCell.querySelector('.position-input');
-
-        // קבלת רשימת כל הציודים
+        // הגדרת autocomplete לשורה החדשה
+        const targetCell   = row.querySelector('td:nth-child(4)');
         const equipmentList = this.getAllEquipmentList();
-
-        // אירוע הקלדה - חיפוש והצגת תוצאות
-        equipmentInput.addEventListener('input', () => {
-            const searchTerm = equipmentInput.value.toLowerCase();
-
-            if (searchTerm.length < 2) {
-                dropdown.style.display = 'none';
-                return;
-            }
-
-            // סינון הציודים לפי מונח החיפוש
-            const filteredEquipment = equipmentList.filter(equip =>
-                equip.name.toLowerCase().includes(searchTerm)
-            );
-
-            // הצגת התוצאות בדרופדאון
-            if (filteredEquipment.length > 0) {
-                dropdown.innerHTML = filteredEquipment.slice(0, 10).map(equip => `
-            <div class="autocomplete-item" 
-                 data-name="${equip.name}" 
-                 data-rack="${equip.rackId}" 
-                 data-position="${equip.position}">
-                <span class="equip-name">${equip.name}</span> |
-                <span class="equip-dataCenterType">${equip.dataCenterType}</span> |
-                <span class="equip-rack">${equip.rackId}</span> | 
-                <span class="equip-position">U${equip.position}</span>
-            </div>
-        `).join('');
-
-                // הוספת אירועי לחיצה על פריטים
-                dropdown.querySelectorAll('.autocomplete-item').forEach(item => {
-                    item.addEventListener('click', () => {
-                        const name = item.getAttribute('data-name');
-                        const rack = item.getAttribute('data-rack');
-                        const position = item.getAttribute('data-position');
-
-                        // עדכון הערכים בשדות המתאימים
-                        equipmentInput.value = name;
-                        rackInput.value = rack;
-                        positionInput.value = position;
-
-                        dropdown.style.display = 'none';
-                    });
-                });
-
-                dropdown.style.display = 'block';
-            } else {
-                dropdown.style.display = 'none';
-            }
-        });
-
-        // סגירת הדרופדאון בלחיצה מחוץ לשדה
-        document.addEventListener('click', (e) => {
-            if (!targetCell.querySelector('.autocomplete-container').contains(e.target)) {
-                dropdown.style.display = 'none';
-            }
-        });
+        this._setupAutocomplete(targetCell, equipmentList);
     }
 
     /**
@@ -1607,13 +3659,11 @@ class DataCenterManager {
  * שמירת חיבורי הציוד
  */
     async saveEquipmentConnections() {
-        // בדיקה שיש ציוד נוכחי
         if (!this.currentEquipment) {
             this._notify('לא נבחר ציוד לשמירת חיבורים', 'error');
             return;
         }
 
-        // *** הוסף: מניעת לחיצה כפולה ***
         const saveBtn = document.getElementById('saveConnectionsBtn');
         if (saveBtn) {
             saveBtn.disabled = true;
@@ -1621,35 +3671,32 @@ class DataCenterManager {
         }
 
         try {
-            // איסוף נתוני החיבורים מהטבלה
+            // ── איסוף חיבורים ──
             const connections = [];
-            const rows = document.querySelectorAll('#connectionsTableBody tr.edit-mode-row');
+            const rows = document.querySelectorAll(
+                '#connectionsTableBody tr.edit-mode-row');
 
             rows.forEach(row => {
-                const portInput = row.querySelector('.connection-port');
-                const typeSelect = row.querySelector('.connection-type');
+                const portInput        = row.querySelector('.connection-port');
+                const typeSelect       = row.querySelector('.connection-type');
                 const equipmentNameInput = row.querySelector('.equipment-name-input');
-                const rackIdInput = row.querySelector('.rack-id-input');
-                const positionInput = row.querySelector('.position-input');
-                const targetPortInput = row.querySelector('.target-port-input');
+                const rackIdInput      = row.querySelector('.rack-id-input');
+                const positionInput    = row.querySelector('.position-input');
+                const targetPortInput  = row.querySelector('.target-port-input');
                 const descriptionInput = row.querySelector('.connection-description');
-                const speedSelect = row.querySelector('.connection-speed');
+                const speedSelect      = row.querySelector('.connection-speed');
 
                 if (portInput && typeSelect && equipmentNameInput && descriptionInput) {
-                    // בניית מחרוזת "מחובר אל" בפורמט המבוקש
                     let connectedTo = '';
                     const equipmentName = equipmentNameInput.value.trim();
-                    const rackId = rackIdInput.value.trim();
-                    const position = positionInput.value.trim();
-                    const targetPort = targetPortInput.value.trim();
+                    const rackId        = rackIdInput?.value.trim()      || '';
+                    const position      = positionInput?.value.trim()    || '';
+                    const targetPort    = targetPortInput?.value.trim()  || '';
 
-                    // אם יש שם ציוד, נבנה את המחרוזת המלאה
                     if (equipmentName) {
-                        connectedTo = `${equipmentName}`;
-                        // אם יש גם ארון ומיקום, נוסיף אותם בסוגריים
+                        connectedTo = equipmentName;
                         if (rackId && position) {
                             connectedTo += ` (${rackId} / U-${position}`;
-                            // אם יש גם מספר פורט, נוסיף אותו
                             if (targetPort) {
                                 connectedTo += ` / PORT ${targetPort}`;
                             }
@@ -1657,37 +3704,46 @@ class DataCenterManager {
                         }
                     }
 
+                    // portInput עכשיו טקסט חופשי
+                    const portValue = portInput.value.trim();
+
                     connections.push({
-                        port: parseInt(portInput.value) || 0,
-                        type: typeSelect.value,
-                        speed: speedSelect.value,
-                        connectedTo: connectedTo,
+                        port:        portValue,
+                        type:        typeSelect.value,
+                        speed:       speedSelect?.value || '',
+                        connectedTo,
                         description: descriptionInput.value
                     });
                 }
             });
 
-            // *** הוסף: retry logic בצד הלקוח ***
+            // ── איסוף הזנות חשמל ──
+            const powerFeeds = this._collectPowerFeedsFromTable();
+
+            // ── שמירה עם retry ──
             const maxRetries = 3;
             let lastError = null;
 
             for (let attempt = 0; attempt < maxRetries; attempt++) {
                 try {
                     if (attempt > 0) {
-                        // המתן לפני ניסיון חוזר
-                        await new Promise(resolve => setTimeout(resolve, 500 * attempt));
-                        this._notify(`מנסה שוב... (${attempt + 1}/${maxRetries})`, 'info');
+                        await new Promise(resolve =>
+                            setTimeout(resolve, 500 * attempt));
+                        this._notify(
+                            `מנסה שוב... (${attempt + 1}/${maxRetries})`, 'info');
                     }
 
-                    const response = await fetch(`/DataCenter/SaveEquipmentConnections`, {
+                    const response = await fetch(
+                        `/DataCenter/SaveEquipmentConnections`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            equipmentId: this.currentEquipment.name,
-                            rackId: this.currentEquipment.rackId,
+                            equipmentId:   this.currentEquipment.name,
+                            rackId:        this.currentEquipment.rackId,
                             dataCenterType: this.currentDataCenter,
                             startPosition: this.currentEquipment.startPosition,
-                            connections: connections
+                            connections,
+                            powerFeeds      // ← חדש
                         })
                     });
 
@@ -1698,20 +3754,19 @@ class DataCenterManager {
                     const data = await response.json();
 
                     if (data.success) {
-                        this._notify('החיבורים נשמרו בהצלחה', 'success');
+                        this._notify('החיבורים וההזנות נשמרו בהצלחה', 'success');
                         this.showEquipmentConnectionsModal(
                             this.currentEquipment.name,
                             this.currentEquipment.rackId,
                             this.currentEquipment.startPosition
                         );
-                        return; // הצלחה - צא
+                        return;
                     } else {
-                        // *** בדוק אם זו שגיאת נעילת קובץ ***
                         if (data.error && data.error.includes('נעול')) {
                             lastError = data.error;
-                            continue; // נסה שוב
+                            continue;
                         }
-                        throw new Error(data.error || 'שגיאה בשמירת החיבורים');
+                        throw new Error(data.error || 'שגיאה בשמירה');
                     }
                 } catch (fetchError) {
                     lastError = fetchError.message;
@@ -1719,17 +3774,15 @@ class DataCenterManager {
                 }
             }
 
-            // אם הגענו לכאן - כל הניסיונות נכשלו
-            throw new Error(lastError || 'שגיאה בשמירת החיבורים לאחר מספר ניסיונות');
+            throw new Error(lastError || 'שגיאה בשמירה לאחר מספר ניסיונות');
 
         } catch (error) {
             console.error('Error saving equipment connections:', error);
-            this._notify(`שגיאה בשמירת החיבורים: ${error.message}`, 'error');
+            this._notify(`שגיאה בשמירה: ${error.message}`, 'error');
         } finally {
-            // *** שחרר את הכפתור תמיד ***
             if (saveBtn) {
                 saveBtn.disabled = false;
-                saveBtn.innerHTML = '<i class="fas fa-save"></i> שמור חיבורים';
+                saveBtn.innerHTML = '<i class="fas fa-save"></i> שמור';
             }
         }
     }
@@ -1881,7 +3934,9 @@ class DataCenterManager {
                 <option value="IDRAC" ${connection.type === 'IDRAC' ? 'selected' : ''}>IDRAC</option>
                 <option value="MGMT" ${connection.type === 'MGMT' ? 'selected' : ''}>MGMT</option>
                 <option value="ILO" ${connection.type === 'ILO' ? 'selected' : ''}>ILO</option>
-                <option value="MPO" ${connection.type === 'MPO' ? 'selected' : ''}>MPO</option>
+                <option value="MPO-3" ${connection.type === 'MPO-3' ? 'selected' : ''}>MPO-3</option>
+                <option value="MPO-4" ${connection.type === 'MPO-4' ? 'selected' : ''}>MPO-4</option>
+                <option value="MPO-12" ${connection.type === 'MPO-12' ? 'selected' : ''}>MPO-12</option>
                 <option value="MTP" ${connection.type === 'MTP' ? 'selected' : ''}>MTP</option>
                 <option value="DAC" ${connection.type === 'DAC' ? 'selected' : ''}>DAC</option>
                 <option value="Other" ${connection.type === 'Other' || !connection.type ? 'selected' : ''}>Other</option>
@@ -1890,6 +3945,8 @@ class DataCenterManager {
         <td class="edit-mode-cell">
             <select class="connection-speed">
                 <option value="" ${!connection.speed ? 'selected' : ''}>בחר</option>
+                <option value="1MB" ${connection.speed === '1MB' ? 'selected' : ''}>1MB</option>
+                <option value="100MB" ${connection.speed === '100MB' ? 'selected' : ''}>100MB</option>
                 <option value="1G" ${connection.speed === '1G' ? 'selected' : ''}>1G</option>
                 <option value="10G" ${connection.speed === '10G' ? 'selected' : ''}>10G</option>
                 <option value="16G" ${connection.speed === '16G' ? 'selected' : ''}>16G</option>
@@ -3161,7 +5218,14 @@ class DataCenterManager {
     async showRackDetails(rackId) {
         // הצגת מצב טעינה
         document.getElementById('rackContainer').innerHTML = '<div class="loading-spinner"><i class="fas fa-spinner fa-spin"></i><span>טוען נתונים...</span></div>';
-        document.getElementById('rackTitle').textContent = `ארון ${rackId} - באתר ${this.currentDataCenter === 'PT' ? 'פתח תקווה' : 'רמת גן'}`;
+        const siteLabel = this.currentDataCenter === 'PT'
+            ? 'פתח תקווה'
+            : (this.currentDataCenter === 'RG' ? 'רמת גן' : (this._layoutSiteName || ''));
+        const rackName = this.getRackName(rackId);
+        const openedU = this.getRackUSize(rackId);
+        const sizeNote = this._rackNameById?.[rackId] ? ` · ${openedU}U` : '';
+        document.getElementById('rackTitle').textContent =
+            `ארון ${rackName}${sizeNote} - באתר ${siteLabel}`;
         document.getElementById('rackDetailsModal').style.display = 'flex';
 
         try {
@@ -3189,6 +5253,12 @@ class DataCenterManager {
                 // הוספת אירועי לחיצה ימנית לפריטי ציוד
                 this.setupEquipmentContextMenu();
             }
+
+            // *** טעינת אינדיקטורים - await כדי שה-DOM יהיה מוכן ***
+            await Promise.all([
+                this.loadEquipmentConnectionsIndicators(rackId),
+                this.loadEquipmentCompletionIndicators(rackId)
+            ]);
 
             // טעינת מטריקות נוכחיות של הארון
             try {
@@ -3487,28 +5557,60 @@ class DataCenterManager {
     * @param {string} searchTerm - מונח החיפוש
     * @returns {string} - קוד HTML
     */
+    getRackUSize(rackId) {
+        const known = this._rackUSizeById && rackId ? this._rackUSizeById[rackId] : 0;
+        return known || 42;
+    }
+
+    getRackName(rackId) {
+        const known = this._rackNameById && rackId ? this._rackNameById[rackId] : '';
+        return known || rackId;
+    }
+
+    rackShellAttrs(rackId) {
+        const uSize = this.getRackUSize(rackId);
+        const name = this.getRackName(rackId);
+        const named = !!(this._rackNameById && this._rackNameById[rackId]);
+        const header = named && uSize !== 42 ? `${name} · ${uSize}U` : name;
+        if (!named || uSize === 42) {
+            return { uSize, header, unitsAttr: '', unitsClass: '', numbers: '', layout: named };
+        }
+        const height = Math.round(630 * uSize / 42);
+        const numbers = Array.from({ length: uSize }, (_, i) => `<span>${uSize - i}</span>`).join('');
+        return {
+            uSize,
+            header,
+            unitsAttr: ` data-u-size="${uSize}" style="height:${height}px;--rack-u:${uSize};--unit-height:calc(100% / ${uSize});"`,
+            unitsClass: ' u-sized',
+            numbers,
+            layout: true
+        };
+    }
+
     generateRackHTML(rackId, rackData, searchTerm = '') {
+        const shell = this.rackShellAttrs(rackId);
+        const layoutClass = shell.layout ? ' layout-rack' : '';
         if (!rackData || rackData.length === 0) {
-            return `
-        <div class="rack-container">
-            <div class="rack-header">${rackId}</div>
-            <div class="rack-units">
-                <div class="unit-numbers"></div>
-                <div class="equipment-container">
-                    <div class="empty-rack-message" 
-                         style="color:white;text-align:center;padding:20px;font-size:0.8rem;">
+            const emptyNote = shell.layout
+                ? ''
+                : `<div class="empty-rack-message">
                         <i class="fas fa-info-circle"></i><br>אין נתונים
-                    </div>
-                </div>
+                    </div>`;
+            return `
+        <div class="rack-container${layoutClass}">
+            <div class="rack-header">${shell.header}</div>
+            <div class="rack-units${shell.unitsClass}"${shell.unitsAttr}>
+                <div class="unit-numbers">${shell.numbers}</div>
+                <div class="equipment-container">${emptyNote}</div>
             </div>
         </div>`;
         }
 
         let html = `
-    <div class="rack-container">
-        <div class="rack-header">${rackId}</div>
-        <div class="rack-units">
-            <div class="unit-numbers"></div>
+    <div class="rack-container${layoutClass}">
+        <div class="rack-header">${shell.header}</div>
+        <div class="rack-units${shell.unitsClass}"${shell.unitsAttr}>
+            <div class="unit-numbers">${shell.numbers}</div>
             <div class="equipment-container">`;
 
         // Add equipment items with search highlighting and make them clickable
@@ -3530,12 +5632,15 @@ class DataCenterManager {
                 equipmentName.toLowerCase().includes(searchTerm.toLowerCase());
 
             const highlightClass = isMatch ? 'search-highlight-equipment' : '';
+            const posStyle = shell.uSize === 42
+                ? ''
+                : ` style="top:${((shell.uSize - topPosition) / shell.uSize) * 100}%;height:${(sizeUnits / shell.uSize) * 100}%;"`;
 
             html += `
         <div class="equipment-item pos-${topPosition} size-${sizeUnits} 
                     type-${equipmentType} ${highlightClass} clickable-equipment"
              data-position="${startPosition}"
-             title="${equipmentName}">
+             title="${equipmentName}"${posStyle}>
             <div class="equipment-info">
                 <div class="model-name" 
                      style="font-size: ${fontSize};" 
@@ -4595,7 +6700,9 @@ class DataCenterManager {
 
             if (!checkData.isAvailable) {
                 const topPos = startPosition + sizeUnits - 1;
-                this._notify(`שגיאה: מיקום U${startPosition}–U${topPos} כבר תפוס`, 'error');
+                this._notify(
+                    `שגיאה: מיקום U${startPosition}–U${topPos} בארון ${this.getRackName(rackId)} כבר תפוס`,
+                    'error');
                 return { success: false, error: 'המיקום כבר תפוס' };
             }
 
@@ -4619,6 +6726,9 @@ class DataCenterManager {
                 this._notify('הציוד נוסף בהצלחה', 'success');
 
                 // עדכון נתוני הארון בזיכרון המקומי
+                if (!this.racksData[dataCenterType]) {
+                    this.racksData[dataCenterType] = {};
+                }
                 if (!this.racksData[dataCenterType][rackId]) {
                     this.racksData[dataCenterType][rackId] = [];
                 }
@@ -4827,6 +6937,12 @@ class DataCenterManager {
         const form = document.getElementById('equipmentEditForm');
 
         form.reset();
+
+        const uLimit = this.getRackUSize(this.currentRack?.id);
+        const startLimit = document.getElementById('equipmentStartPosition');
+        const sizeLimit = document.getElementById('equipmentSizeUnits');
+        if (startLimit) startLimit.max = String(uLimit);
+        if (sizeLimit) sizeLimit.max = String(uLimit);
 
         // ניקוי שדות נסתרים
         document.getElementById('originalStartPosition').value = '';
@@ -5089,8 +7205,9 @@ class DataCenterManager {
         const rackData = this.racksData[this.currentDataCenter]?.[rackId] || [];
 
         // ***  קריאה נכונה של שמות השדות (PascalCase מהשרת) ***
+        const uLimit = this.getRackUSize(rackId);
         const uMap = {};
-        for (let u = 1; u <= 42; u++) uMap[u] = null;
+        for (let u = 1; u <= uLimit; u++) uMap[u] = null;
 
         rackData.forEach(item => {
             // *** תיקון: תמיכה בשני פורמטים של שמות שדות ***
@@ -5114,11 +7231,11 @@ class DataCenterManager {
 
         // גובה שורה בסיסי לכל U
         const ROW_H = 18;
-        // בניית שורות הארון מ-U42 עד U1
+        // בניית שורות הארון מגודל הארון (42U / 48U / 52U) עד U1
         // כל ציוד מקבל בלוק אחד בגובה size*ROW_H
         // כל U פנוי מקבל שורה בגובה ROW_H
         let rackRowsHTML = '';
-        let u = 42;
+        let u = uLimit;
 
         while (u >= 1) {
             const cell = uMap[u];
@@ -5521,9 +7638,10 @@ class DataCenterManager {
         const isEdit = originalStartPosition !== '';
 
         const endPosition = startPosition + sizeUnits - 1; // endPosition = U עליון
-        if (startPosition <= 0 || startPosition > 42 ||
-            endPosition > 42 || sizeUnits <= 0) {
-            const msg = 'הציוד חורג מגודל הארון';
+        const rackLimit = this.getRackUSize(targetRackId);
+        if (startPosition <= 0 || startPosition > rackLimit ||
+            endPosition > rackLimit || sizeUnits <= 0) {
+            const msg = `הציוד חורג מגודל הארון (${rackLimit}U)`;
             startPositionInput.setCustomValidity(msg);
             if (errorMessageElement) {
                 errorMessageElement.textContent = msg;
@@ -5554,9 +7672,21 @@ class DataCenterManager {
             const response = await fetch(checkUrl);
             const data = await response.json();
 
+            if (!response.ok) {
+                const msg = data.error || 'שגיאה בבדיקת מיקום';
+                startPositionInput.setCustomValidity(msg);
+                if (errorMessageElement) {
+                    errorMessageElement.textContent = msg;
+                    errorMessageElement.classList.add('show');
+                    errorMessageElement.style.display = 'flex';
+                }
+                if (submitBtn) submitBtn.disabled = true;
+                return;
+            }
+
             if (!data.isAvailable) {
                 const msg = `מיקום U${startPosition}–U${endPosition}` +
-                    ` בארון ${targetRackId} תפוס`;
+                    ` בארון ${this.getRackName(targetRackId)} תפוס`;
                 startPositionInput.setCustomValidity(msg);
                 if (errorMessageElement) {
                     errorMessageElement.textContent = msg;
@@ -5785,10 +7915,15 @@ class DataCenterManager {
             const checkResponse = await fetch(checkUrl);
             const checkData = await checkResponse.json();
 
+            if (!checkResponse.ok) {
+                this._notify(checkData.error || 'שגיאה בבדיקת מיקום', 'error');
+                return;
+            }
+
             if (!checkData.isAvailable) {
                 const topPos = startPosition + sizeUnits - 1;
                 this._notify(
-                    `שגיאה: מיקום U${startPosition}–U${topPos} בארון ${newRackId} תפוס`,
+                    `שגיאה: מיקום U${startPosition}–U${topPos} בארון ${this.getRackName(newRackId)} תפוס`,
                     'error');
                 return;
             }
@@ -6785,8 +8920,14 @@ class DataCenterManager {
      * @param {string} dataCenterType - סוג חדר השרתים (PT או RG)
      */
     async showDataCenter(dataCenterType) {
+        if (typeof dataCenterType === 'string' && dataCenterType.startsWith('layout:')) {
+            return this.showLayoutRoom(dataCenterType.slice('layout:'.length));
+        }
         this.currentDataCenter = dataCenterType;
         this.createDataCenterModal();
+        if (typeof this.syncFreeSpaceLimit === 'function') {
+            this.syncFreeSpaceLimit(42);
+        }
 
         // עדכון כותרת
         const title = document.getElementById('dataCenterTitle');
@@ -6828,6 +8969,21 @@ class DataCenterManager {
             this.setupRackEventListeners();
             this.addScrapListButton();
 
+            // *** הפעל סקייל רספונסיבי ***
+            requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                    this.applyResponsiveScale();
+                    this.setupResizeObserver();
+                });
+            });
+
+            // *** הוסף: טעינת אינדיקטורי תיעוד לכל הארונות ***
+            // ברקע - לא חוסם את הטעינה
+            this.loadAllRacksDocumentationIndicators(dataCenterType);
+
+            if (this.dataLoadingStatus[dataCenterType]) {
+                this.checkAndUpdateRefreshButton(dataCenterType);
+            }
 
             // *** הפעל סקייל רספונסיבי ***
             // המתן לרינדור

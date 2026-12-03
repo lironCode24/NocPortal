@@ -10,6 +10,7 @@ using System.Drawing;
 using System.Text.RegularExpressions;
 using System.Net.Http;
 using System.Text;
+using NocPortal.Models;
 using NocPortal.Services; 
 
 
@@ -36,7 +37,8 @@ public class DataCenterController : Controller
     private string _helixAccessSecretKey => _secrets.HelixAccessSecret;
     private string _helixTenantId        => _secrets.HelixTenantId;
     private string _helixApiBaseUrl      => _secrets.HelixBaseUrl;
-    private readonly UserService _userService; 
+    private readonly UserService _userService;
+    private readonly RoomLayoutService _roomLayouts; 
 
     private readonly string _scrapFolderPath;
     private readonly string _metricsCacheFolderPath;
@@ -45,10 +47,11 @@ public class DataCenterController : Controller
     private static DateTime _tokenExpiry = DateTime.MinValue;
     
     public DataCenterController(IHttpClientFactory httpClientFactory,
-    SecretsService secrets, UserService userService)
+    SecretsService secrets, UserService userService, RoomLayoutService roomLayouts)
     {
         _httpClientFactory = httpClientFactory;
         _secrets            = secrets;
+        _roomLayouts        = roomLayouts;
         _connectionsFolderPath = Path.Combine(_cacheFolderPath, "connections");
         _metricsCacheFolderPath = Path.Combine(_cacheFolderPath, "metricsCache");
         // וודא שהתיקיות קיימות
@@ -138,10 +141,9 @@ public class DataCenterController : Controller
         try
         {
             // *** forceRefresh = מחק קאש וטען מאקסל מחדש ***
-            if (forceRefresh)
-            {
-                string cacheFilePath = Path.Combine(_cacheFolderPath,
-                    $"datacenter_{dataCenterType}_cache.json");
+                if (forceRefresh)
+                {
+                    string cacheFilePath = DataCenterCacheFilePath(dataCenterType);
 
                 if (System.IO.File.Exists(cacheFilePath))
                 {
@@ -219,8 +221,7 @@ public class DataCenterController : Controller
             }
             else
             {
-                string cacheFilePath = Path.Combine(_cacheFolderPath,
-                    $"datacenter_{dataCenterType}_cache.json");
+                string cacheFilePath = DataCenterCacheFilePath(dataCenterType);
 
                 if (System.IO.File.Exists(cacheFilePath))
                 {
@@ -407,8 +408,7 @@ public class DataCenterController : Controller
     {
         try
         {
-            string cacheFilePath = Path.Combine(_cacheFolderPath,
-                $"datacenter_{dataCenterType}_cache.json");
+            string cacheFilePath = DataCenterCacheFilePath(dataCenterType);
 
             // *** אם קובץ הקאש קיים - תמיד תטען ממנו, ללא בדיקת תוקף ***
             if (System.IO.File.Exists(cacheFilePath))
@@ -472,9 +472,26 @@ public class DataCenterController : Controller
         }
     }
 
+    private string DataCenterCacheFilePath(string dataCenterType)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var safe = new string((dataCenterType ?? "unknown")
+            .Select(ch => invalid.Contains(ch) ? '_' : ch)
+            .ToArray());
+        if (string.IsNullOrWhiteSpace(safe))
+            safe = "unknown";
+        return Path.Combine(_cacheFolderPath, $"datacenter_{safe}_cache.json");
+    }
+
     private Dictionary<string, List<object>> LoadRacksDataFromExcelDirectly(string dataCenterType)
     {
         var racksData = new Dictionary<string, List<object>>();
+        if (!string.IsNullOrEmpty(dataCenterType) &&
+            dataCenterType.StartsWith("layout:", StringComparison.OrdinalIgnoreCase))
+        {
+            return racksData;
+        }
+
         string excelFilePath = dataCenterType == "RG" ? _excelFilePathRG : _excelFilePathPT;
         
         if (!System.IO.File.Exists(excelFilePath))
@@ -703,84 +720,587 @@ public class DataCenterController : Controller
         }
     }
 
-    // הוספת מתודות חדשות לטיפול בחיבורים
+    /// <summary>
+    /// קבלת רשימת כל הציודים שיש להם חיבורים/הזנות מוגדרים בארון
+    /// מחזיר Set של startPositions שיש להם קבצים
+    /// </summary>
     [HttpGet]
-    public IActionResult GetEquipmentConnections(string equipmentId, string rackId, string dataCenterType, int startPosition)
+    public IActionResult GetEquipmentWithConnections(
+        string rackId, string dataCenterType)
     {
         try
         {
-            // ניסיון למצוא את הקובץ עם המזהה החדש שכולל את מיקום ה-U
-            string connectionsFilePath = Path.Combine(_connectionsFolderPath, $"connections_{dataCenterType}_{rackId}_{startPosition}.json");
-            
-            // אם הקובץ לא קיים, ננסה עם השם הישן (לתאימות לאחור)
-            if (!System.IO.File.Exists(connectionsFilePath))
+            if (string.IsNullOrEmpty(rackId) ||
+                string.IsNullOrEmpty(dataCenterType))
             {
-                string sanitizedEquipmentId = new string(equipmentId.Select(c => char.IsLetterOrDigit(c) || c == ' ' || c == '-' || c == '_' ? c : '_').ToArray());
-                connectionsFilePath = Path.Combine(_connectionsFolderPath, $"connections_{dataCenterType}_{rackId}_{sanitizedEquipmentId}.json");
+                return Ok(new { success = true, positions = new List<int>() });
             }
-            
-            // אם גם עכשיו הקובץ לא קיים, נחזיר רשימה ריקה
-            if (!System.IO.File.Exists(connectionsFilePath))
+
+            var positionsWithConnections = new HashSet<int>();
+
+            // ── סריקת כל קבצי החיבורים של הארון ──
+            string connPattern =
+                $"connections_{dataCenterType}_{rackId}_*.json";
+
+            if (Directory.Exists(_connectionsFolderPath))
             {
-                return Ok(new { success = true, connections = new List<object>() });
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, connPattern))
+                {
+                    // חלץ את ה-startPosition משם הקובץ
+                    // פורמט: connections_PT_B1_5.json  → 5
+                    string fileName = Path.GetFileNameWithoutExtension(file);
+                    string[] parts  = fileName.Split('_');
+
+                    // parts[0]=connections, parts[1]=PT/RG,
+                    // parts[2]=rackId (יכול להכיל מקפים), parts[last]=position
+                    if (parts.Length >= 4 &&
+                        int.TryParse(parts[^1], out int pos) &&
+                        pos > 0)
+                    {
+                        // בדוק שיש תוכן בקובץ (לא ריק)
+                        try
+                        {
+                            string json = System.IO.File.ReadAllText(file);
+                            var conns   = ReadConnectionsFlexible(json);
+                            if (conns.Count > 0)
+                                positionsWithConnections.Add(pos);
+                        }
+                        catch { /* דלג על קבצים פגומים */ }
+                    }
+                }
             }
-            
-            // קריאת נתוני החיבורים מהקובץ
-            string jsonData = System.IO.File.ReadAllText(connectionsFilePath);
-            var connections = JsonSerializer.Deserialize<List<Connection>>(jsonData);
-            
-            return Ok(new { success = true, connections });
+
+            // ── סריקת קבצי הזנות חשמל ──
+            string feedsPattern =
+                $"powerfeeds_{dataCenterType}_{rackId}_*.json";
+
+            if (Directory.Exists(_connectionsFolderPath))
+            {
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, feedsPattern))
+                {
+                    string fileName = Path.GetFileNameWithoutExtension(file);
+                    string[] parts  = fileName.Split('_');
+
+                    // parts[0]=powerfeeds, parts[1]=PT/RG,
+                    // parts[2]=rackId, parts[last]=position
+                    if (parts.Length >= 4 &&
+                        int.TryParse(parts[^1], out int pos) &&
+                        pos > 0)
+                    {
+                        try
+                        {
+                            string json = System.IO.File.ReadAllText(file);
+                            var feeds   = JsonSerializer
+                                .Deserialize<List<PowerFeed>>(json,
+                                    new JsonSerializerOptions
+                                    {
+                                        PropertyNameCaseInsensitive = true
+                                    })
+                                ?? new List<PowerFeed>();
+
+                            if (feeds.Count > 0)
+                                positionsWithConnections.Add(pos);
+                        }
+                        catch { /* דלג על קבצים פגומים */ }
+                    }
+                }
+            }
+
+            return Ok(new
+            {
+                success   = true,
+                rackId,
+                positions = positionsWithConnections.ToList()
+            });
         }
         catch (Exception ex)
         {
+            System.Diagnostics.Debug.WriteLine(
+                $"[Connections] Error GetEquipmentWithConnections: " +
+                $"{ex.Message}");
             return BadRequest(new { success = false, error = ex.Message });
         }
     }
 
-    [HttpPost]
-    public IActionResult SaveEquipmentConnections([FromBody] EquipmentConnectionsRequest request)
+    /// <summary>
+    /// קבלת רשימת כל הציודים שיש להם הזנות חשמל מוגדרות בארון
+    /// מחזיר Set של startPositions שיש להם קבצי powerfeeds
+    /// </summary>
+    [HttpGet]
+    public IActionResult GetEquipmentWithPowerFeeds(
+        string rackId, string dataCenterType)
     {
         try
         {
-            // בדיקה שכל הפרמטרים הנדרשים קיימים
-            if (string.IsNullOrEmpty(request.RackId) || string.IsNullOrEmpty(request.DataCenterType))
+            if (string.IsNullOrEmpty(rackId) ||
+                string.IsNullOrEmpty(dataCenterType))
             {
-                return BadRequest(new { success = false, error = "חסרים פרמטרים נדרשים" });
+                return Ok(new
+                {
+                    success   = true,
+                    rackId    = rackId ?? "",
+                    positions = new List<int>()
+                });
             }
-            
-            // שמירת נתוני החיבורים לפי מיקום ה-U
-            string connectionsFilePath = Path.Combine(_connectionsFolderPath, 
-                $"connections_{request.DataCenterType}_{request.RackId}_{request.StartPosition}.json");
-            
-            // *** תיקון: בדיקה שהקובץ לא נעול לפני שמירה ***
-            if (!IsFileAvailable(connectionsFilePath))
+
+            var positionsWithPowerFeeds = new HashSet<int>();
+
+            // ── סריקת כל קבצי הזנות החשמל של הארון ──
+            // פורמט שם קובץ: powerfeeds_{dataCenterType}_{rackId}_{startPosition}.json
+            string feedsPattern =
+                $"powerfeeds_{dataCenterType}_{rackId}_*.json";
+
+            if (Directory.Exists(_connectionsFolderPath))
             {
-                return BadRequest(new { success = false, 
-                    error = "הקובץ נעול על ידי תהליך אחר. אנא נסה שוב בעוד מספר שניות." });
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, feedsPattern))
+                {
+                    // ── חלץ את ה-startPosition משם הקובץ ──
+                    // דוגמה: powerfeeds_PT_B1_5.json  → position = 5
+                    // דוגמה: powerfeeds_RG_B1-2_12.json → position = 12
+                    string fileName = Path.GetFileNameWithoutExtension(file);
+
+                    // חלוקה: ["powerfeeds", "PT", "B1", "5"]
+                    // או:    ["powerfeeds", "RG", "B1-2", "12"]
+                    // הערה: rackId יכול להכיל מקפים (RG: B1-2)
+                    // לכן ה-position תמיד האחרון ואנחנו לא יכולים פשוט לפצל ב-_
+
+                    // ── גישה: הסר את הפרפיקס הידוע ואז קח את המספר האחרון ──
+                    // הפרפיקס: "powerfeeds_{dataCenterType}_{rackId}_"
+                    string prefix =
+                        $"powerfeeds_{dataCenterType}_{rackId}_";
+
+                    if (!fileName.StartsWith(prefix,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        // ── fallback: חלץ לפי parts[^1] ──
+                        string[] parts = fileName.Split('_');
+                        if (parts.Length >= 4 &&
+                            int.TryParse(parts[^1], out int posFromParts) &&
+                            posFromParts > 0)
+                        {
+                            // בדוק שיש תוכן
+                            try
+                            {
+                                string json = System.IO.File.ReadAllText(file);
+                                var feeds = JsonSerializer
+                                    .Deserialize<List<PowerFeed>>(json,
+                                        new JsonSerializerOptions
+                                        {
+                                            PropertyNameCaseInsensitive = true
+                                        })
+                                    ?? new List<PowerFeed>();
+
+                                if (feeds.Count > 0)
+                                    positionsWithPowerFeeds.Add(posFromParts);
+                            }
+                            catch
+                            {
+                                /* דלג על קבצים פגומים */
+                            }
+                        }
+                        continue;
+                    }
+
+                    // ── חלץ את ה-position מהסופית ──
+                    string positionStr = fileName.Substring(prefix.Length);
+
+                    if (!int.TryParse(positionStr, out int position) ||
+                        position <= 0)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[PowerFeeds] Could not parse position " +
+                            $"from file: {fileName}");
+                        continue;
+                    }
+
+                    // ── בדוק שיש תוכן בקובץ (לא ריק / לא רשימה ריקה) ──
+                    try
+                    {
+                        string json = System.IO.File.ReadAllText(file);
+
+                        if (string.IsNullOrWhiteSpace(json))
+                            continue;
+
+                        var feeds = JsonSerializer
+                            .Deserialize<List<PowerFeed>>(json,
+                                new JsonSerializerOptions
+                                {
+                                    PropertyNameCaseInsensitive = true
+                                })
+                            ?? new List<PowerFeed>();
+
+                        // הוסף רק אם יש לפחות הזנה אחת עם socketType מוגדר
+                        if (feeds.Count > 0 &&
+                            feeds.Any(f =>
+                                !string.IsNullOrWhiteSpace(f.SocketType) ||
+                                !string.IsNullOrWhiteSpace(f.Current)    ||
+                                !string.IsNullOrWhiteSpace(f.Consumption)))
+                        {
+                            positionsWithPowerFeeds.Add(position);
+
+                            System.Diagnostics.Debug.WriteLine(
+                                $"[PowerFeeds] Found {feeds.Count} feeds " +
+                                $"for {rackId} U{position}");
+                        }
+                    }
+                    catch (JsonException ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[PowerFeeds] JSON error in {fileName}: " +
+                            $"{ex.Message}");
+                        /* דלג על קבצים פגומים */
+                    }
+                    catch (IOException ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[PowerFeeds] IO error reading {fileName}: " +
+                            $"{ex.Message}");
+                        /* דלג על קבצים נעולים */
+                    }
+                }
             }
-            
-            string jsonData = JsonSerializer.Serialize(request.Connections);
-            
-            // *** תיקון: כתיבה אטומית ***
-            string tempFilePath = connectionsFilePath + ".tmp";
-            System.IO.File.WriteAllText(tempFilePath, jsonData);
-            System.IO.File.Move(tempFilePath, connectionsFilePath, overwrite: true);
-            
-            // יצירת חיבורים הפוכים
-            CreateReverseConnections(request.Connections, request.DataCenterType, 
-                request.RackId, request.EquipmentId, request.StartPosition);
-            
-            return Ok(new { success = true, message = "החיבורים נשמרו בהצלחה" });
-        }
-        catch (IOException ex) when (ex.Message.Contains("being used by another process"))
-        {
-            // *** תיקון: טיפול ספציפי בשגיאת נעילת קובץ ***
-            return BadRequest(new { success = false, 
-                error = "הקובץ נעול על ידי תהליך אחר. אנא נסה שוב בעוד מספר שניות." });
+            else
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[PowerFeeds] Connections folder not found: " +
+                    $"{_connectionsFolderPath}");
+            }
+
+            System.Diagnostics.Debug.WriteLine(
+                $"[PowerFeeds] GetEquipmentWithPowerFeeds: " +
+                $"rackId={rackId}, dc={dataCenterType}, " +
+                $"found={positionsWithPowerFeeds.Count} positions");
+
+            return Ok(new
+            {
+                success   = true,
+                rackId,
+                positions = positionsWithPowerFeeds.ToList()
+            });
         }
         catch (Exception ex)
         {
+            System.Diagnostics.Debug.WriteLine(
+                $"[PowerFeeds] Error GetEquipmentWithPowerFeeds: " +
+                $"{ex.Message}");
             return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    // הוספת מתודות חדשות לטיפול בחיבורים
+    [HttpGet]
+    public IActionResult GetEquipmentConnections(
+        string equipmentId, string rackId,
+        string dataCenterType, int startPosition)
+    {
+        try
+        {
+            string connectionsFilePath = Path.Combine(
+                _connectionsFolderPath,
+                $"connections_{dataCenterType}_{rackId}_{startPosition}.json");
+
+            // ניסיון עם שם ישן
+            if (!System.IO.File.Exists(connectionsFilePath))
+            {
+                string sanitized = new string(
+                    equipmentId.Select(c =>
+                        char.IsLetterOrDigit(c) ||
+                        c == ' ' || c == '-' || c == '_'
+                        ? c : '_').ToArray());
+
+                connectionsFilePath = Path.Combine(
+                    _connectionsFolderPath,
+                    $"connections_{dataCenterType}_" +
+                    $"{rackId}_{sanitized}.json");
+            }
+
+            if (!System.IO.File.Exists(connectionsFilePath))
+            {
+                return Ok(new { success = true,
+                    connections = new List<Connection>() });
+            }
+
+            string jsonData =
+                System.IO.File.ReadAllText(connectionsFilePath);
+
+            // ── קריאה גמישה ──
+            var connections = ReadConnectionsFlexible(jsonData);
+
+            // ── מיגרציה: שמור מחדש בפורמט החדש ──
+            try
+            {
+                string migrated =
+                    JsonSerializer.Serialize(connections);
+                string tmp = connectionsFilePath + ".tmp";
+                System.IO.File.WriteAllText(tmp, migrated);
+                System.IO.File.Move(tmp, connectionsFilePath,
+                    overwrite: true);
+            }
+            catch { /* לא קריטי */ }
+
+            return Ok(new { success = true, connections });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new
+            {
+                success = false,
+                error   = ex.Message
+            });
+        }
+    }
+
+    /// <summary>
+    /// המרת קבצי חיבורים ישנים שבהם Port הוא int
+    /// לפורמט החדש שבו Port הוא string
+    /// </summary>
+    private List<Connection> ConvertLegacyConnections(string jsonData)
+    {
+        var result = new List<Connection>();
+
+        try
+        {
+            var rawList = JsonSerializer.Deserialize<List<JsonElement>>(jsonData);
+            if (rawList == null) return result;
+
+            foreach (var item in rawList)
+            {
+                var conn = new Connection();
+
+                // ── Port: תמיכה ב-int וב-string ──
+                if (item.TryGetProperty("Port", out var portProp) ||
+                    item.TryGetProperty("port", out portProp))
+                {
+                    conn.Port = portProp.ValueKind == JsonValueKind.Number
+                        ? portProp.GetInt32().ToString()   // ← המרה מ-int
+                        : portProp.GetString() ?? "";       // ← כבר string
+                }
+
+                // ── שאר השדות ──
+                if (item.TryGetProperty("Type", out var typeProp) ||
+                    item.TryGetProperty("type", out typeProp))
+                    conn.Type = typeProp.GetString() ?? "";
+
+                if (item.TryGetProperty("Speed", out var speedProp) ||
+                    item.TryGetProperty("speed", out speedProp))
+                    conn.Speed = speedProp.GetString() ?? "";
+
+                if (item.TryGetProperty("ConnectedTo", out var connProp) ||
+                    item.TryGetProperty("connectedTo", out connProp))
+                    conn.ConnectedTo = connProp.GetString() ?? "";
+
+                if (item.TryGetProperty("Description", out var descProp) ||
+                    item.TryGetProperty("description", out descProp))
+                    conn.Description = descProp.GetString() ?? "";
+
+                result.Add(conn);
+            }
+
+            // ── שמור מחדש בפורמט החדש (מיגרציה אוטומטית) ──
+            // כך שבפעם הבאה הקריאה תצליח ישירות
+            System.Diagnostics.Debug.WriteLine(
+                $"[Connections] Migrated {result.Count} " +
+                $"legacy connections to string Port format");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[Connections] Error converting legacy: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    [HttpPost]
+    public IActionResult SaveEquipmentConnections(
+        [FromBody] EquipmentConnectionsRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(request.RackId) ||
+                string.IsNullOrEmpty(request.DataCenterType))
+            {
+                return BadRequest(new { success = false,
+                    error = "חסרים פרמטרים נדרשים" });
+            }
+
+            // ── קרא חיבורים קיימים לפני השמירה ──
+            string connectionsFilePath = Path.Combine(
+                _connectionsFolderPath,
+                $"connections_{request.DataCenterType}_" +
+                $"{request.RackId}_{request.StartPosition}.json");
+
+            List<Connection> existingConnections = new List<Connection>();
+            if (System.IO.File.Exists(connectionsFilePath))
+            {
+                try
+                {
+                    string existingJson = System.IO.File.ReadAllText(connectionsFilePath);
+                    existingConnections = ReadConnectionsFlexible(existingJson);
+                }
+                catch { /* דלג */ }
+            }
+
+            if (!IsFileAvailable(connectionsFilePath))
+            {
+                return BadRequest(new { success = false,
+                    error = "הקובץ נעול. אנא נסה שוב." });
+            }
+
+            // ── שמור חיבורים חדשים ──
+            string connectionsJson =
+                JsonSerializer.Serialize(
+                    request.Connections ?? new List<Connection>());
+            string connTmp = connectionsFilePath + ".tmp";
+            System.IO.File.WriteAllText(connTmp, connectionsJson);
+            System.IO.File.Move(connTmp, connectionsFilePath,
+                overwrite: true);
+
+            // ── שמור הזנות חשמל ──
+            if (request.PowerFeeds != null)
+            {
+                string feedsFilePath = GetPowerFeedsFilePath(
+                    request.DataCenterType,
+                    request.RackId,
+                    request.StartPosition);
+
+                string feedsJson =
+                    JsonSerializer.Serialize(request.PowerFeeds);
+                string feedsTmp = feedsFilePath + ".tmp";
+                System.IO.File.WriteAllText(feedsTmp, feedsJson);
+                System.IO.File.Move(feedsTmp, feedsFilePath,
+                    overwrite: true);
+            }
+
+            // ── מחק חיבורים הפוכים של חיבורים שנמחקו ──
+            var newConnections = request.Connections ?? new List<Connection>();
+            RemoveDeletedReverseConnections(
+                existingConnections,
+                newConnections,
+                request.DataCenterType,
+                request.RackId,
+                request.EquipmentId,
+                request.StartPosition);
+
+            // ── צור/עדכן חיבורים הפוכים לחיבורים הנותרים ──
+            if (request.Connections != null)
+            {
+                CreateReverseConnections(
+                    request.Connections,
+                    request.DataCenterType,
+                    request.RackId,
+                    request.EquipmentId,
+                    request.StartPosition);
+            }
+
+            return Ok(new { success = true,
+                message = "החיבורים וההזנות נשמרו בהצלחה" });
+        }
+        catch (IOException ex)
+            when (ex.Message.Contains("being used by another process"))
+        {
+            return BadRequest(new { success = false,
+                error = "הקובץ נעול. אנא נסה שוב." });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false,
+                error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// מוחק חיבורים הפוכים (auto-link) של חיבורים שנמחקו
+    /// </summary>
+    private void RemoveDeletedReverseConnections(
+        List<Connection> oldConnections,
+        List<Connection> newConnections,
+        string sourceDCType,
+        string sourceRackId,
+        string sourceEquipmentId,
+        int sourcePosition)
+    {
+        // מצא חיבורים שהיו קיימים ועכשיו נמחקו
+        var deletedConnections = oldConnections
+            .Where(old => !newConnections.Any(n =>
+                string.Equals(n.Port, old.Port,
+                    StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        foreach (var deleted in deletedConnections)
+        {
+            if (string.IsNullOrEmpty(deleted.ConnectedTo))
+                continue;
+
+            string[] connectionSteps = deleted.ConnectedTo.Split(
+                new[] { "→", "->" },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            string finalConnection = connectionSteps.Last().Trim();
+
+            var match = Regex.Match(
+                finalConnection,
+                @"\(([A-Z0-9\-]+)\s*\/\s*[UB]?-?(\d+)\s*\/\s*PORT\s*(\S+)\)",
+                RegexOptions.IgnoreCase);
+
+            if (!match.Success) continue;
+
+            string targetRackId   = match.Groups[1].Value.Trim();
+            int    targetPosition = int.Parse(match.Groups[2].Value.Trim());
+            string targetPort     = match.Groups[3].Value.Trim();
+
+            string targetDCType = sourceDCType;
+            if (targetRackId.Contains("-"))
+                targetDCType = "RG";
+            else if (char.IsLetter(targetRackId[0]))
+                targetDCType = "PT";
+
+            string targetFilePath = Path.Combine(
+                _connectionsFolderPath,
+                $"connections_{targetDCType}_{targetRackId}_{targetPosition}.json");
+
+            if (!System.IO.File.Exists(targetFilePath)) continue;
+
+            try
+            {
+                string json = System.IO.File.ReadAllText(targetFilePath);
+                var targetConnections = ReadConnectionsFlexible(json);
+
+                // מחק את החיבור ההפוך שמצביע חזרה אלינו
+                string reverseDescription =
+                    $"{sourceEquipmentId} " +
+                    $"({sourceRackId} / U-{sourcePosition} " +
+                    $"/ PORT {deleted.Port})";
+
+                int removed = targetConnections.RemoveAll(c =>
+                    string.Equals(c.Port, targetPort,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    c.ConnectedTo.Contains(reverseDescription));
+
+                if (removed > 0)
+                {
+                    string tmpPath = targetFilePath + ".tmp";
+                    System.IO.File.WriteAllText(
+                        tmpPath,
+                        JsonSerializer.Serialize(targetConnections));
+                    System.IO.File.Move(tmpPath, targetFilePath,
+                        overwrite: true);
+
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[ReverseDelete] Removed {removed} reverse " +
+                        $"connection(s) from {targetRackId} U{targetPosition} " +
+                        $"port {targetPort}");
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[ReverseDelete] Error removing reverse connection: " +
+                    $"{ex.Message}");
+            }
         }
     }
 
@@ -804,122 +1324,295 @@ public class DataCenterController : Controller
     }
 
     // פונקציה ליצירת חיבורים הפוכים
-    private void CreateReverseConnections(List<Connection> connections, string sourceDCType, string sourceRackId, string sourceEquipmentId, int sourcePosition)
+    private void CreateReverseConnections(
+        List<Connection> connections,
+        string sourceDCType,
+        string sourceRackId,
+        string sourceEquipmentId,
+        int sourcePosition)
     {
         foreach (var connection in connections)
         {
-            // בדיקה אם יש מידע על החיבור הנגדי
             if (string.IsNullOrEmpty(connection.ConnectedTo))
                 continue;
 
-            // פיצול החיבור המורכב לשלבים (אם יש חיצים)
-            string[] connectionSteps = connection.ConnectedTo.Split(new[] { "→", "->" }, StringSplitOptions.RemoveEmptyEntries);
-            
-            // נתמקד בשלב האחרון של החיבור (היעד הסופי)
+            string[] connectionSteps = connection.ConnectedTo.Split(
+                new[] { "→", "->" },
+                StringSplitOptions.RemoveEmptyEntries);
+
             string finalConnection = connectionSteps.Last().Trim();
-            
-            // ניסיון לחלץ מידע על הציוד המחובר מהתיאור
-            // פורמט צפוי: "Device Name (RackId / U-Position / PORT X)" או "Device Name (RackId / B-Position / PORT X)"
-            var match = Regex.Match(finalConnection, @"\(([A-Z0-9\-]+)\s*\/\s*([UB])?-?(\d+)\s*\/\s*PORT\s*(\d+)\)");
-            
+
+            // ── PORT עכשיו יכול להיות טקסט חופשי ──
+            // פורמט: "Device Name (RackId / U-Position / PORT <value>)"
+            var match = Regex.Match(
+                finalConnection,
+                @"\(([A-Z0-9\-]+)\s*\/\s*[UB]?-?(\d+)\s*\/\s*PORT\s*(\S+)\)",
+                RegexOptions.IgnoreCase);
+
             if (match.Success)
             {
-                string targetRackId = match.Groups[1].Value.Trim();
-                string positionPrefix = match.Groups[2].Value.Trim().ToUpper();
-                if (string.IsNullOrEmpty(positionPrefix)) positionPrefix = "U";
-                
-                int targetPosition = int.Parse(match.Groups[3].Value.Trim());
-                int targetPort = int.Parse(match.Groups[4].Value.Trim());
-                
-                // קביעת סוג חדר השרתים של היעד (אם לא צוין, נניח שזה אותו חדר)
+                string targetRackId  = match.Groups[1].Value.Trim();
+                int    targetPosition = int.Parse(match.Groups[2].Value.Trim());
+                string targetPort     = match.Groups[3].Value.Trim(); // string
+
                 string targetDCType = sourceDCType;
-                // בדיקה לפי מזהה הארון - אם יש מקף בשם, זה רמת גן
                 if (targetRackId.Contains("-"))
                     targetDCType = "RG";
-                // אם מזהה הארון מתחיל באות אחרת, זה כנראה פתח תקווה
                 else if (char.IsLetter(targetRackId[0]))
                     targetDCType = "PT";
-                
-                string targetFilePath = Path.Combine(_connectionsFolderPath, 
+
+                string targetFilePath = Path.Combine(
+                    _connectionsFolderPath,
                     $"connections_{targetDCType}_{targetRackId}_{targetPosition}.json");
-                
-                // ***  קריאה וכתיבה עם retry logic ***
-                WriteFileWithRetry(targetFilePath, targetPort, connection, 
-                    sourceEquipmentId, sourceRackId, sourcePosition);
+
+                WriteReverseConnectionWithRetry(
+                    targetFilePath,
+                    targetPort,        // string
+                    connection,
+                    sourceEquipmentId,
+                    sourceRackId,
+                    sourcePosition);
             }
         }
     }
 
-    // *** פונקציה חדשה: כתיבה עם retry ***
-    private void WriteFileWithRetry(string filePath, int targetPort, Connection connection,
-        string sourceEquipmentId, string sourceRackId, int sourcePosition,
-        int maxRetries = 3, int delayMs = 200)
+    private void WriteReverseConnectionWithRetry(
+        string filePath,
+        string targetPort,      // ← string במקום int
+        Connection connection,
+        string sourceEquipmentId,
+        string sourceRackId,
+        int    sourcePosition,
+        int    maxRetries = 3,
+        int    delayMs    = 200)
     {
         for (int attempt = 0; attempt < maxRetries; attempt++)
         {
             try
             {
                 List<Connection> targetConnections = new List<Connection>();
-                
-                // קריאה ושחרור מיידי של הקובץ
+
                 if (System.IO.File.Exists(filePath))
                 {
-                    // *** תיקון: שימוש ב-using עם FileShare.None למניעת גישה מקבילה ***
                     string jsonData;
-                    using (var fileStream = new FileStream(filePath, FileMode.Open, 
-                        FileAccess.Read, FileShare.Read))
-                    using (var reader = new StreamReader(fileStream))
+                    using (var fs = new FileStream(filePath,
+                        FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var reader = new StreamReader(fs))
                     {
                         jsonData = reader.ReadToEnd();
                     }
-                    // הקובץ משוחרר כאן לפני הכתיבה
-                    targetConnections = JsonSerializer.Deserialize<List<Connection>>(jsonData) 
-                        ?? new List<Connection>();
+
+                    targetConnections = ReadConnectionsFlexible(jsonData);
                 }
-                
-                
-                // בדיקה אם החיבור ההפוך כבר קיים
-                var existingConnection = targetConnections.FirstOrDefault(c => c.Port == targetPort);
-                
-                // יצירת תיאור החיבור ההפוך
-                string reverseConnectionDescription = $"{sourceEquipmentId} ({sourceRackId} / U-{sourcePosition} / PORT {connection.Port})";
-                
+
+                // חיפוש חיבור קיים לפי port (השוואת string)
+                var existingConnection = targetConnections.FirstOrDefault(
+                    c => string.Equals(c.Port, targetPort,
+                        StringComparison.OrdinalIgnoreCase));
+
+                string reverseDescription =
+                    $"{sourceEquipmentId} " +
+                    $"({sourceRackId} / U-{sourcePosition} " +
+                    $"/ PORT {connection.Port})";
+
                 if (existingConnection != null)
                 {
-                    // עדכון החיבור הקיים רק אם הוא לא מצביע כבר לחיבור המקור
-                    if (!existingConnection.ConnectedTo.Contains(reverseConnectionDescription))
+                    if (!existingConnection.ConnectedTo
+                            .Contains(reverseDescription))
                     {
-                        existingConnection.ConnectedTo = reverseConnectionDescription;
-                        existingConnection.Type = connection.Type;
-                        existingConnection.Description = $"Auto-linked to {sourceRackId}";
+                        existingConnection.ConnectedTo = reverseDescription;
+                        existingConnection.Type        = connection.Type;
+                        existingConnection.Speed       = connection.Speed;
+                        existingConnection.Description =
+                            $"Auto-linked to {sourceRackId}";
                     }
                 }
                 else
                 {
-                    // יצירת חיבור חדש
                     targetConnections.Add(new Connection
                     {
-                        Port = targetPort,
-                        Type = connection.Type,
-                        ConnectedTo = reverseConnectionDescription,
+                        Port        = targetPort,
+                        Type        = connection.Type,
+                        Speed       = connection.Speed,
+                        ConnectedTo = reverseDescription,
                         Description = $"Auto-linked to {sourceRackId}"
                     });
                 }
-                
-                // *** תיקון: כתיבה אטומית - כתוב לקובץ זמני ואז החלף ***
-                string tempFilePath = filePath + ".tmp";
-                string updatedJsonData = JsonSerializer.Serialize(targetConnections);
-                
-                System.IO.File.WriteAllText(tempFilePath, updatedJsonData);
-                System.IO.File.Move(tempFilePath, filePath, overwrite: true);
-                
-                return; // הצלחה - צא מהלולאה
+
+                string tmpPath = filePath + ".tmp";
+                System.IO.File.WriteAllText(
+                    tmpPath,
+                    JsonSerializer.Serialize(targetConnections));
+                System.IO.File.Move(tmpPath, filePath, overwrite: true);
+
+                return; // הצלחה
             }
             catch (IOException ex) when (attempt < maxRetries - 1)
             {
                 System.Diagnostics.Debug.WriteLine(
-                    $"File access attempt {attempt + 1} failed: {ex.Message}. Retrying...");
-                System.Threading.Thread.Sleep(delayMs * (attempt + 1)); // delay הולך וגדל
+                    $"[Reverse] Attempt {attempt + 1} failed: " +
+                    $"{ex.Message}. Retrying...");
+                System.Threading.Thread.Sleep(delayMs * (attempt + 1));
+            }
+        }
+    }
+
+    // *** פונקציה חדשה: כתיבה עם retry ***
+    private void WriteFileWithRetry(
+        string filePath,
+        string targetPort,
+        Connection connection,
+        string sourceEquipmentId,
+        string sourceRackId,
+        int    sourcePosition,
+        int    maxRetries = 3,
+        int    delayMs    = 200)
+    {
+        for (int attempt = 0; attempt < maxRetries; attempt++)
+        {
+            try
+            {
+                List<Connection> targetConnections = new List<Connection>();
+
+                if (System.IO.File.Exists(filePath))
+                {
+                    string jsonData;
+                    using (var fs = new FileStream(filePath,
+                        FileMode.Open, FileAccess.Read,
+                        FileShare.Read))
+                    using (var reader = new StreamReader(fs))
+                    {
+                        jsonData = reader.ReadToEnd();
+                    }
+
+                    // ── קריאה גמישה: Port יכול להיות int או string ──
+                    targetConnections =
+                        ReadConnectionsFlexible(jsonData);
+                }
+
+                // חיפוש חיבור קיים
+                var existingConnection =
+                    targetConnections.FirstOrDefault(c =>
+                        string.Equals(c.Port, targetPort,
+                            StringComparison.OrdinalIgnoreCase));
+
+                string reverseDescription =
+                    $"{sourceEquipmentId} " +
+                    $"({sourceRackId} / U-{sourcePosition} " +
+                    $"/ PORT {connection.Port})";
+
+                if (existingConnection != null)
+                {
+                    if (!existingConnection.ConnectedTo
+                            .Contains(reverseDescription))
+                    {
+                        existingConnection.ConnectedTo =
+                            reverseDescription;
+                        existingConnection.Type =
+                            connection.Type;
+                        existingConnection.Speed       = connection.Speed;
+                        existingConnection.Description =
+                            $"Auto-linked to {sourceRackId}";
+                    }
+                }
+                else
+                {
+                    targetConnections.Add(new Connection
+                    {
+                        Port        = targetPort,
+                        Type        = connection.Type,
+                        ConnectedTo = reverseDescription,
+                        Description =
+                            $"Auto-linked to {sourceRackId}"
+                    });
+                }
+
+                string tmpPath = filePath + ".tmp";
+                System.IO.File.WriteAllText(
+                    tmpPath,
+                    JsonSerializer.Serialize(targetConnections));
+                System.IO.File.Move(tmpPath, filePath,
+                    overwrite: true);
+
+                return;
+            }
+            catch (IOException ex)
+                when (attempt < maxRetries - 1)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Retry {attempt + 1}] {ex.Message}");
+                System.Threading.Thread.Sleep(
+                    delayMs * (attempt + 1));
+            }
+        }
+    }
+
+    /// <summary>
+    /// קריאת חיבורים מ-JSON בצורה גמישה -
+    /// תומך ב-Port כ-int (ישן) וכ-string (חדש)
+    /// </summary>
+    private List<Connection> ReadConnectionsFlexible(string jsonData)
+    {
+        if (string.IsNullOrWhiteSpace(jsonData))
+            return new List<Connection>();
+
+        try
+        {
+            // ── ניסיון ראשון: קרא ישירות (פורמט חדש - Port הוא string) ──
+            return JsonSerializer.Deserialize<List<Connection>>(
+                jsonData,
+                new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                })
+                ?? new List<Connection>();
+        }
+        catch (JsonException)
+        {
+            // ── ניסיון שני: קרא כ-JsonElement גמיש (פורמט ישן - Port הוא int) ──
+            try
+            {
+                var rawList =
+                    JsonSerializer.Deserialize<List<JsonElement>>(jsonData)
+                    ?? new List<JsonElement>();
+
+                return rawList.Select(item =>
+                {
+                    // ── Port: int או string ──
+                    string portStr = "";
+                    if (item.TryGetProperty("Port", out var pp) ||
+                        item.TryGetProperty("port", out pp))
+                    {
+                        portStr = pp.ValueKind == JsonValueKind.Number
+                            ? pp.GetRawText()          // ← int → string
+                            : pp.GetString() ?? "";     // ← כבר string
+                    }
+
+                    string GetStr(string name)
+                    {
+                        string lower = char.ToLower(name[0]) + name[1..];
+                        if (item.TryGetProperty(name,  out var p1))
+                            return p1.GetString() ?? "";
+                        if (item.TryGetProperty(lower, out var p2))
+                            return p2.GetString() ?? "";
+                        return "";
+                    }
+
+                    return new Connection
+                    {
+                        Port        = portStr,
+                        Type        = GetStr("Type"),
+                        Speed       = GetStr("Speed"),
+                        ConnectedTo = GetStr("ConnectedTo"),
+                        Description = GetStr("Description")
+                    };
+                }).ToList();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Connections] Parse failed: {ex.Message}");
+                return new List<Connection>();
             }
         }
     }
@@ -987,6 +1680,47 @@ public class DataCenterController : Controller
         }
     }
 
+    [HttpGet]
+    public IActionResult GetPowerFeeds(
+        string rackId, string dataCenterType, int startPosition)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(rackId) ||
+                string.IsNullOrEmpty(dataCenterType) ||
+                startPosition <= 0)
+            {
+                return Ok(new { success = true,
+                    feeds = new List<PowerFeed>() });
+            }
+
+            string feedsFilePath = GetPowerFeedsFilePath(
+                dataCenterType, rackId, startPosition);
+
+            if (!System.IO.File.Exists(feedsFilePath))
+            {
+                return Ok(new { success = true,
+                    feeds = new List<PowerFeed>() });
+            }
+
+            string json = System.IO.File.ReadAllText(feedsFilePath);
+            var feeds   = JsonSerializer.Deserialize<List<PowerFeed>>(json,
+                new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                })
+                ?? new List<PowerFeed>();
+
+            return Ok(new { success = true, feeds });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[PowerFeeds] Error GetPowerFeeds: {ex.Message}");
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
     // פונקציה חדשה לקריאת חיבורים מקובץ CSV
     private List<EquipmentConnection> ReadConnectionsFromCSV(string filePath)
     {
@@ -1009,19 +1743,22 @@ public class DataCenterController : Controller
                 // וידוא שיש מספיק ערכים בשורה
                 if (values.Length >= 1)
                 {
-                    int port = 0;
-                    if (int.TryParse(values[0].Trim(), out port))
+                    // ← PORT הוא string - קח ישירות ללא TryParse
+                    string port = values[0].Trim();
+
+                    // דלג על שורות ריקות לחלוטין
+                    if (!string.IsNullOrWhiteSpace(port))
                     {
-                        string type = values.Length >= 2 ? values[1].Trim() : "";
-                        string speed = values.Length >= 3 ? values[2].Trim() : ""; // קריאת המהירות
+                        string type        = values.Length >= 2 ? values[1].Trim() : "";
+                        string speed       = values.Length >= 3 ? values[2].Trim() : "";
                         string connectedTo = values.Length >= 4 ? values[3].Trim() : "";
                         string description = values.Length >= 5 ? values[4].Trim() : "";
-                        
+
                         connections.Add(new EquipmentConnection
                         {
-                            Port = port,
-                            Type = type,
-                            Speed = speed,
+                            Port        = port,
+                            Type        = type,
+                            Speed       = speed,
                             ConnectedTo = connectedTo,
                             Description = description
                         });
@@ -1058,20 +1795,23 @@ public class DataCenterController : Controller
                 for (int row = 2; row <= rowCount; row++)
                 {
                     // קריאת נתוני החיבור
-                    int port = 0;
                     dynamic portCell = worksheet.Cells[row, 1];
-                    if (portCell?.Value != null && int.TryParse(portCell.Value.ToString(), out port))
+
+                    // ← PORT הוא string - קח ישירות ללא TryParse
+                    string port = portCell?.Value?.ToString()?.Trim() ?? "";
+
+                    if (!string.IsNullOrWhiteSpace(port))
                     {
-                        string type = worksheet.Cells[row, 2]?.Value?.ToString() ?? "";
-                        string speed = worksheet.Cells[row, 3]?.Value?.ToString() ?? ""; // קריאת המהירות
+                        string type        = worksheet.Cells[row, 2]?.Value?.ToString() ?? "";
+                        string speed       = worksheet.Cells[row, 3]?.Value?.ToString() ?? "";
                         string connectedTo = worksheet.Cells[row, 4]?.Value?.ToString() ?? "";
                         string description = worksheet.Cells[row, 5]?.Value?.ToString() ?? "";
-                        
+
                         connections.Add(new EquipmentConnection
                         {
-                            Port = port,
-                            Type = type,
-                            Speed = speed,
+                            Port        = port,
+                            Type        = type,
+                            Speed       = speed,
                             ConnectedTo = connectedTo,
                             Description = description
                         });
@@ -1296,46 +2036,85 @@ public class DataCenterController : Controller
 
     private void MoveConnectionsFile(
         string dataCenterType,
-        string sourceRackId, int sourcePosition, string sourceEquipment,
-        string targetRackId, int targetPosition, string targetEquipment)
+        string sourceRackId,    int sourcePosition,
+        string sourceEquipment,
+        string targetRackId,    int targetPosition,
+        string targetEquipment)
     {
-        // חיפוש קובץ חיבורים קיים
-        string oldPath = Path.Combine(_connectionsFolderPath,
+        // ── העברת קובץ חיבורים ──
+        string oldConnPath = Path.Combine(_connectionsFolderPath,
             $"connections_{dataCenterType}_{sourceRackId}_{sourcePosition}.json");
 
-        if (!System.IO.File.Exists(oldPath))
+        if (!System.IO.File.Exists(oldConnPath))
         {
             // ניסיון עם שם ישן (תאימות לאחור)
             string sanitized = new string(sourceEquipment
-                .Select(c => char.IsLetterOrDigit(c) || 
+                .Select(c => char.IsLetterOrDigit(c) ||
                     c == ' ' || c == '-' || c == '_' ? c : '_').ToArray());
-            oldPath = Path.Combine(_connectionsFolderPath,
+            oldConnPath = Path.Combine(_connectionsFolderPath,
                 $"connections_{dataCenterType}_{sourceRackId}_{sanitized}.json");
         }
 
-        if (!System.IO.File.Exists(oldPath)) return;
-
-        string newPath = Path.Combine(_connectionsFolderPath,
-            $"connections_{dataCenterType}_{targetRackId}_{targetPosition}.json");
-
-        // *** תיקון: קרא את התוכן קודם, שחרר, ואז כתוב ***
-        string json;
-        using (var fileStream = new FileStream(oldPath, FileMode.Open, 
-            FileAccess.Read, FileShare.Read))
-        using (var reader = new StreamReader(fileStream))
+        if (System.IO.File.Exists(oldConnPath))
         {
-            json = reader.ReadToEnd();
-        }
-        // הקובץ המקורי משוחרר כאן
-        
-        System.IO.File.WriteAllText(newPath, json);
-        
-        // *** תיקון: מחיקה רק אחרי שהכתיבה הצליחה ***
-        System.IO.File.Delete(oldPath);
+            string newConnPath = Path.Combine(_connectionsFolderPath,
+                $"connections_{dataCenterType}_{targetRackId}_{targetPosition}.json");
 
-        var connections = JsonSerializer.Deserialize<List<Connection>>(json);
-        CreateReverseConnections(connections, dataCenterType, 
-            targetRackId, targetEquipment, targetPosition);
+            string json;
+            using (var fs = new FileStream(oldConnPath,
+                FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var reader = new StreamReader(fs))
+            {
+                json = reader.ReadToEnd();
+            }
+
+            System.IO.File.WriteAllText(newConnPath, json);
+            System.IO.File.Delete(oldConnPath);
+
+            var connections = ReadConnectionsFlexible(json);
+
+            if (connections != null)
+            {
+                CreateReverseConnections(
+                    connections, dataCenterType,
+                    targetRackId, targetEquipment, targetPosition);
+            }
+        }
+
+        // ── העברת קובץ הזנות חשמל ──
+        string oldFeedsPath = GetPowerFeedsFilePath(
+            dataCenterType, sourceRackId, sourcePosition);
+
+        if (System.IO.File.Exists(oldFeedsPath))
+        {
+            string newFeedsPath = GetPowerFeedsFilePath(
+                dataCenterType, targetRackId, targetPosition);
+
+            string feedsJson;
+            using (var fs = new FileStream(oldFeedsPath,
+                FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var reader = new StreamReader(fs))
+            {
+                feedsJson = reader.ReadToEnd();
+            }
+
+            System.IO.File.WriteAllText(newFeedsPath, feedsJson);
+            System.IO.File.Delete(oldFeedsPath);
+        }
+    }
+
+    /// <summary>
+    /// בניית נתיב קובץ הזנות חשמל
+    /// </summary>
+    private string GetPowerFeedsFilePath(
+        string dataCenterType, string rackId, int startPosition)
+    {
+        // וידוא שתיקיית connections קיימת
+        Directory.CreateDirectory(_connectionsFolderPath);
+
+        return Path.Combine(
+            _connectionsFolderPath,
+            $"powerfeeds_{dataCenterType}_{rackId}_{startPosition}.json");
     }
 
     // Helper method to safely extract string property from various object types
@@ -1435,37 +2214,37 @@ public class DataCenterController : Controller
     }
 
     [HttpDelete]
-    public IActionResult RemoveEquipment([FromBody] RemoveEquipmentRequest request)
+    public IActionResult RemoveEquipment(
+        [FromBody] RemoveEquipmentRequest request)
     {
         try
         {
-            // Validate request
-            if (string.IsNullOrEmpty(request.RackId) || string.IsNullOrEmpty(request.DataCenterType) || 
-                request.StartPosition <= 0 || string.IsNullOrEmpty(request.Equipment))
+            if (string.IsNullOrEmpty(request.RackId)         ||
+                string.IsNullOrEmpty(request.DataCenterType) ||
+                request.StartPosition <= 0                   ||
+                string.IsNullOrEmpty(request.Equipment))
             {
-                return BadRequest(new { success = false, error = "Missing required parameters" });
+                return BadRequest(new { success = false,
+                    error = "Missing required parameters" });
             }
 
-            // Load current rack data
             var racksData = LoadRacksDataFromExcel(request.DataCenterType);
-            
+
             if (!racksData.TryGetValue(request.RackId, out var rackData))
             {
-                return NotFound(new { success = false, error = $"Rack {request.RackId} not found" });
+                return NotFound(new { success = false,
+                    error = $"Rack {request.RackId} not found" });
             }
 
-            // Find the equipment to remove
             int indexToRemove = -1;
-            
             for (int i = 0; i < rackData.Count; i++)
             {
-                var equipment = rackData[i];
-                int startPos = GetIntProperty(equipment, "startPosition");
-                string equipName = GetStringProperty(equipment, "equipment");
-                
-                // השוואה תוך התעלמות מאותיות גדולות/קטנות
-                if (startPos == request.StartPosition && 
-                    string.Equals(equipName, request.Equipment, StringComparison.OrdinalIgnoreCase))
+                int    startPos  = GetIntProperty(rackData[i], "startPosition");
+                string equipName = GetStringProperty(rackData[i], "equipment");
+
+                if (startPos == request.StartPosition &&
+                    string.Equals(equipName, request.Equipment,
+                        StringComparison.OrdinalIgnoreCase))
                 {
                     indexToRemove = i;
                     break;
@@ -1474,16 +2253,32 @@ public class DataCenterController : Controller
 
             if (indexToRemove < 0)
             {
-                return NotFound(new { success = false, error = "Equipment not found" });
+                return NotFound(new { success = false,
+                    error = "Equipment not found" });
             }
 
-            // Remove the equipment
             rackData.RemoveAt(indexToRemove);
-
-            // Save updated data
             SaveRacksData(request.DataCenterType, racksData);
 
-            return Ok(new { success = true, message = "Equipment removed successfully" });
+            // ── מחיקת קובץ חיבורים ──
+            string connPath = Path.Combine(_connectionsFolderPath,
+                $"connections_{request.DataCenterType}_" +
+                $"{request.RackId}_{request.StartPosition}.json");
+
+            if (System.IO.File.Exists(connPath))
+                System.IO.File.Delete(connPath);
+
+            // ── מחיקת קובץ הזנות חשמל ──
+            string feedsPath = GetPowerFeedsFilePath(
+                request.DataCenterType,
+                request.RackId,
+                request.StartPosition);
+
+            if (System.IO.File.Exists(feedsPath))
+                System.IO.File.Delete(feedsPath);
+
+            return Ok(new { success = true,
+                message = "Equipment removed successfully" });
         }
         catch (Exception ex)
         {
@@ -1519,7 +2314,8 @@ public class DataCenterController : Controller
             int endPosition = startPosition + sizeUnits - 1;
 
             // בדיקת גבולות ארון
-            if (startPosition < 1 || endPosition > 42 || sizeUnits <= 0)
+            int capacity = _roomLayouts.GetUSize(rackId);
+            if (startPosition < 1 || endPosition > capacity || sizeUnits <= 0)
             {
                 return false;
             }
@@ -1565,6 +2361,272 @@ public class DataCenterController : Controller
         {
             System.Diagnostics.Debug.WriteLine($"Error checking U positions: {ex.Message}");
             throw;
+        }
+    }
+
+    private string GetCompletionStatusFilePath(
+    string dataCenterType, string rackId, int startPosition)
+    {
+        Directory.CreateDirectory(_connectionsFolderPath);
+        return Path.Combine(
+            _connectionsFolderPath,
+            $"status_{dataCenterType}_{rackId}_{startPosition}.json");
+    }
+
+    /// <summary>
+    /// שמירת סטטוס "הושלם" לטבלה שלמה (חיבורים או חשמל)
+    /// </summary>
+    [HttpPost]
+    public IActionResult SetCompletionStatus(
+        [FromBody] CompletionStatusRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(request.RackId)         ||
+                string.IsNullOrEmpty(request.DataCenterType) ||
+                request.StartPosition <= 0                   ||
+                string.IsNullOrEmpty(request.TableType))
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    error   = "חסרים פרמטרים נדרשים"
+                });
+            }
+
+            string statusFilePath = GetCompletionStatusFilePath(
+                request.DataCenterType,
+                request.RackId,
+                request.StartPosition);
+
+            // ── קרא סטטוס קיים אם יש ──
+            CompletionStatus status;
+            if (System.IO.File.Exists(statusFilePath))
+            {
+                try
+                {
+                    string existingJson =
+                        System.IO.File.ReadAllText(statusFilePath);
+                    status = JsonSerializer.Deserialize<CompletionStatus>(
+                        existingJson,
+                        new JsonSerializerOptions
+                        {
+                            PropertyNameCaseInsensitive = true
+                        }) ?? new CompletionStatus();
+                }
+                catch
+                {
+                    status = new CompletionStatus();
+                }
+            }
+            else
+            {
+                status = new CompletionStatus();
+            }
+
+            // ── עדכן לפי סוג הטבלה ──
+            string username = GetCurrentUsername();
+
+            if (request.TableType == "connections")
+            {
+                status.ConnectionsCompleted   = request.IsCompleted;
+                status.ConnectionsCompletedAt = request.IsCompleted
+                    ? DateTime.UtcNow.ToString("o") : null;
+                status.ConnectionsCompletedBy = request.IsCompleted
+                    ? username : null;
+            }
+            else if (request.TableType == "powerfeeds")
+            {
+                status.PowerFeedsCompleted   = request.IsCompleted;
+                status.PowerFeedsCompletedAt = request.IsCompleted
+                    ? DateTime.UtcNow.ToString("o") : null;
+                status.PowerFeedsCompletedBy = request.IsCompleted
+                    ? username : null;
+            }
+            else
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    error   = "סוג טבלה לא תקין"
+                });
+            }
+
+            WriteJsonAtomic(statusFilePath, status);
+
+            return Ok(new
+            {
+                success = true,
+                status,
+                message = request.IsCompleted
+                    ? (request.TableType == "connections"
+                        ? "טבלת החיבורים סומנה כהושלמה"
+                        : "טבלת החשמל סומנה כהושלמה")
+                    : "הסימון הוסר"
+            });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// קבלת סטטוס "הושלם" לציוד ספציפי
+    /// </summary>
+    [HttpGet]
+    public IActionResult GetCompletionStatus(
+        string rackId, string dataCenterType, int startPosition)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(rackId)         ||
+                string.IsNullOrEmpty(dataCenterType) ||
+                startPosition <= 0)
+            {
+                return Ok(new
+                {
+                    success = true,
+                    status  = new CompletionStatus()
+                });
+            }
+
+            string statusFilePath = GetCompletionStatusFilePath(
+                dataCenterType, rackId, startPosition);
+
+            if (!System.IO.File.Exists(statusFilePath))
+            {
+                return Ok(new
+                {
+                    success = true,
+                    status  = new CompletionStatus()
+                });
+            }
+
+            string json = System.IO.File.ReadAllText(statusFilePath);
+            var status  = JsonSerializer.Deserialize<CompletionStatus>(
+                json,
+                new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                }) ?? new CompletionStatus();
+
+            return Ok(new { success = true, status });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// קבלת כל סטטוסי ה"הושלם" לאתר - לשימוש במפת חדר השרתים
+    /// </summary>
+    [HttpGet]
+    public IActionResult GetAllCompletionStatuses(string dataCenterType)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(dataCenterType))
+                return BadRequest(new
+                {
+                    success = false,
+                    error   = "חסר סוג חדר שרתים"
+                });
+
+            // ── מבנה תוצאה: rackId → bool (יש השלמה כלשהי) ──
+            // מפושט: מחזיר רק ארונות שיש בהם לפחות ציוד אחד עם השלמה
+            var result = new Dictionary<string, RackCompletionSummary>();
+
+            string pattern = $"status_{dataCenterType}_*.json";
+
+            if (Directory.Exists(_connectionsFolderPath))
+            {
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, pattern))
+                {
+                    try
+                    {
+                        string fileName =
+                            Path.GetFileNameWithoutExtension(file);
+
+                        // פורמט: status_PT_B1_5
+                        // הפרד: prefix=status_PT_B1  suffix=5
+                        string prefix = $"status_{dataCenterType}_";
+                        if (!fileName.StartsWith(prefix,
+                            StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string rest = fileName.Substring(prefix.Length);
+
+                        // rest = "B1_5" → פצל מהסוף
+                        int lastUnderscore = rest.LastIndexOf('_');
+                        if (lastUnderscore < 0) continue;
+
+                        string rackId = rest.Substring(0, lastUnderscore);
+                        string posStr = rest.Substring(lastUnderscore + 1);
+
+                        if (!int.TryParse(posStr, out int pos) ||
+                            pos <= 0)
+                            continue;
+
+                        string json =
+                            System.IO.File.ReadAllText(file);
+                        var status = JsonSerializer
+                            .Deserialize<CompletionStatus>(json,
+                                new JsonSerializerOptions
+                                {
+                                    PropertyNameCaseInsensitive = true
+                                });
+
+                        if (status == null) continue;
+
+                        // ── צרף לסיכום הארון ──
+                        // אין צורך ב-rackId כמפתח - כל ציוד הוא שורה נפרדת
+                        string key = $"{rackId}_{pos}";
+
+                        if (!result.ContainsKey(key))
+                        {
+                            result[key] = new RackCompletionSummary
+                            {
+                                RackId        = rackId,
+                                StartPosition = pos       // ← שמור את המיקום
+                            };
+                        }
+
+                        var summary = result[key];
+
+                        if (status.ConnectionsCompleted)
+                            summary.HasConnectionsCompleted = true;
+
+                        if (status.PowerFeedsCompleted)
+                            summary.HasPowerFeedsCompleted = true;
+
+                        if (status.ConnectionsCompleted)
+                            summary.HasConnectionsCompleted = true;
+
+                        if (status.PowerFeedsCompleted)
+                            summary.HasPowerFeedsCompleted = true;
+                    }
+                    catch { /* דלג על קבצים פגומים */ }
+                }
+            }
+
+            // ── מחזיר רק ארונות שיש בהם השלמה ──
+            var filtered = result.Values
+                .Where(s => s.HasConnectionsCompleted ||
+                            s.HasPowerFeedsCompleted)
+                .ToList();
+
+            return Ok(new { success = true, statuses = filtered });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new
+            {
+                success = false,
+                error   = ex.Message
+            });
         }
     }
 
@@ -1692,8 +2754,7 @@ public class DataCenterController : Controller
     {
         try
         {
-            string cacheFilePath = Path.Combine(_cacheFolderPath,
-                $"datacenter_{dataCenterType}_cache.json");
+            string cacheFilePath = DataCenterCacheFilePath(dataCenterType);
 
             // *** כתיבה אטומית - שמור ישירות לקאש ***
             string json = JsonSerializer.Serialize(racksData);
@@ -1764,8 +2825,8 @@ public class DataCenterController : Controller
                 string rackId = rackEntry.Key;
                 var rackItems = rackEntry.Value;
 
-                // מיפוי U תפוסים (1–42)
-                bool[] occupied = new bool[43]; // אינדקס 1..42
+                int capacity = _roomLayouts.GetUSize(rackId);
+                bool[] occupied = new bool[capacity + 1];
 
                 foreach (var equipmentObj in rackItems)
                 {
@@ -1776,11 +2837,11 @@ public class DataCenterController : Controller
                         continue;
 
                     int endPos = startPos + size - 1; // U עליון
-                    if (endPos > 42) endPos = 42;
+                    if (endPos > capacity) endPos = capacity;
 
                     for (int u = startPos; u <= endPos; u++)
                     {
-                        if (u >= 1 && u <= 42)
+                        if (u >= 1 && u <= capacity)
                             occupied[u] = true;
                     }
                 }
@@ -1788,7 +2849,7 @@ public class DataCenterController : Controller
                 // חיפוש רצפים פנויים
                 var freeRanges = new List<object>();
 
-                for (int u = 1; u <= 42; u++)
+                for (int u = 1; u <= capacity; u++)
                 {
                     // בדוק אם יש רצף של requiredUnits יחידות פנויות החל מ-u
                     if (!occupied[u])
@@ -1797,7 +2858,7 @@ public class DataCenterController : Controller
                         int endU = u + requiredUnits - 1; // U עליון
 
                         // בדוק שהרצף לא יוצא מגבולות הארון
-                        if (endU > 42)
+                        if (endU > capacity)
                         {
                             continue;
                         }
@@ -2361,9 +3422,6 @@ public class DataCenterController : Controller
         }
     }
 
-    /// <summary>
-    /// מחיקת ציוד מהארון + הוספה לגריטה בפעולה אחת
-    /// </summary>
     [HttpPost]
     public IActionResult RemoveEquipmentToScrap(
         [FromBody] AddToScrapRequest request)
@@ -2375,28 +3433,28 @@ public class DataCenterController : Controller
                 string.IsNullOrEmpty(request.DataCenterType) ||
                 request.StartPosition <= 0)
             {
-                return BadRequest(new { success = false, 
+                return BadRequest(new { success = false,
                     error = "חסרים פרמטרים נדרשים" });
             }
 
             // 1. הוסף לגריטה
             var addResult = AddToScrap(request) as OkObjectResult;
             if (addResult == null)
-                return BadRequest(new { success = false, 
+                return BadRequest(new { success = false,
                     error = "שגיאה בהוספה לגריטה" });
 
             // 2. מחק מהארון
             var racksData = LoadRacksDataFromExcel(request.DataCenterType);
 
             if (!racksData.TryGetValue(request.RackId, out var rackData))
-                return NotFound(new { success = false, 
+                return NotFound(new { success = false,
                     error = $"ארון {request.RackId} לא נמצא" });
 
             int indexToRemove = -1;
             for (int i = 0; i < rackData.Count; i++)
             {
-                int pos   = GetIntProperty(rackData[i], "startPosition");
-                string nm = GetStringProperty(rackData[i], "equipment");
+                int    pos = GetIntProperty(rackData[i], "startPosition");
+                string nm  = GetStringProperty(rackData[i], "equipment");
 
                 if (pos == request.StartPosition &&
                     string.Equals(nm, request.Equipment,
@@ -2408,11 +3466,28 @@ public class DataCenterController : Controller
             }
 
             if (indexToRemove < 0)
-                return NotFound(new { success = false, 
+                return NotFound(new { success = false,
                     error = "הציוד לא נמצא בארון" });
 
             rackData.RemoveAt(indexToRemove);
             SaveRacksData(request.DataCenterType, racksData);
+
+            // 3. מחיקת קובץ חיבורים
+            string connPath = Path.Combine(_connectionsFolderPath,
+                $"connections_{request.DataCenterType}_" +
+                $"{request.RackId}_{request.StartPosition}.json");
+
+            if (System.IO.File.Exists(connPath))
+                System.IO.File.Delete(connPath);
+
+            // 4. מחיקת קובץ הזנות חשמל
+            string feedsPath = GetPowerFeedsFilePath(
+                request.DataCenterType,
+                request.RackId,
+                request.StartPosition);
+
+            if (System.IO.File.Exists(feedsPath))
+                System.IO.File.Delete(feedsPath);
 
             return Ok(new { success = true,
                 message = "הציוד הועבר לגריטה בהצלחה" });
@@ -3028,6 +4103,59 @@ public class DataCenterController : Controller
         System.IO.File.Move(tmp, filePath, overwrite: true);
     }
 
+    [HttpGet]
+    public IActionResult GetRoomLayouts()
+    {
+        try
+        {
+            return Json(new { success = true, rooms = _roomLayouts.GetRooms() });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    [HttpPost]
+    public IActionResult CreateRoom([FromBody] CreateRoomRequest request)
+    {
+        if (request == null)
+            return Json(new { success = false, error = "בקשה לא תקינה" });
+
+        var result = _roomLayouts.CreateRoom(request);
+        return Json(result);
+    }
+
+    [HttpPut]
+    public IActionResult UpdateRoomLayout([FromBody] UpdateRoomRequest request)
+    {
+        if (request == null)
+            return Json(new { success = false, error = "בקשה לא תקינה" });
+
+        var result = _roomLayouts.UpdateRoom(request);
+        return Json(result);
+    }
+
+    [HttpPost]
+    public IActionResult AddRackToRow([FromBody] AddRackRequest request)
+    {
+        if (request == null)
+            return Json(new { success = false, error = "בקשה לא תקינה" });
+
+        var result = _roomLayouts.AddRackToRow(request);
+        return Json(result);
+    }
+
+    [HttpPut]
+    public IActionResult UpdateRackUSize([FromBody] UpdateRackUSizeRequest request)
+    {
+        if (request == null)
+            return Json(new { success = false, error = "בקשה לא תקינה" });
+
+        var result = _roomLayouts.UpdateRackUSize(request);
+        return Json(result);
+    }
+
     public class RackMetricsRequest
     {
         public string RackId { get; set; }
@@ -3082,17 +4210,18 @@ public class DataCenterController : Controller
     // מחלקה לקבלת הנתונים מהבקשה
     public class EquipmentConnectionsRequest
     {
-        public string EquipmentId { get; set; }
-        public string RackId { get; set; }
-        public string DataCenterType { get; set; }
-        public int StartPosition { get; set; }
+        public string          EquipmentId  { get; set; }
+        public string          RackId       { get; set; }
+        public string          DataCenterType { get; set; }
+        public int             StartPosition { get; set; }
         public List<Connection> Connections { get; set; }
+        public List<PowerFeed>  PowerFeeds  { get; set; } // ← חדש
     }
 
     // מחלקה לייצוג חיבור
     public class Connection
     {
-        public int Port { get; set; }
+        public string Port        { get; set; }
         public string Type { get; set; }
         public string ConnectedTo { get; set; }
         public string Description { get; set; }
@@ -3102,7 +4231,7 @@ public class DataCenterController : Controller
     // מחלקה לייצוג חיבור ציוד
     public class EquipmentConnection
     {
-        public int Port { get; set; }
+        public string Port        { get; set; }
         public string Type { get; set; }
         public string ConnectedTo { get; set; }
         public string Description { get; set; }
@@ -3173,4 +4302,59 @@ public class DataCenterController : Controller
         public string?      UpdatedBy    { get; set; }
     }
 
+    public class PowerFeed
+    {
+        public string SocketType  { get; set; } = "";  // C13, C19, C15, Schuko, Other
+        public string Voltage     { get; set; } = "";  // 230V, 120V, 400V
+        public string Current     { get; set; } = "";  // טקסט חופשי: "10A"
+        public string Consumption { get; set; } = "";  // טקסט חופשי: "500W"
+        public string Pdu         { get; set; } = "";  // R, L, R+L
+        public string Notes       { get; set; } = "";  // הערות חופשיות
+    }
+
+    public class ServersPermissions
+    {
+        public List<string> Admins      { get; set; } = new();
+        public List<string> Editors     { get; set; } = new();
+        public string       LastUpdated { get; set; } = "";
+        public string?      UpdatedBy   { get; set; }
+    }
+
+    // מחלקה פנימית לקריאה מקבצים ישנים וחדשים
+    private class ConnectionRaw
+    {
+        public JsonElement Port        { get; set; } // גמיש - int או string
+        public string     Type        { get; set; }
+        public string     ConnectedTo { get; set; }
+        public string     Description { get; set; }
+        public string     Speed       { get; set; }
+    }
+
+    // ── מחלקות סטטוס השלמה ──
+    public class CompletionStatus
+    {
+        public bool    ConnectionsCompleted   { get; set; } = false;
+        public string? ConnectionsCompletedAt { get; set; }
+        public string? ConnectionsCompletedBy { get; set; }
+        public bool    PowerFeedsCompleted    { get; set; } = false;
+        public string? PowerFeedsCompletedAt  { get; set; }
+        public string? PowerFeedsCompletedBy  { get; set; }
+    }
+
+    public class CompletionStatusRequest
+    {
+        public string RackId         { get; set; }
+        public string DataCenterType { get; set; }
+        public int    StartPosition  { get; set; }
+        public string TableType      { get; set; } // "connections" | "powerfeeds"
+        public bool   IsCompleted    { get; set; }
+    }
+
+    public class RackCompletionSummary
+    {
+        public string RackId                  { get; set; }
+        public int    StartPosition           { get; set; }
+        public bool   HasConnectionsCompleted { get; set; } = false;
+        public bool   HasPowerFeedsCompleted  { get; set; } = false;
+    }
 }

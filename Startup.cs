@@ -77,6 +77,7 @@ namespace MyWebApp
             services.AddSingleton<EmailService>();
             services.AddSingleton<PasswordResetService>();
             services.AddSingleton<SecretsService>();
+            services.AddSingleton<RoomLayoutService>();
             services.AddHostedService<ValidationReminderService>();
         }
 
