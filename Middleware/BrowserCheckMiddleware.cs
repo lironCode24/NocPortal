@@ -34,7 +34,8 @@ namespace NocPortal.Middleware
             // ── דלג על נתיבים מוחרגים ────────────────────────────
             bool isExcluded = _excludedPaths.Any(excluded =>
                 path.StartsWith(excluded,
-                    StringComparison.OrdinalIgnoreCase));
+                    StringComparison.OrdinalIgnoreCase))
+                || IsMobileDashboardRequest(context, path);
 
             if (!isExcluded)
             {
@@ -56,6 +57,23 @@ namespace NocPortal.Middleware
             }
 
             await _next(context);
+        }
+
+        private static bool IsMobileDashboardRequest(
+            HttpContext context,
+            string path)
+        {
+            if (!HttpMethods.IsGet(context.Request.Method))
+                return false;
+
+            if (path == "/mobile" || path.StartsWith("/mobile/",
+                StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return path == "/alerts/getalerts"
+                || path == "/servers/getservers"
+                || path == "/changes/getchanges"
+                || path == "/phonedirectory/getphonedirectory";
         }
 
         private static bool IsChrome(string userAgent)
