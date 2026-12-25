@@ -460,5 +460,104 @@
     "IpAddress": "::1",
     "Details": "כניסה מוצלחת | Role: Admin",
     "Success": true
+  },
+  {
+    "Id": "851ca264-05ea-479b-9523-74ffe05bfa6d",
+    "Timestamp": "2026-12-25T17:17:26.2913266Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל talyoh@menoramivt.co.il | סוג: EMAIL_SENT | שגיאה: Failure sending mail.",
+    "Success": false
+  },
+  {
+    "Id": "e7e83573-7309-4146-8843-670a7bd24415",
+    "Timestamp": "2026-12-25T17:17:27.1536394Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל lirongo@menoramivt.co.il | סוג: EMAIL_SENT | שגיאה: Failure sending mail.",
+    "Success": false
+  },
+  {
+    "Id": "2fb88249-5eec-4e92-b162-75b85b1703f1",
+    "Timestamp": "2026-12-25T17:17:34.3251076Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל talyoh@menoramivt.co.il | סוג: EMAIL_SENT | שגיאה: Failure sending mail.",
+    "Success": false
+  },
+  {
+    "Id": "d883a027-a2bb-491a-aed5-434ac5e645af",
+    "Timestamp": "2026-12-25T17:17:35.1647087Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל lirongo@menoramivt.co.il | סוג: EMAIL_SENT | שגיאה: Failure sending mail.",
+    "Success": false
+  },
+  {
+    "Id": "fce26f1b-0ca1-4557-8f58-b97967c06bb4",
+    "Timestamp": "2026-12-25T17:38:55.9030513Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "מייל נשלח אל talyoh@menoramivt.co.il | נושא: פנייה חדשה: רוצים לראות את זה אצלכם?",
+    "Success": true
+  },
+  {
+    "Id": "12cda4ab-6837-4bb0-ba96-2983af3ddfb4",
+    "Timestamp": "2026-12-25T17:38:58.196002Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "מייל נשלח אל lirongo@menoramivt.co.il | נושא: פנייה חדשה: רוצים לראות את זה אצלכם?",
+    "Success": true
+  },
+  {
+    "Id": "51f178a6-013a-46c2-a026-1dca0bd74f45",
+    "Timestamp": "2026-12-25T17:43:05.8875009Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "מייל נשלח אל totalinocportal@gmail.com | נושא: פנייה חדשה: רוצים לראות את זה אצלכם?",
+    "Success": true
+  },
+  {
+    "Id": "70b4bf13-5e82-42d4-ba98-ac272a19c792",
+    "Timestamp": "2026-12-25T17:43:07.453672Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "מייל נשלח אל lirongo12@gmail.com | נושא: פנייה חדשה: רוצים לראות את זה אצלכם?",
+    "Success": true
+  },
+  {
+    "Id": "0e0020bc-4f67-4a96-8473-69b334febb90",
+    "Timestamp": "2026-12-25T17:45:24.6853399Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "127.0.0.1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
   }
 ]

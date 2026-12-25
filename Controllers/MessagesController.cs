@@ -14,6 +14,7 @@ using NocPortal.Services;
 
 public class MessagesController : Controller
 {
+    private static IConfiguration _configuration;
     private readonly string _messagesFilePath = PortalPaths.UnderFiles(@"messages.txt");
     private readonly string _uploadsPath = PortalPaths.UnderFiles(@"messagesUploads");
     private readonly string _emailCachePath = PortalPaths.UnderFiles(@"emailCache"); // הוסף שדה חדש לשמירת נתיב תיקיית המטמון
@@ -62,9 +63,10 @@ public class MessagesController : Controller
     private static readonly System.Collections.Concurrent.ConcurrentDictionary
         <string, System.Threading.Timer> _activeTimers = new();
 
-    public MessagesController(AuditLogService auditLog)
+    public MessagesController(AuditLogService auditLog, IConfiguration configuration)
     {
         _auditLog = auditLog;
+        _configuration = configuration;
         // הפעל טיימר יומי בפעם הראשונה שהקונטרולר נוצר
         EnsureDailyPermitEmailTimerStarted();
         
@@ -6732,21 +6734,15 @@ public class MessagesController : Controller
         List<string> toAddresses,
         List<string> ccAddresses)
     {
-        using var client = new System.Net.Mail.SmtpClient("172.22.28.25", 25)
-        {
-            EnableSsl             = false,
-            DeliveryMethod        = System.Net.Mail.SmtpDeliveryMethod.Network,
-            UseDefaultCredentials = false,
-            Credentials           = System.Net.CredentialCache.DefaultNetworkCredentials,
-            Timeout               = 10_000
-        };
+        using var client = EmailService.CreateConfiguredSmtpClient(_configuration);
 
         var htmlBody = BuildPermitHtmlBodyStatic(body);
 
         using var mail = new System.Net.Mail.MailMessage
         {
             From       = new System.Net.Mail.MailAddress(
-                            "noc@menoramivt.co.il", "NOC Portal"),
+                            _configuration["Email:FromAddress"] ?? "totalinocportal@gmail.com",
+                            _configuration["Email:FromName"] ?? "NOC Portal"),
             Subject    = subject,
             Body       = htmlBody,
             IsBodyHtml = true

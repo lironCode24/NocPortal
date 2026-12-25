@@ -10,8 +10,46 @@ namespace NocPortal.Services
         private readonly IConfiguration _config;
         private readonly ILogger<EmailService> _logger;
 
-        private const string SmtpHost = "172.22.28.25";
-        private const int    SmtpPort = 25;
+        public static SmtpClient CreateConfiguredSmtpClient(
+            IConfiguration config,
+            int timeout = 10_000)
+        {
+            var host = config["Smtp:Host"] ?? "smtp.gmail.com";
+            var portValue = config["Smtp:Port"] ?? "587";
+            var enableSslValue = config["Smtp:EnableSsl"] ?? "true";
+            var username = config["Smtp:Username"]
+                ?? config["Email:FromAddress"]
+                ?? "totalinocportal@gmail.com";
+            var password = config["Smtp:Password"]
+                ?? Environment.GetEnvironmentVariable("NOC_PORTAL_SMTP_PASSWORD")
+                ?? string.Empty;
+            if (password.StartsWith("ENC:", StringComparison.OrdinalIgnoreCase))
+            {
+                password = EncryptionHelper.Decrypt(password.Substring(4));
+            }
+            password = password.Replace(" ", "");
+
+            if (!int.TryParse(portValue, out var port))
+                port = 587;
+            if (!bool.TryParse(enableSslValue, out var enableSsl))
+                enableSsl = true;
+
+            var client = new SmtpClient(host, port)
+            {
+                EnableSsl = enableSsl,
+                DeliveryMethod = SmtpDeliveryMethod.Network,
+                UseDefaultCredentials = false,
+                Timeout = timeout
+            };
+
+            if (!string.IsNullOrWhiteSpace(username) &&
+                !string.IsNullOrWhiteSpace(password))
+            {
+                client.Credentials = new NetworkCredential(username, password);
+            }
+
+            return client;
+        }
 
         // ─── פלטת צבעים מינימליסטית ───────────────────────────────────────
         private const string ColorPrimary  = "#1B3A6B";
@@ -370,16 +408,9 @@ namespace NocPortal.Services
             try
             {
                 // ✅ תוקן: SMTP פנימי ללא auth - הסרת הסתירה
-                using var client = new SmtpClient(SmtpHost, SmtpPort)
-                {
-                    EnableSsl             = false,
-                    DeliveryMethod        = SmtpDeliveryMethod.Network,
-                    UseDefaultCredentials = false, // ✅ תוקן: SMTP פנימי ללא auth
-                    Credentials           = CredentialCache.DefaultNetworkCredentials,
-                    Timeout               = 10_000
-                };
+                using var client = CreateConfiguredSmtpClient(_config);
 
-                var fromAddress = _config["Email:FromAddress"] ?? "noc@menoramivt.co.il";
+                var fromAddress = _config["Email:FromAddress"] ?? "totalinocportal@gmail.com";
                 var fromName    = _config["Email:FromName"]    ?? "NOC Portal";
 
                 using var mail = new MailMessage
@@ -877,19 +908,10 @@ namespace NocPortal.Services
 
                 // ── שליחת מייל עם ICS מצורף ────────────────────────────────
                 var fromAddress = _config["Email:FromAddress"]
-                    ?? "noc@menoramivt.co.il";
+                    ?? "totalinocportal@gmail.com";
                 var fromName = _config["Email:FromName"] ?? "NOC Portal";
 
-                using var client = new System.Net.Mail.SmtpClient(SmtpHost, SmtpPort)
-                {
-                    EnableSsl             = false,
-                    DeliveryMethod        =
-                        System.Net.Mail.SmtpDeliveryMethod.Network,
-                    UseDefaultCredentials = false,
-                    Credentials           =
-                        System.Net.CredentialCache.DefaultNetworkCredentials,
-                    Timeout               = 10_000
-                };
+                using var client = CreateConfiguredSmtpClient(_config);
 
                 using var mail = new System.Net.Mail.MailMessage
                 {
@@ -1049,17 +1071,10 @@ namespace NocPortal.Services
                     bodyContent:    fullBody);
 
                 // ── שליחה עם CC ──────────────────────────────────────
-                var fromAddress = _config["Email:FromAddress"] ?? "noc@menoramivt.co.il";
+                var fromAddress = _config["Email:FromAddress"] ?? "totalinocportal@gmail.com";
                 var fromName    = _config["Email:FromName"]    ?? "NOC Portal";
 
-                using var client = new SmtpClient(SmtpHost, SmtpPort)
-                {
-                    EnableSsl             = false,
-                    DeliveryMethod        = SmtpDeliveryMethod.Network,
-                    UseDefaultCredentials = false,
-                    Credentials           = CredentialCache.DefaultNetworkCredentials,
-                    Timeout               = 10_000
-                };
+                using var client = CreateConfiguredSmtpClient(_config);
 
                 using var mail = new MailMessage
                 {
@@ -1179,7 +1194,7 @@ namespace NocPortal.Services
             var description = EscIcs(string.Join("\\n", descParts));
 
             var fromAddress = _config["Email:FromAddress"]
-                ?? "noc@menoramivt.co.il";
+                ?? "totalinocportal@gmail.com";
 
             var lines = new[]
             {
@@ -1502,17 +1517,10 @@ namespace NocPortal.Services
 
             try
             {
-                var fromAddress = _config["Email:FromAddress"] ?? "noc@menoramivt.co.il";
+                var fromAddress = _config["Email:FromAddress"] ?? "totalinocportal@gmail.com";
                 var fromName    = _config["Email:FromName"]    ?? "NOC Portal";
 
-                using var client = new SmtpClient(SmtpHost, SmtpPort)
-                {
-                    EnableSsl             = false,
-                    DeliveryMethod        = SmtpDeliveryMethod.Network,
-                    UseDefaultCredentials = false,
-                    Credentials           = CredentialCache.DefaultNetworkCredentials,
-                    Timeout               = 10_000
-                };
+                using var client = CreateConfiguredSmtpClient(_config);
 
                 using var mail = new MailMessage
                 {

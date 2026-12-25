@@ -55,13 +55,16 @@ public class ChangesController : Controller
     private static bool _thursdayCabEmailTimerInitialized = false;
     private static readonly object _cabTimerLock = new object();
     private static AuditLogService _auditLog;
+    private static IConfiguration _configuration;
 
     public ChangesController(
         AuditLogService auditLog,
-        NocPortal.Services.EmailService emailService)
+        NocPortal.Services.EmailService emailService,
+        IConfiguration configuration)
     {
         _auditLog = auditLog;
         _emailService = emailService;  // ← הוסף
+        _configuration = configuration;
         EnsureThursdayCabEmailTimerStarted();
     }
 
@@ -2725,21 +2728,13 @@ public class ChangesController : Controller
         List<string> toAddresses,
         List<string> ccAddresses)
     {
-        using var client = new System.Net.Mail.SmtpClient("172.22.28.25", 25)
-        {
-            EnableSsl             = false,
-            DeliveryMethod        =
-                System.Net.Mail.SmtpDeliveryMethod.Network,
-            UseDefaultCredentials = false,
-            Credentials           =
-                System.Net.CredentialCache.DefaultNetworkCredentials,
-            Timeout               = 30_000
-        };
+        using var client = EmailService.CreateConfiguredSmtpClient(_configuration, 30_000);
 
         using var mail = new System.Net.Mail.MailMessage
         {
             From       = new System.Net.Mail.MailAddress(
-                            "noc@menoramivt.co.il", "NOC Portal"),
+                            _configuration["Email:FromAddress"] ?? "totalinocportal@gmail.com",
+                            _configuration["Email:FromName"] ?? "NOC Portal"),
             Subject    = subject,
             Body       = htmlBody,
             IsBodyHtml = true
@@ -3315,23 +3310,15 @@ public class ChangesController : Controller
         List<string> toAddresses,
         List<string> ccAddresses)
     {
-        using var client = new System.Net.Mail.SmtpClient("172.22.28.25", 25)
-        {
-            EnableSsl             = false,
-            DeliveryMethod        =
-                System.Net.Mail.SmtpDeliveryMethod.Network,
-            UseDefaultCredentials = false,
-            Credentials           =
-                System.Net.CredentialCache.DefaultNetworkCredentials,
-            Timeout               = 30_000
-        };
+        using var client = EmailService.CreateConfiguredSmtpClient(_configuration, 30_000);
 
         string htmlBody = BuildCabHtmlEmailBody(body);
 
         using var mail = new System.Net.Mail.MailMessage
         {
             From       = new System.Net.Mail.MailAddress(
-                            "noc@menoramivt.co.il", "NOC Portal"),
+                            _configuration["Email:FromAddress"] ?? "totalinocportal@gmail.com",
+                            _configuration["Email:FromName"] ?? "NOC Portal"),
             Subject    = subject,
             Body       = htmlBody,
             IsBodyHtml = true
@@ -3977,20 +3964,13 @@ public class ChangesController : Controller
                 await SaveCabJsonFile(request.CabJson, request.MeetingDate);
             }
 
-            using var client = new System.Net.Mail.SmtpClient("172.22.28.25", 25)
-            {
-                EnableSsl = false,
-                DeliveryMethod = System.Net.Mail.SmtpDeliveryMethod.Network,
-                UseDefaultCredentials = false,
-                Credentials = System.Net.CredentialCache.DefaultNetworkCredentials,
-                Timeout = 30000
-            };
+            using var client = EmailService.CreateConfiguredSmtpClient(_configuration, 30_000);
 
             using var mail = new System.Net.Mail.MailMessage
             {
                 From = new System.Net.Mail.MailAddress(
-                    "noc@menoramivt.co.il",
-                    "NOC Portal"),
+                    _configuration["Email:FromAddress"] ?? "totalinocportal@gmail.com",
+                    _configuration["Email:FromName"] ?? "NOC Portal"),
                 Subject = request.Subject ?? "סיכום ישיבת CAB",
                 Body = request.BodyHtml,
                 IsBodyHtml = true

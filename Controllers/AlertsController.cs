@@ -31,6 +31,7 @@ public class AlertsController : Controller
     private static readonly ConcurrentDictionary<string, string> _helixIdToInternalId = new ConcurrentDictionary<string, string>();
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly SecretsService     _secrets;
+    private readonly IConfiguration     _configuration;
 
     // *** שדות מחושבים מה-SecretsService ***
     private string _accessKey    => _secrets.HelixAccessKey;
@@ -57,11 +58,13 @@ public class AlertsController : Controller
 
     public AlertsController(IHttpClientFactory httpClientFactory, IWebHostEnvironment env,
         SecretsService secrets,
-        AuditLogService auditLog)  
+        AuditLogService auditLog,
+        IConfiguration configuration)
     {
         _httpClientFactory = httpClientFactory;
         _secrets           = secrets;
         _auditLog = auditLog;
+        _configuration = configuration;
         
         // וודא שהתיקייה קיימת
         Directory.CreateDirectory(Path.GetDirectoryName(_alertsDataFilePath));
@@ -1890,19 +1893,13 @@ public class AlertsController : Controller
             }
 
             // ── שלח SMTP ─────────────────────────────────────────────
-            using var smtp = new System.Net.Mail.SmtpClient("172.22.28.25", 25)
-            {
-                EnableSsl             = false,
-                DeliveryMethod        = System.Net.Mail.SmtpDeliveryMethod.Network,
-                UseDefaultCredentials = false,
-                Credentials           = System.Net.CredentialCache.DefaultNetworkCredentials,
-                Timeout               = 10_000
-            };
+            using var smtp = EmailService.CreateConfiguredSmtpClient(_configuration);
 
             using var mail = new System.Net.Mail.MailMessage
             {
                 From       = new System.Net.Mail.MailAddress(
-                    "noc@menoramivt.co.il", "NOC Portal"),
+                    _configuration["Email:FromAddress"] ?? "totalinocportal@gmail.com",
+                    _configuration["Email:FromName"] ?? "NOC Portal"),
                 Subject    = request.Subject,
                 IsBodyHtml = true
             };
