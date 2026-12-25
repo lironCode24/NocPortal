@@ -642,6 +642,115 @@
 
         /* שורה מוסתרת בחיפוש */
         .changes-table tr.search-hidden { display: none; }
+        /* ── Loader שורה ── */
+        .row-saving {
+            opacity: .6;
+            pointer-events: none;
+        }
+
+        /* ══ Full-Screen Loader ══════════════════════════════════════════ */
+        #globalLoader {
+            position: fixed;
+            inset: 0;
+            background: rgba(10, 10, 20, 0.88);
+            backdrop-filter: blur(6px);
+            -webkit-backdrop-filter: blur(6px);
+            z-index: 99999;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 1.2rem;
+            transition: opacity .3s ease;
+        }
+
+        #globalLoader.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .loader-spinner-wrap {
+            position: relative;
+            width: 72px;
+            height: 72px;
+        }
+
+        .loader-spinner-outer {
+            position: absolute;
+            inset: 0;
+            border: 3px solid rgba(99, 102, 241, 0.2);
+            border-top-color: #6366f1;
+            border-radius: 50%;
+            animation: loaderSpin 1s linear infinite;
+        }
+
+        .loader-spinner-inner {
+            position: absolute;
+            inset: 10px;
+            border: 3px solid rgba(34, 197, 94, 0.15);
+            border-top-color: #22c55e;
+            border-radius: 50%;
+            animation: loaderSpin .7s linear infinite reverse;
+        }
+
+        @@keyframes loaderSpin {
+            to { transform: rotate(360deg); }
+        }
+
+        .loader-title {
+            font-size: 1.15rem;
+            font-weight: 700;
+            color: rgba(255, 255, 255, .92);
+            letter-spacing: .02em;
+        }
+
+        .loader-subtitle {
+            font-size: .82rem;
+            color: rgba(255, 255, 255, .4);
+            text-align: center;
+            max-width: 280px;
+            line-height: 1.5;
+        }
+
+        .loader-warning {
+            display: flex;
+            align-items: center;
+            gap: .5rem;
+            padding: .55rem 1.1rem;
+            background: rgba(239, 68, 68, .12);
+            border: 1px solid rgba(239, 68, 68, .3);
+            border-radius: 8px;
+            font-size: .78rem;
+            color: #f87171;
+            margin-top: .3rem;
+        }
+
+        .loader-warning i {
+            font-size: .85rem;
+            flex-shrink: 0;
+        }
+
+        .loader-progress-wrap {
+            width: 240px;
+            height: 4px;
+            background: rgba(255, 255, 255, .08);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        .loader-progress-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #6366f1, #22c55e);
+            border-radius: 4px;
+            animation: loaderProgress 2.5s ease-in-out infinite;
+            transform-origin: left;
+        }
+
+        @@keyframes loaderProgress {
+            0%   { transform: scaleX(0);    margin-left: 0; }
+            50%  { transform: scaleX(0.7);  margin-left: 0; }
+            100% { transform: scaleX(0);    margin-left: 100%; }
+        }
     </style>
 }
 
@@ -670,9 +779,16 @@ const ChangesManager = {
 
     // ─── טען שינויים ─────────────────────────────────────────────
     async loadChanges() {
+        // ─── הצג Loader גלובלי ───────────────────────────────────
+        this.showGlobalLoader(
+            'טוען ומשווה נתונים...',
+            'מבצע השוואה בין קובץ נוכחי לקובץ Helix'
+        );
+
+        // ─── הצג Loading בתוכן ────────────────────────────────────
         this.showLoading();
+
         try {
-            // ← הוסף role לפרמטרים
             const roleParam = this.activeRoleFilter !== 'all'
                 ? `?role=${encodeURIComponent(this.activeRoleFilter)}`
                 : '';
@@ -687,17 +803,20 @@ const ChangesManager = {
                 return;
             }
 
-            this.allChanges    = data.changes || [];
-            this.availableRoles = data.roles  || [];
+            this.allChanges     = data.changes || [];
+            this.availableRoles = data.roles   || [];
 
             this.renderSummary(data.summary);
             this.renderFileInfo(data.sourceFile, data.fileDate);
-            this.renderRoleFilter();  
+            this.renderRoleFilter();
             this.renderChanges();
 
         } catch (err) {
             console.error('loadChanges error:', err);
             this.showError('שגיאה בטעינת הנתונים');
+        } finally {
+            // ─── הסתר Loader תמיד - גם אם נכשל ──────────────────
+            this.hideGlobalLoader();
         }
     },
 
@@ -904,7 +1023,44 @@ const ChangesManager = {
         this.loadChanges();   // ← טען מחדש עם הפילטר
     },
 
-    // ─── הצג Loading ─────────────────────────────────────────────
+   // ── ניהול Loader גלובלי ────────────────────────────────────────
+    showGlobalLoader(title, subtitle) {
+        const loader   = document.getElementById('globalLoader');
+        const titleEl  = document.getElementById('loaderTitle');
+        const subEl    = document.getElementById('loaderSubtitle');
+
+        if (titleEl) titleEl.textContent  = title    || 'טוען נתונים...';
+        if (subEl)   subEl.textContent    = subtitle || 'אנא המתן';
+
+        if (loader) {
+            loader.classList.remove('hidden');
+        }
+
+        // ─── מנע יציאה מהדף ──────────────────────────────────────
+        this._beforeUnloadHandler = (e) => {
+            e.preventDefault();
+            e.returnValue = 'הטעינה עדיין בתהליך. האם אתה בטוח שברצונך לצאת?';
+            return e.returnValue;
+        };
+        window.addEventListener('beforeunload',
+            this._beforeUnloadHandler);
+    },
+
+    hideGlobalLoader() {
+        const loader = document.getElementById('globalLoader');
+        if (loader) {
+            loader.classList.add('hidden');
+        }
+
+        // ─── שחרר מניעת יציאה ────────────────────────────────────
+        if (this._beforeUnloadHandler) {
+            window.removeEventListener('beforeunload',
+                this._beforeUnloadHandler);
+            this._beforeUnloadHandler = null;
+        }
+    },
+
+    // ─── הצג Loading בתוך האזור ──────────────────────────────────
     showLoading() {
         const el = document.getElementById('changesContent');
         if (el) el.innerHTML = `
@@ -920,8 +1076,10 @@ const ChangesManager = {
         if (el) el.innerHTML = `
             <div class="changes-empty">
                 <i class="fas fa-exclamation-triangle"
-                   style="color:#ef4444"></i>
-                <p style="color:rgba(255,255,255,.5)">${escHtml(msg)}</p>
+                style="color:#ef4444"></i>
+                <p style="color:rgba(255,255,255,.5)">
+                    ${escHtml(msg)}
+                </p>
             </div>`;
     },
 
@@ -1076,7 +1234,8 @@ const ChangesManager = {
                                         { val: '3', lbl: 'שינוי תפקיד' },
                                         { val: '4', lbl: 'שינוי טלפון' },
                                         { val: '5', lbl: 'שינוי שלוחה' },
-                                        { val: '6', lbl: 'שינוי פרטים' }
+                                        { val: '6', lbl: 'שינוי פרטים' },
+                                        { val: '7', lbl: 'שינוי יוזר' }
                                     ])}
                             </th>
                             <th>
@@ -1553,7 +1712,8 @@ const ChangesManager = {
             3: { cls: 'changed', icon: 'fa-briefcase',  label: 'שינוי תפקיד' },
             4: { cls: 'changed', icon: 'fa-phone',      label: 'שינוי טלפון' },
             5: { cls: 'changed', icon: 'fa-phone-alt',  label: 'שינוי שלוחה' },
-            6: { cls: 'changed', icon: 'fa-edit',       label: 'שינוי פרטים' }
+            6: { cls: 'changed', icon: 'fa-edit',       label: 'שינוי פרטים' },
+            7: { cls: 'changed', icon: 'fa-user', label: 'שינוי יוזר' }
         };
 
         const t = types[changeType] ?? types[6];
@@ -1661,6 +1821,25 @@ const ChangesManager = {
 
     // ─── שלח פעולה בודדת ─────────────────────────────────────────
     async sendAction(url, body, successMsg, changeId, newStatus) {
+        // ─── הצג loader על הכפתורים ──────────────────────────────
+        const row = document.querySelector(
+            `tr[data-change-id="${body.changeId}"]`
+        );
+        let originalBtnsHtml = '';
+        if (row) {
+            const actionsCell = row.querySelector('.row-actions');
+            if (actionsCell) {
+                originalBtnsHtml = actionsCell.innerHTML;
+                actionsCell.innerHTML = `
+                    <span style="color:rgba(255,255,255,.4);
+                                font-size:.8rem;display:flex;
+                                align-items:center;gap:.4rem">
+                        <i class="fas fa-spinner fa-spin"></i>
+                        שומר...
+                    </span>`;
+            }
+        }
+
         try {
             const res  = await fetch(url, {
                 method:  'POST',
@@ -1671,7 +1850,6 @@ const ChangesManager = {
 
             if (data.success) {
                 showToast(successMsg, 'success');
-                // ─── עדכן סטטוס מקומי ────────────────────────────
                 const change = this.allChanges.find(
                     c => c.changeId === changeId);
                 if (change) {
@@ -1683,15 +1861,48 @@ const ChangesManager = {
                 this.renderSummaryFromChanges();
             } else {
                 showToast(data.message || 'שגיאה', 'error');
+                // ─── שחזר כפתורים אם נכשל ──────────────────────────
+                if (row) {
+                    const actionsCell = row.querySelector('.row-actions');
+                    if (actionsCell && originalBtnsHtml)
+                        actionsCell.innerHTML = originalBtnsHtml;
+                }
             }
         } catch (err) {
             console.error('sendAction error:', err);
             showToast('שגיאת רשת', 'error');
+            if (row) {
+                const actionsCell = row.querySelector('.row-actions');
+                if (actionsCell && originalBtnsHtml)
+                    actionsCell.innerHTML = originalBtnsHtml;
+            }
         }
     },
 
     // ─── שלח פעולה מרובה ─────────────────────────────────────────
     async sendBulkAction(url, changes, newStatus) {
+        // ─── הצג Loader גלובלי רק כאן ────────────────────────────
+        this.showGlobalLoader(
+            'שומר שינויים...',
+            `מעבד ${changes.length} שינויים, אנא המתן`
+        );
+
+        const btnApprove  = document.getElementById('btnApproveSelected');
+        const btnReject   = document.getElementById('btnRejectSelected');
+        const origApprove = btnApprove?.innerHTML;
+        const origReject  = btnReject?.innerHTML;
+
+        if (btnApprove) {
+            btnApprove.disabled  = true;
+            btnApprove.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> שומר...';
+        }
+        if (btnReject) {
+            btnReject.disabled  = true;
+            btnReject.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> שומר...';
+        }
+
         try {
             const res  = await fetch(url, {
                 method:  'POST',
@@ -1704,8 +1915,6 @@ const ChangesManager = {
 
             if (data.success) {
                 showToast(data.message, 'success');
-
-                // ─── עדכן סטטוסים מקומית ─────────────────────────
                 changes.forEach(c => {
                     const change = this.allChanges.find(
                         x => x.changeId === c.changeId);
@@ -1714,21 +1923,26 @@ const ChangesManager = {
                         change.processedAt = new Date().toISOString();
                     }
                 });
-
                 this.renderChanges();
                 this.renderSummaryFromChanges();
-
-                // ─── בטל בחירה ───────────────────────────────────
-                const selectAll = document.getElementById(
-                    'selectAllChanges');
-                if (selectAll) selectAll.checked = false;
-
             } else {
                 showToast(data.message || 'שגיאה', 'error');
             }
         } catch (err) {
             console.error('sendBulkAction error:', err);
             showToast('שגיאת רשת', 'error');
+        } finally {
+            // ─── הסתר Loader תמיד - גם אם נכשל ──────────────────
+            this.hideGlobalLoader();
+
+            if (btnApprove && origApprove) {
+                btnApprove.disabled  = false;
+                btnApprove.innerHTML = origApprove;
+            }
+            if (btnReject && origReject) {
+                btnReject.disabled  = false;
+                btnReject.innerHTML = origReject;
+            }
         }
     },
 
@@ -2208,5 +2422,30 @@ document.addEventListener('DOMContentLoaded', () => {
     </div>
     @* סוף card *@
 
+</div>
+
+@* ══ Full-Screen Loader ══════════════════════════════════════════ *@
+<div id="globalLoader">
+    <div class="loader-spinner-wrap">
+        <div class="loader-spinner-outer"></div>
+        <div class="loader-spinner-inner"></div>
+    </div>
+
+    <div class="loader-title" id="loaderTitle">
+        טוען נתונים...
+    </div>
+
+    <div class="loader-progress-wrap">
+        <div class="loader-progress-bar"></div>
+    </div>
+
+    <div class="loader-subtitle" id="loaderSubtitle">
+        מבצע השוואה בין קבצים, אנא המתן
+    </div>
+
+    <div class="loader-warning">
+        <i class="fas fa-exclamation-triangle"></i>
+        אל תצא מהדף בזמן הטעינה
+    </div>
 </div>
 @* סוף admin-main-content *@

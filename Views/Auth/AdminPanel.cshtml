@@ -1,11 +1,23 @@
+@inject NocPortal.Services.PublicDashboardService PublicDashboardService
+
 @{
     @functions {
         string GetDashboardIcon(string id) => id switch
         {
-            "alerts"       => "fa-list-ul",
-            "rack-metrics" => "fa-server",
-            "suite-results"=> "fa-chart-bar",
-            _              => "fa-chart-bar"
+            "alerts"          => "fa-list-ul",
+            "rack-metrics"    => "fa-server",
+            "data-center"     => "fa-building",
+            "suite-results"   => "fa-chart-bar",
+            "recent-tests"    => "fa-vial",
+            "servers"         => "fa-server",
+            "systems-catalog" => "fa-sitemap",
+            "activities"      => "fa-tasks",
+            "org-tree"        => "fa-project-diagram",
+            "employee-tasks"  => "fa-clipboard-list",
+            "achievements"    => "fa-trophy",
+            "management"    => "fa-chart-line",
+            "changes"         => "fa-exchange-alt",
+            _                 => "fa-chart-bar"
         };
     }
     Layout = "~/Views/Shared/_AdminLayout.cshtml";
@@ -301,10 +313,21 @@
                 <span class="badge badge-blue" id="allUsersCount">@totalUsers</span>
             </h2>
             <div class="section-card-header-actions">
-                <span style="font-size:0.82rem; color:rgba(255,255,255,0.35)">
-                    <i class="fas fa-sort-alpha-down"></i>
-                    ממוין לפי תאריך הרשמה
-                </span>
+                <button type="button" id="addUser"
+                        class="btn btn-success btn-sm"
+                        onclick="openAddUserModal()"
+                        title="הוסף משתמש ידנית">
+                    <i class="fas fa-user-plus"></i>
+                    הוסף משתמש
+                </button>
+                <button type="button" id="manageDashboards"
+                        class="btn btn-secondary btn-sm"
+                        onclick="openPublicDashboardsModal()"
+                        title="ניהול דשבורדים הפתוחים לכולם">
+
+                    <i class="fas fa-globe"></i>
+                    ניהול דשבורדים ציבוריים
+                </button>
             </div>
         </div>
 
@@ -363,9 +386,6 @@
                                         <div>
                                             <div class="user-name" data-field="displayname">
                                                 @user.DisplayName
-                                            </div>
-                                            <div class="user-username" data-field="username">
-                                                @user.Username
                                             </div>
                                         </div>
                                     </div>
@@ -516,6 +536,31 @@
                                     @if (user.Role != NocPortal.Models.UserRole.Admin)
                                     {
                                         <div class="actions-cell">
+                                            <!-- כפתור התחזות -->
+                                            @if (user.IsApproved)
+                                            {
+                                                <form method="post"
+                                                    asp-action="ImpersonateUser"
+                                                    asp-controller="Auth"
+                                                    style="margin:0">
+
+                                                    @Html.AntiForgeryToken()
+
+                                                    <input type="hidden"
+                                                        name="userId"
+                                                        value="@user.Id" />
+
+                                                    <button type="submit"
+                                                            class="btn btn-impersonate btn-sm"
+                                                            title="כניסה למערכת כמשתמש זה"
+                                                            onclick="return confirm('להיכנס כמשתמש הנבחר?')">
+
+                                                        <i class="fas fa-user-secret"></i>
+                                                        התחזה
+
+                                                    </button>
+                                                </form>
+                                            }
                                             <!-- כפתור עריכה -->
                                             <button type="button"
                                                     class="btn btn-edit-user btn-sm"
@@ -611,26 +656,52 @@
             <div class="modal-section-label">בחר דשבורדים מורשים:</div>
 
             <div class="permissions-grid" id="permissionsGrid">
+
+                @{
+                    var publicDashboardIds =
+                        PublicDashboardService.GetPublicDashboards();
+                }
+
                 @foreach (var dashboard in allDashboards)
                 {
-                    @if (dashboard.DashboardId != "systems-catalog" && dashboard.DashboardId != "activities")
-                    {
-                    <label class="permission-card" id="perm-card-@dashboard.DashboardId">
+                    var isPublic = publicDashboardIds.Contains(
+                        dashboard.DashboardId,
+                        StringComparer.OrdinalIgnoreCase
+                    );
+
+                    <label class="permission-card @(isPublic ? "public-disabled checked" : "")"
+                        id="perm-card-@dashboard.DashboardId">
+
                         <input type="checkbox"
-                               name="dashboardIds"
-                               value="@dashboard.DashboardId"
-                               class="perm-checkbox"
-                               id="perm-@dashboard.DashboardId" />
+                            name="dashboardIds"
+                            value="@dashboard.DashboardId"
+                            class="perm-checkbox"
+                            checked="@isPublic"
+                            disabled="@isPublic" />
+
                         <div class="perm-card-icon">
                             <i class="fas @GetDashboardIcon(dashboard.DashboardId)"></i>
                         </div>
-                        <div class="perm-card-name">@dashboard.DashboardName</div>
+
+                        <div class="perm-card-name">
+                            @dashboard.DashboardName
+
+                            @if (isPublic)
+                            {
+                                <span class="public-badge">
+                                    <i class="fas fa-globe"></i>
+                                    ציבורי
+                                </span>
+                            }
+                        </div>
+
                         <div class="perm-card-check">
                             <i class="fas fa-check"></i>
                         </div>
+
                     </label>
-                   }
                 }
+
             </div>
 
             <div class="modal-actions">
@@ -1108,6 +1179,255 @@
     </div>
 </div>
 
+
+<!-- ============ ADD USER MANUALLY MODAL ============ -->
+<div class="modal-overlay" id="addUserModal" style="display:none">
+    <div class="modal-box" style="max-width:500px">
+
+        <!-- Header -->
+        <div class="modal-header">
+            <div class="modal-title">
+                <i class="fas fa-user-plus"></i>
+                הוספת משתמש ידנית
+            </div>
+            <button class="modal-close-btn" onclick="closeAddUserModal()">
+                &times;
+            </button>
+        </div>
+
+        <!-- Form -->
+        <form asp-action="AddUserManually"
+              asp-controller="Auth"
+              method="post"
+              id="addUserForm"
+              onsubmit="return validateAddUserForm()">
+
+            @Html.AntiForgeryToken()
+
+            <div class="modal-section-label" style="margin-bottom:14px">
+                חפש עובד בספר טלפונים:
+            </div>
+
+            <!-- ─── שדה חיפוש בספר טלפונים ─── -->
+            <div class="edit-field-group" style="position:relative">
+                <label class="edit-field-label">
+                    <i class="fas fa-search"></i>
+                    חיפוש לפי שם (מספר ספר טלפונים)
+                </label>
+                <input type="text"
+                       id="addUserPhoneSearch"
+                       class="edit-field-input"
+                       placeholder="הקלד שם לחיפוש..."
+                       autocomplete="off"
+                       oninput="onPhoneSearchInput(this.value)" />
+
+                <!-- תוצאות חיפוש - dropdown -->
+                <div id="phoneSearchResults"
+                     style="
+                         display:none;
+                         position:absolute;
+                         top:100%;
+                         right:0; left:0;
+                         background:#1e2a3a;
+                         border:1px solid rgba(74,158,255,0.3);
+                         border-radius:8px;
+                         max-height:220px;
+                         overflow-y:auto;
+                         z-index:9999;
+                         box-shadow:0 8px 24px rgba(0,0,0,0.4);
+                         margin-top:4px;
+                     ">
+                </div>
+            </div>
+
+            <hr class="edit-section-divider" style="margin:16px 0" />
+
+            <div class="modal-section-label" style="margin-bottom:14px">
+                פרטי משתמש:
+            </div>
+
+            <div class="edit-user-fields">
+
+                <!-- שם תצוגה -->
+                <div class="edit-field-group">
+                    <label class="edit-field-label" for="addDisplayName">
+                        <i class="fas fa-id-card"></i>
+                        שם תצוגה
+                        <span style="color:#e74c3c">*</span>
+                    </label>
+                    <input type="text"
+                           id="addDisplayName"
+                           name="DisplayName"
+                           class="edit-field-input"
+                           placeholder="שם מלא בעברית"
+                           maxlength="50"
+                           required />
+                </div>
+
+                <!-- שם משתמש -->
+                <div class="edit-field-group">
+                    <label class="edit-field-label" for="addUsername">
+                        <i class="fas fa-at"></i>
+                        שם משתמש (Username)
+                        <span style="color:#e74c3c">*</span>
+                    </label>
+                    <input type="text"
+                           id="addUsername"
+                           name="Username"
+                           class="edit-field-input"
+                           placeholder="username"
+                           maxlength="30"
+                           required
+                           style="direction:ltr; text-align:left" />
+                    <span class="edit-field-hint">
+                        <i class="fas fa-info-circle"></i>
+                        אותיות באנגלית, מספרים ו- . _ - בלבד
+                    </span>
+                </div>
+
+                <!-- מייל -->
+                <div class="edit-field-group">
+                    <label class="edit-field-label" for="addEmail">
+                        <i class="fas fa-envelope"></i>
+                        כתובת מייל
+                    </label>
+                    <input type="email"
+                           id="addEmail"
+                           name="Email"
+                           class="edit-field-input"
+                           placeholder="name@company.com"
+                           style="direction:ltr; text-align:left" />
+                </div>
+
+                <!-- תפקיד -->
+                <div class="edit-field-group">
+                    <label class="edit-field-label" for="addRole">
+                        <i class="fas fa-user-tag"></i>
+                        תפקיד
+                    </label>
+                    <select id="addRole"
+                            name="Role"
+                            class="edit-field-input"
+                            style="background:#0d1821; color:rgba(255,255,255,0.85)">
+                        <option value="Dashboard">Dashboard</option>
+                        <option value="NOC">NOC</option>
+                        <option value="Admin">Admin</option>
+                    </select>
+                </div>
+
+                <!-- הודעת שגיאה -->
+                <div class="edit-error-msg"
+                     id="addUserErrorMsg"
+                     style="display:none">
+                    <i class="fas fa-exclamation-circle"></i>
+                    <span id="addUserErrorText"></span>
+                </div>
+
+            </div>
+
+            <!-- כפתורים -->
+            <div class="modal-actions" style="margin-top:20px">
+                <button type="submit" class="btn btn-success">
+                    <i class="fas fa-user-plus"></i>
+                    הוסף משתמש
+                </button>
+                <button type="button"
+                        class="btn btn-secondary"
+                        onclick="closeAddUserModal()">
+                    <i class="fas fa-times"></i>
+                    ביטול
+                </button>
+            </div>
+
+        </form>
+    </div>
+</div>
+
+<!-- PUBLIC DASHBOARDS MODAL -->
+<div class="modal-overlay"
+     id="publicDashboardsModal"
+     style="display:none">
+
+    <div class="modal-box">
+
+        <div class="modal-header">
+
+            <div class="modal-title">
+                <i class="fas fa-globe"></i>
+                ניהול דשבורדים ציבוריים
+            </div>
+
+            <button type="button"
+                    class="modal-close-btn"
+                    onclick="closePublicDashboardsModal()">
+                &times;
+            </button>
+
+        </div>
+
+        <div class="modal-user-info">
+            <i class="fas fa-info-circle"></i>
+            דשבורדים מסומנים יהיו זמינים לכולם,
+            גם ללא התחברות למערכת.
+        </div>
+
+        <form id="publicDashboardsForm">
+
+            @Html.AntiForgeryToken()
+
+            <div class="modal-section-label">
+                בחרי דשבורדים ציבוריים:
+            </div>
+
+            <div class="permissions-grid">
+
+                @foreach (var dashboard in allDashboards)
+                {
+                    <label class="permission-card public-dashboard-card">
+
+                        <input type="checkbox"
+                               name="dashboardIds"
+                               value="@dashboard.DashboardId"
+                               class="public-dashboard-checkbox" />
+
+                        <div class="perm-card-icon">
+                            <i class="fas @GetDashboardIcon(dashboard.DashboardId)"></i>
+                        </div>
+
+                        <div class="perm-card-name">
+                            @dashboard.DashboardName
+                        </div>
+
+                        <div class="perm-card-check">
+                            <i class="fas fa-check"></i>
+                        </div>
+
+                    </label>
+                }
+
+            </div>
+
+            <div class="modal-actions">
+
+                <button type="submit"
+                        class="btn btn-success">
+                    <i class="fas fa-save"></i>
+                    שמור שינויים
+                </button>
+
+                <button type="button"
+                        class="btn btn-secondary"
+                        onclick="closePublicDashboardsModal()">
+                    ביטול
+                </button>
+
+            </div>
+
+        </form>
+
+    </div>
+</div>
+
 <!-- ============ JAVASCRIPT ============ -->
 <script>
 // ─────────────────────────────────────────
@@ -1548,16 +1868,21 @@ function openPermissionsModal(userId, displayName) {
     const currentPerms = userPermissions[userId] || [];
 
     document.querySelectorAll('.perm-checkbox').forEach(cb => {
-        const card      = cb.closest('.permission-card');
+
+        const card = cb.closest('.permission-card');
+
+        // דשבורד ציבורי - תמיד מסומן
+        if (cb.disabled) {
+            cb.checked = true;
+            card.classList.add('checked');
+            return;
+        }
+
+        // דשבורד רגיל - לפי הרשאות המשתמש
         const isChecked = currentPerms.includes(cb.value);
 
         cb.checked = isChecked;
-
-        if (isChecked) {
-            card.classList.add('checked');
-        } else {
-            card.classList.remove('checked');
-        }
+        card.classList.toggle('checked', isChecked);
     });
 
     modal.style.display = 'flex';
@@ -1571,14 +1896,16 @@ function closePermissionsModal() {
 }
 
 // Toggle permission cards
-document.querySelectorAll('.permission-card').forEach(card => {
-    card.addEventListener('click', () => {
-        const cb = card.querySelector('.perm-checkbox');
-        cb.checked = !cb.checked;
-        card.classList.toggle('checked', cb.checked);
-    });
-});
+document.querySelectorAll('#permissionsGrid .perm-checkbox').forEach(cb => {
 
+    cb.addEventListener('change', () => {
+
+        cb.closest('.permission-card')
+            .classList.toggle('checked', cb.checked);
+
+    });
+
+});
 // ─────────────────────────────────────────
 //  RESET PASSWORD MODAL
 // ─────────────────────────────────────────
@@ -2002,6 +2329,364 @@ document.getElementById('resetNewPassword')
         document.getElementById('rejectUserId').value = '';
         document.getElementById('sendRejectionEmailCheck').checked = false;
     }
+
+    // ─────────────────────────────────────────
+    //  ADD USER MANUALLY MODAL
+    // ─────────────────────────────────────────
+
+    let _phoneSearchTimer = null;
+
+    function openAddUserModal() {
+        const modal = document.getElementById('addUserModal');
+
+        // נקה שדות
+        document.getElementById('addUserPhoneSearch').value = '';
+        document.getElementById('addDisplayName').value     = '';
+        document.getElementById('addUsername').value        = '';
+        document.getElementById('addEmail').value           = '';
+        document.getElementById('addRole').value            = 'Dashboard';
+        document.getElementById('addUserErrorMsg').style.display = 'none';
+        document.getElementById('phoneSearchResults').style.display = 'none';
+
+        modal.style.display          = 'flex';
+        document.body.style.overflow = 'hidden';
+
+        // פוקוס על שדה חיפוש
+        setTimeout(() => {
+            document.getElementById('addUserPhoneSearch').focus();
+        }, 100);
+    }
+
+    function closeAddUserModal() {
+        const modal = document.getElementById('addUserModal');
+        modal.style.display          = 'none';
+        document.body.style.overflow = '';
+
+        // נקה timer
+        if (_phoneSearchTimer) {
+            clearTimeout(_phoneSearchTimer);
+            _phoneSearchTimer = null;
+        }
+    }
+
+    // ─── חיפוש בספר טלפונים ──────────────────────────────────────
+    function onPhoneSearchInput(value) {
+        // נקה timer קודם (debounce)
+        if (_phoneSearchTimer) clearTimeout(_phoneSearchTimer);
+
+        const resultsDiv = document.getElementById('phoneSearchResults');
+
+        if (!value || value.trim().length < 2) {
+            resultsDiv.style.display = 'none';
+            resultsDiv.innerHTML     = '';
+            return;
+        }
+
+        // debounce - המתן 300ms לפני שליחת בקשה
+        _phoneSearchTimer = setTimeout(() => {
+            fetchPhoneDirectoryResults(value.trim());
+        }, 300);
+    }
+
+    function fetchPhoneDirectoryResults(query) {
+        const resultsDiv = document.getElementById('phoneSearchResults');
+
+        // הצג loader
+        resultsDiv.style.display = 'block';
+        resultsDiv.innerHTML = `
+            <div style="padding:12px 16px; color:rgba(255,255,255,0.4); font-size:0.85rem; display:flex; align-items:center; gap:8px">
+                <i class="fas fa-spinner fa-spin"></i>
+                מחפש...
+            </div>
+        `;
+
+        fetch(`/PhoneDirectory/SearchPhoneDirectoryByName?query=${encodeURIComponent(query)}`)
+            .then(res => res.json())
+            .then(data => {
+                renderPhoneSearchResults(data);
+            })
+            .catch(err => {
+                resultsDiv.innerHTML = `
+                    <div style="padding:12px 16px; color:#e74c3c; font-size:0.85rem">
+                        <i class="fas fa-exclamation-circle"></i>
+                        שגיאה בחיפוש
+                    </div>
+                `;
+            });
+    }
+
+    function renderPhoneSearchResults(data) {
+        const resultsDiv = document.getElementById('phoneSearchResults');
+
+        if (!data.success || !data.results || data.results.length === 0) {
+            resultsDiv.innerHTML = `
+                <div style="padding:12px 16px; color:rgba(255,255,255,0.35); 
+                            font-size:0.85rem; display:flex; align-items:center; gap:8px">
+                    <i class="fas fa-search"></i>
+                    לא נמצאו תוצאות
+                </div>
+            `;
+            return;
+        }
+
+        const items = data.results.map((person, index) => {
+            // ✅ escape לתצוגה בלבד
+            const safeName     = escapeHtml(person.fullName  || '');
+            const safeUserName = escapeHtml(person.userName  || '');
+            const safeEmail    = escapeHtml(person.email     || '');
+            const firstChar    = (person.fullName || '?').charAt(0);
+
+            return `
+                <div class="phone-search-result-item"
+                    data-fullname="${safeName}"
+                    data-username="${safeUserName}"
+                    data-email="${safeEmail}"
+                    style="
+                        padding:10px 16px;
+                        cursor:pointer;
+                        border-bottom:1px solid rgba(255,255,255,0.05);
+                        transition:background 0.15s;
+                        display:flex;
+                        align-items:center;
+                        gap:12px;
+                    "
+                    onmouseover="this.style.background='rgba(74,158,255,0.1)'"
+                    onmouseout="this.style.background='transparent'">
+
+                    <!-- אווטאר -->
+                    <div style="
+                        width:34px; height:34px;
+                        border-radius:50%;
+                        background:rgba(74,158,255,0.2);
+                        display:flex; align-items:center; justify-content:center;
+                        color:#4a9eff; font-weight:600; font-size:0.9rem;
+                        flex-shrink:0;
+                    ">
+                        ${firstChar}
+                    </div>
+
+                    <!-- פרטים -->
+                    <div style="flex:1; min-width:0">
+                        <div style="color:rgba(255,255,255,0.85); 
+                                    font-size:0.9rem; font-weight:500">
+                            ${safeName}
+                        </div>
+                        <div style="color:rgba(255,255,255,0.35); font-size:0.78rem; 
+                                    margin-top:2px; display:flex; gap:12px; flex-wrap:wrap">
+                            ${person.userName
+                                ? `<span>
+                                    <i class="fas fa-at" style="margin-left:3px"></i>
+                                    ${safeUserName}
+                                </span>`
+                                : ''}
+                            ${person.email
+                                ? `<span>
+                                    <i class="fas fa-envelope" style="margin-left:3px"></i>
+                                    ${safeEmail}
+                                </span>`
+                                : ''}
+                        </div>
+                    </div>
+
+                    <!-- חץ -->
+                    <i class="fas fa-chevron-left"
+                    style="color:rgba(255,255,255,0.2); font-size:0.75rem"></i>
+                </div>
+            `;
+        }).join('');
+
+        resultsDiv.innerHTML = items;
+        resultsDiv.style.display = 'block';
+
+        // ✅ הוסף event listeners לאחר שה-HTML נוצר
+        resultsDiv.querySelectorAll('.phone-search-result-item').forEach(item => {
+            item.addEventListener('click', () => {
+                const fullName = item.dataset.fullname || '';
+                const userName = item.dataset.username || '';
+                const email    = item.dataset.email    || '';
+
+                selectPhoneDirectoryPerson(fullName, userName, email);
+            });
+        });
+    }
+
+    // ─── בחירת אדם מהתוצאות ──────────────────────────────────────
+    function selectPhoneDirectoryPerson(fullName, userName, email) {
+        // מלא שדות
+        document.getElementById('addDisplayName').value = fullName  || '';
+        document.getElementById('addUsername').value    = userName  || '';
+        document.getElementById('addEmail').value       = email     || '';
+
+        // נקה שדה חיפוש וסגור תוצאות
+        document.getElementById('addUserPhoneSearch').value     = fullName || '';
+        document.getElementById('phoneSearchResults').style.display = 'none';
+
+        // פוקוס על שדה שם משתמש אם ריק, אחרת על מייל
+        if (!userName) {
+            document.getElementById('addUsername').focus();
+        } else if (!email) {
+            document.getElementById('addEmail').focus();
+        }
+    }
+
+    // ─── סגור תוצאות בלחיצה מחוץ ─────────────────────────────────
+    document.addEventListener('click', e => {
+        const searchWrapper = document.getElementById('addUserPhoneSearch')?.closest('.edit-field-group');
+        const resultsDiv    = document.getElementById('phoneSearchResults');
+
+        if (resultsDiv &&
+            searchWrapper &&
+            !searchWrapper.contains(e.target) &&
+            !resultsDiv.contains(e.target))
+        {
+            resultsDiv.style.display = 'none';
+        }
+    });
+
+    // ─── ולידציה טופס הוספת משתמש ────────────────────────────────
+    function validateAddUserForm() {
+        const displayName = document.getElementById('addDisplayName').value.trim();
+        const username    = document.getElementById('addUsername').value.trim();
+        const email       = document.getElementById('addEmail').value.trim();
+        const errorMsg    = document.getElementById('addUserErrorMsg');
+        const errorText   = document.getElementById('addUserErrorText');
+
+        const showError = (msg) => {
+            errorText.textContent  = msg;
+            errorMsg.style.display = 'flex';
+            return false;
+        };
+
+        if (displayName.length < 2)
+            return showError('שם תצוגה חייב להכיל לפחות 2 תווים');
+
+        if (username.length < 2)
+            return showError('שם משתמש הוא שדה חובה');
+
+        if (!/^[a-zA-Z0-9._-]+$/.test(username))
+            return showError('שם משתמש יכול להכיל רק אותיות באנגלית, מספרים ו- . _ -');
+
+        if (email && !/^[^\s@@]+@@[^\s@@]+\.[^\s@@]+$/.test(email))
+            return showError('כתובת מייל לא תקינה');
+
+        errorMsg.style.display = 'none';
+        return true;
+    }
+
+    // ─── עזר: escape HTML ────────────────────────────────────────
+    function escapeHtml(str) {
+        if (!str) return '';
+        return str
+            .replace(/&/g,  '&amp;')
+            .replace(/</g,  '&lt;')
+            .replace(/>/g,  '&gt;')
+            .replace(/"/g,  '&quot;')
+            .replace(/'/g,  '&#039;');
+    }
+
+    async function openPublicDashboardsModal() {
+
+    const modal = document.getElementById(
+        'publicDashboardsModal'
+    );
+
+    try {
+        const response = await fetch(
+            '/Dashboards/GetPublicDashboards',
+            { cache: 'no-store' }
+        );
+
+        if (!response.ok)
+            throw new Error('Failed to load dashboards');
+
+        const publicIds = await response.json();
+
+        document.querySelectorAll(
+            '.public-dashboard-checkbox'
+        ).forEach(cb => {
+
+            cb.checked = publicIds.includes(cb.value);
+
+            cb.closest('.permission-card')
+                .classList.toggle('checked', cb.checked);
+        });
+
+        modal.style.display = 'flex';
+        document.body.style.overflow = 'hidden';
+
+    } catch (error) {
+        showToast('שגיאה בטעינת הדשבורדים', 'error');
+    }
+}
+
+function closePublicDashboardsModal() {
+
+    document.getElementById(
+        'publicDashboardsModal'
+    ).style.display = 'none';
+
+    document.body.style.overflow = '';
+}
+
+document.querySelectorAll(
+    '.public-dashboard-checkbox'
+).forEach(cb => {
+
+    cb.addEventListener('change', () => {
+        cb.closest('.permission-card')
+            .classList.toggle('checked', cb.checked);
+    });
+});
+
+document.getElementById('publicDashboardsForm')
+    .addEventListener('submit', async function(e) {
+
+        e.preventDefault();
+
+        const formData = new FormData(this);
+        const submitButton = this.querySelector(
+            'button[type="submit"]'
+        );
+
+        submitButton.disabled = true;
+
+        try {
+
+            const response = await fetch(
+                '/Dashboards/UpdatePublicDashboards',
+                {
+                    method: 'POST',
+                    body: formData,
+                    credentials: 'same-origin'
+                }
+            );
+
+            if (!response.ok)
+                throw new Error('Save failed');
+
+            const result = await response.json();
+
+            if (!result.success)
+                throw new Error('Save failed');
+
+            showToast(
+                'הדשבורדים הציבוריים עודכנו בהצלחה',
+                'success'
+            );
+
+            closePublicDashboardsModal();
+
+        } catch (error) {
+
+            showToast(
+                'שגיאה בשמירת הדשבורדים',
+                'error'
+            );
+
+        } finally {
+            submitButton.disabled = false;
+        }
+    });
 </script>
 </body>
 </html>

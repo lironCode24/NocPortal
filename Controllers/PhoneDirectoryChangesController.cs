@@ -70,9 +70,8 @@ public class PhoneDirectoryChangesController : Controller
             var updatedContacts = ReadCsvContacts(latestFile);
             var comparison      = CompareContacts(currentContacts, updatedContacts);
             var history         = ReadHistory();
-            MarkProcessedChanges(comparison.Changes, history);
 
-            // ✅ חדש: אשר אוטומטית שינויים של עובדים שאינם באגף מערכות מידע
+            // ─── קודם אשר אוטומטי (כותב לקובץ ולhistory) ────────────
             var pendingBeforeAuto = comparison.Changes
                 .Count(c => c.Status == ChangeStatus.Pending);
 
@@ -82,12 +81,16 @@ public class PhoneDirectoryChangesController : Controller
                     comparison.Changes,
                     updatedContacts,
                     history);
-
                 _logger.LogInformation(
                     "אישור אוטומטי: לפני={Before}, אחרי={After}",
                     pendingBeforeAuto,
                     comparison.Changes.Count(c => c.Status == ChangeStatus.Pending));
             }
+
+            // ─── אחרי האישור האוטומטי - קרא קובץ מחדש לבדיקה ────────
+            // עם history מעודכן
+            var updatedHistory = ReadHistory(); // ← קרא history מחודש
+            MarkProcessedChanges(comparison.Changes, updatedHistory); // ← עם history עדכני
 
             // ─── ספור רק שינויים שנשארו ממתינים (אגף מערכות מידע) ────
             var pendingCount = comparison.Changes
@@ -146,20 +149,31 @@ public class PhoneDirectoryChangesController : Controller
         List<CsvContact>         updatedContacts,
         List<ChangeHistoryEntry> history)
     {
-        var updatedByEmail = updatedContacts.ToDictionary(
-            c => c.Email,
-            c => c,
+        // סנן מיילים ריקים ודילוג על כפילויות
+        var updatedByEmail = new Dictionary<string, CsvContact>(
             StringComparer.OrdinalIgnoreCase);
 
+        foreach (var c in updatedContacts)
+        {
+            if (string.IsNullOrWhiteSpace(c.Email)) continue; // ← דלג על ריק
+            updatedByEmail.TryAdd(c.Email, c);                // ← TryAdd במקום Add
+        }
+
         var currentContacts = ReadCsvContacts(_currentCsvPath);
-        var currentByEmail  = currentContacts.ToDictionary(
-            c => c.Email,
-            c => c,
+        var currentByEmail  = new Dictionary<string, CsvContact>(
             StringComparer.OrdinalIgnoreCase);
+
+        foreach (var c in currentContacts)
+        {
+            if (string.IsNullOrWhiteSpace(c.Email)) continue; // ← דלג על ריק
+            currentByEmail.TryAdd(c.Email, c);                // ← TryAdd במקום Add
+        }
+
 
         var autoApprovedBy = "אישור אוטומטי";
         var autoApprovedAt = DateTime.Now;
 
+        bool anyApplied = false;
         foreach (var change in changes)
         {
             // ← רק שינויים ממתינים
@@ -217,7 +231,18 @@ public class PhoneDirectoryChangesController : Controller
                 };
 
                 var applyResult = ApplyChangeToDirectory(applyRequest);
-
+                if (applyResult.Success)
+                {
+                    anyApplied = true; // ← סמן שהיה עדכון
+                    
+                    // ─── עדכן currentByEmail לשינוי הבא ────────────
+                    // הוסף/הסר מה-dictionary בהתאם לסוג השינוי
+                    if (change.ChangeType == ChangeType.RemovedEmployee)
+                        currentByEmail.Remove(change.Email);
+                    else if (change.ChangeType == ChangeType.NewEmployee &&
+                            updatedByEmail.TryGetValue(change.Email, out var newC))
+                        currentByEmail[change.Email] = newC;
+                }
                 var entry = new ChangeHistoryEntry
                 {
                     ChangeId     = change.ChangeId,
@@ -252,6 +277,116 @@ public class PhoneDirectoryChangesController : Controller
         SaveHistory(history);
     }
 
+    // ─── סנכרן usernames מהקובץ המעודכן לנוכחי ──────────────
+    private (int updated, string message) SyncUsernamesFromUpdated()
+    {
+        try
+        {
+            var latestFile = GetLatestUpdatedCsvFile();
+            if (latestFile == null)
+                return (0, "לא נמצא קובץ מעודכן");
+
+            var updatedContacts = ReadCsvContacts(latestFile);
+            var userNameByEmail = updatedContacts
+                .Where(c => !string.IsNullOrWhiteSpace(c.Email)
+                        && !string.IsNullOrWhiteSpace(c.UserName))
+                .GroupBy(c => c.Email, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.First().UserName,
+                    StringComparer.OrdinalIgnoreCase);
+
+            if (!System.IO.File.Exists(_currentCsvPath))
+                return (0, "קובץ נוכחי לא נמצא");
+
+            var lines   = System.IO.File.ReadAllLines(
+                _currentCsvPath, Encoding.UTF8).ToList();
+
+            // ─── מצא אינדקס עמודת username מהכותרת ──────────
+            var headerCols     = SplitCsvLine(lines[0]);
+            int usernameColIdx = -1;
+
+            for (int c = 0; c < headerCols.Length; c++)
+            {
+                var h = headerCols[c].Trim().ToLowerInvariant();
+                if (h == "username" || h == "user name" || h == "יוזר")
+                {
+                    usernameColIdx = c;
+                    break;
+                }
+            }
+
+            // ─── אם עמודת username לא קיימת - הוסף לכותרת ───
+            if (usernameColIdx < 0)
+            {
+                lines[0] = lines[0].TrimEnd() + ",username";
+                usernameColIdx = headerCols.Length; // עמודה אחרונה
+            }
+
+            int updatedCount = 0;
+
+            for (int i = 1; i < lines.Count; i++)
+            {
+                var rowCols = SplitCsvLine(lines[i]).ToList();
+                if (rowCols.Count == 0) continue;
+
+                // ─── מצא מייל בשורה ──────────────────────────
+                var emailFound = "";
+                for (int c = 0; c < rowCols.Count; c++)
+                {
+                    var val = rowCols[c].Trim();
+                    if (IsValidEmail(val))
+                    {
+                        emailFound = val;
+                        break;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(emailFound)) continue;
+
+                // ─── בדוק אם יש username בקובץ המעודכן ───────
+                if (!userNameByEmail.TryGetValue(
+                        emailFound, out var newUserName) ||
+                    string.IsNullOrWhiteSpace(newUserName))
+                    continue;
+
+                // ─── הרחב שורה אם צריך ───────────────────────
+                while (rowCols.Count <= usernameColIdx)
+                    rowCols.Add("");
+
+                // ─── עדכן רק אם שונה ─────────────────────────
+                var currentUserName = rowCols[usernameColIdx].Trim();
+                if (string.Equals(currentUserName, newUserName,
+                        StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                rowCols[usernameColIdx] = newUserName;
+                lines[i] = string.Join(",",
+                    rowCols.Select(EscapeCsvValue));
+                updatedCount++;
+            }
+
+            if (updatedCount > 0)
+            {
+                System.IO.File.WriteAllLines(
+                    _currentCsvPath, lines, Encoding.UTF8);
+
+                _logger.LogInformation(
+                    "סונכרנו {Count} usernames מהקובץ המעודכן",
+                    updatedCount);
+            }
+
+            return (updatedCount,
+                $"סונכרנו {updatedCount} usernames");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                "SyncUsernamesFromUpdated error: {Error}", ex.Message);
+            return (0, ex.Message);
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════
     // GET: השווה בין הקובץ הקיים לקובץ המעודכן
     // ═══════════════════════════════════════════════════════════════
@@ -264,6 +399,12 @@ public class PhoneDirectoryChangesController : Controller
             if (latestUpdatedFile == null)
                 return Json(new { success = false,
                     message = "לא נמצא קובץ CSV מעודכן בתיקייה" });
+
+            // ← סנכרן usernames בשקט לפני ההשוואה
+            var (syncCount, syncMsg) = SyncUsernamesFromUpdated();
+            if (syncCount > 0)
+                _logger.LogInformation(
+                    "CompareDirectories: {Msg}", syncMsg);
 
             var currentContacts = ReadCsvContacts(_currentCsvPath);
             var updatedContacts = ReadCsvContacts(latestUpdatedFile);
@@ -283,6 +424,7 @@ public class PhoneDirectoryChangesController : Controller
 
             var comparison = CompareContacts(currentContacts, updatedContacts);
             var history    = ReadHistory();
+
             MarkProcessedChanges(comparison.Changes, history);
 
             // ─── שלח רשימת תפקידים ייחודיים ──────────────────────
@@ -714,22 +856,13 @@ public class PhoneDirectoryChangesController : Controller
     private List<CsvContact> ReadCsvContacts(string filePath)
     {
         var contacts = new List<CsvContact>();
-
-        if (!System.IO.File.Exists(filePath))
-            return contacts;
+        if (!System.IO.File.Exists(filePath)) return contacts;
 
         var lines = System.IO.File.ReadAllLines(filePath, Encoding.UTF8);
         if (lines.Length == 0) return contacts;
 
         var headerCols = SplitCsvLine(lines[0]);
         var colIndex   = DetectColumnIndices(headerCols);
-
-        _logger.LogInformation(
-            "CSV עמודות שזוהו: שם={Name} תפקיד={Role} " +
-            "טלפון={Phone} שלוחה={Ext} מייל={Email} אגף={Division}",
-            colIndex.FullName, colIndex.Role,
-            colIndex.Phone, colIndex.Extension, 
-            colIndex.Email, colIndex.Division);  // ← הוסף Division ללוג
 
         for (int i = 1; i < lines.Length; i++)
         {
@@ -747,15 +880,25 @@ public class PhoneDirectoryChangesController : Controller
             if (string.IsNullOrWhiteSpace(fullName)) continue;
 
             var email = GetCol(colIndex.Email);
+
+            // ─── אם המייל שנקרא לא תקין - חפש בכל העמודות ──────────
+            email = CleanEmail(email);
             if (string.IsNullOrWhiteSpace(email))
             {
                 email = FindEmailInCols(cols);
-                if (!string.IsNullOrWhiteSpace(email))
-                    _logger.LogInformation(
-                        "מייל נמצא בחיפוש חופשי עבור {Name}: {Email}",
-                        fullName, email);
             }
             email = CleanEmail(email);
+
+            // ─── בדוק שעמודת "אגף" לא מכילה מייל בטעות ─────────────
+            var division = GetCol(colIndex.Division);
+            if (division.Contains('@'))
+            {
+                _logger.LogWarning(
+                    "SHIFTED ROW | {Name} | {Row}",
+                    fullName,
+                    string.Join(" | ", cols));
+                division = ""; // ← נקה
+            }
 
             contacts.Add(new CsvContact
             {
@@ -768,7 +911,8 @@ public class PhoneDirectoryChangesController : Controller
                 Extension   = GetCol(colIndex.Extension),
                 Email       = email,
                 EmployeeId  = GetCol(colIndex.EmployeeId),
-                Division    = GetCol(colIndex.Division)  // ← חדש: קרא אגף
+                Division    = division,
+                UserName    = GetCol(colIndex.UserName) 
             });
         }
 
@@ -806,26 +950,54 @@ public class PhoneDirectoryChangesController : Controller
             var h = headers[i].Trim().ToLowerInvariant()
                         .Replace("\"", "");
 
-            if (h.Contains("שם")    || h.Contains("name"))
+            // ← תיקון: בדוק username לפני שם/name
+            // כדי למנוע שgusername יזוהה כשם מלא
+            if (h == "username" || h == "user name"
+                                || h == "שם משתמש"|| h == "יוזר")
+                idx.UserName = i;
+            else if (h == "שם מלא" || h == "fullname"
+                                    || h == "full name")
                 idx.FullName = i;
+
+            // ← תיקון: Contains("name") רק אם לא username
+            else if ((h.Contains("שם") && !h.Contains("משתמש"))
+                    || (h.Contains("name") && !h.Contains("user")))
+                idx.FullName = i;
+
             else if (h.Contains("תפקיד") || h.Contains("role"))
                 idx.Role = i;
-            else if (h.Contains("תחום")  || h.Contains("domain"))
+
+            else if (h.Contains("תחום") || h.Contains("domain"))
                 idx.Domain = i;
+
             else if (h.Contains("מחלקה") || h.Contains("dept"))
                 idx.Department = i;
-            else if (h.Contains("צוות")  || h.Contains("team"))
+
+            else if (h.Contains("צוות") || h.Contains("team"))
                 idx.Team = i;
+
             else if (h.Contains("טלפון") || h.Contains("phone"))
                 idx.Phone = i;
+
             else if (h.Contains("שלוחה") || h.Contains("ext"))
                 idx.Extension = i;
-            else if (h.Contains("מייל")  || h.Contains("mail")
+
+            else if (h.Contains("מייל") || h.Contains("mail")
                                         || h.Contains("email"))
                 idx.Email = i;
-            else if (h.Contains("מזהה")  || h.Contains("id"))
+
+            else if (h == "employeeid"
+                || h == "employee id"
+                || h == "מזהה עובד"
+                || h == "מספר עובד")
+            {
                 idx.EmployeeId = i;
-            // ✅ חדש: זיהוי עמודת אגף
+            }
+
+            // ← תיקון: id רק אם לא username ולא employeeid
+            else if (h.Contains("id") && !h.Contains("user"))
+                idx.EmployeeId = i;
+
             else if (h.Contains("אגף") || h.Contains("division"))
                 idx.Division = i;
         }
@@ -896,8 +1068,9 @@ private bool IsValidEmail(string val)
         public int Phone      { get; set; } = 5;
         public int Extension  { get; set; } = 6;
         public int Email      { get; set; } = 7;
-        public int EmployeeId { get; set; } = 8;
-        public int Division   { get; set; } = -1; 
+        public int EmployeeId { get; set; } = -1;
+        public int Division   { get; set; } = -1;
+        public int UserName   { get; set; } = -1;
     }
 
     // ─── פיצול שורת CSV (תומך בפסיקים בתוך מרכאות) ──────────────
@@ -1042,7 +1215,6 @@ private bool IsValidEmail(string val)
             if (!currentByEmail.TryGetValue(upd.Email, out var cur))
                 continue;
 
-            // שם מלא - עכשיו הגיוני כי מצאנו לפי מייל
             CheckFieldChange(changes, upd.FullName, upd.EmployeeId, upd.Email,
                 "שם מלא",    cur.FullName,    upd.FullName,
                 ChangeType.NameChange);
@@ -1050,6 +1222,24 @@ private bool IsValidEmail(string val)
             CheckFieldChange(changes, upd.FullName, upd.EmployeeId, upd.Email,
                 "תפקיד",     cur.Role,        upd.Role,
                 ChangeType.RoleChange);
+                
+            CheckFieldChange(changes,
+                upd.FullName,
+                upd.EmployeeId,
+                upd.Email,
+                "יוזר",
+                cur.UserName,
+                upd.UserName,
+                ChangeType.OtherChange);
+                
+            CheckFieldChange(changes,
+                upd.FullName,
+                upd.EmployeeId,
+                upd.Email,
+                "מזהה עובד",
+                cur.EmployeeId,
+                upd.EmployeeId,
+                ChangeType.OtherChange);
 
             CheckFieldChangeWithNormalize(changes, upd.FullName, upd.EmployeeId, upd.Email,
                 "טלפון",
@@ -1080,8 +1270,6 @@ private bool IsValidEmail(string val)
             CheckFieldChange(changes, upd.FullName, upd.EmployeeId, upd.Email,
                 "צוות",      cur.Team,        upd.Team,
                 ChangeType.OtherChange);
-            
-            // מייל - לא בודקים שינוי מייל כי זה המזהה שלנו
         }
 
         // ─── סיכום ───────────────────────────────────────────────
@@ -1241,34 +1429,110 @@ private bool IsValidEmail(string val)
 
     // ─── סמן שינויים שכבר טופלו ──────────────────────────────────
     private void MarkProcessedChanges(
-        List<DirectoryChange>   changes,
+        List<DirectoryChange>    changes,
         List<ChangeHistoryEntry> history)
     {
-        var historyDict = history.ToDictionary(
-            h => h.ChangeId,
-            h => h);
+        var historyDict = history.ToDictionary(h => h.ChangeId, h => h);
+
+        // ─── טען קובץ נוכחי פעם אחת ──────────────────────────────
+        var currentContacts = ReadCsvContacts(_currentCsvPath);
+        var currentByEmail  = currentContacts
+            .Where(c => !string.IsNullOrWhiteSpace(c.Email))
+            .ToDictionary(c => c.Email,
+                        c => c,
+                        StringComparer.OrdinalIgnoreCase);
 
         foreach (var change in changes)
         {
-            if (historyDict.TryGetValue(change.ChangeId, out var entry))
-            {
-                change.ProcessedBy = entry.ProcessedBy;
-                change.ProcessedAt = entry.ProcessedAt;
+            if (!historyDict.TryGetValue(change.ChangeId, out var entry))
+                continue;
 
-                // ← אם עברו יותר מ-5 דקות - סטטוס ReApprove
-                if (entry.ProcessedAt != default &&
-                    DateTime.Now - entry.ProcessedAt > TimeSpan.FromSeconds(5 * 60) &&
-                    entry.Status == ChangeStatus.Approved)
+            change.ProcessedBy = entry.ProcessedBy;
+            change.ProcessedAt = entry.ProcessedAt;
+
+            if (entry.Status == ChangeStatus.Approved)
+            {
+                // ─── בדוק אם השינוי אכן קיים בקובץ ─────────────────
+                bool isAppliedInFile = IsChangeAppliedInFile(
+                    change, currentByEmail);
+
+                if (isAppliedInFile)
                 {
-                    change.Status = ChangeStatus.ReApprove;
-                    change.CanReApprove = true;
+                    // ─── שינוי כבר הוחל - הצג כ-Approved ────────────
+                    change.Status = ChangeStatus.Approved;
                 }
                 else
                 {
-                    change.Status = entry.Status;
+                    // ─── השינוי לא קיים בקובץ - ממתין לאישור מחדש ───
+                    change.Status       = ChangeStatus.ReApprove;
+                    change.CanReApprove = true;
                 }
             }
+            else
+            {
+                change.Status = entry.Status;
+            }
         }
+    }
+
+    // ─── בדוק אם השינוי מוחל בפועל ───────────────────────────────
+    private bool IsChangeAppliedInFile(
+    DirectoryChange                change,
+    Dictionary<string, CsvContact> currentByEmail)
+    {
+        // ─── עובד שהוסר: אם לא קיים בקובץ - הוחל ───────────────
+        if (!currentByEmail.TryGetValue(change.Email, out var contact))
+            return change.ChangeType == ChangeType.RemovedEmployee;
+
+        return change.ChangeType switch
+        {
+            // ─── עובד חדש: בדוק שיש שם ומייל תקינים ────────────
+            ChangeType.NewEmployee => 
+                !string.IsNullOrWhiteSpace(contact.FullName) &&
+                !string.IsNullOrWhiteSpace(contact.Email),
+
+            ChangeType.RemovedEmployee => false,
+
+            ChangeType.NameChange => string.Equals(
+                contact.FullName?.Trim(), change.NewValue?.Trim(),
+                StringComparison.OrdinalIgnoreCase),
+
+            ChangeType.RoleChange => string.Equals(
+                contact.Role?.Trim(), change.NewValue?.Trim(),
+                StringComparison.OrdinalIgnoreCase),
+
+            ChangeType.PhoneChange => string.Equals(
+                NormalizePhone(contact.PhoneNumber),
+                NormalizePhone(change.NewValue),
+                StringComparison.OrdinalIgnoreCase),
+
+            ChangeType.ExtensionChange => string.Equals(
+                NormalizePhone(contact.Extension),
+                NormalizePhone(change.NewValue),
+                StringComparison.OrdinalIgnoreCase),
+
+            _ => string.Equals(
+                NormalizeFieldValue(GetFieldValue(contact, change.FieldName)),
+                NormalizeFieldValue(change.NewValue ?? ""),
+                StringComparison.OrdinalIgnoreCase)
+        };
+    }
+
+    // ─── קבל ערך שדה מ-CsvContact ──────────────────────────────────
+    private string GetFieldValue(CsvContact contact, string fieldName)
+    {
+        return fieldName switch
+        {
+            "שם מלא"  => contact.FullName,
+            "תפקיד"   => contact.Role,
+            "טלפון"   => contact.PhoneNumber,
+            "שלוחה"   => contact.Extension,
+            "אגף"     => contact.Division,
+            "תחום"    => contact.Domain,
+            "מחלקה"   => contact.Department,
+            "צוות"    => contact.Team,
+            _         => ""
+        };
     }
 
     // ─── החל שינוי על ה-CSV ──────────────────────────────────────
@@ -1293,8 +1557,7 @@ private bool IsValidEmail(string val)
                         return (false, "קובץ מעודכן לא נמצא");
 
                     var updatedContacts = ReadCsvContacts(latestFile);
-                    
-                    // ← חיפוש לפי Email
+
                     var newContact = updatedContacts.FirstOrDefault(c =>
                         string.Equals(c.Email, request.Email,
                             StringComparison.OrdinalIgnoreCase));
@@ -1308,18 +1571,31 @@ private bool IsValidEmail(string val)
                     return (true, "עובד נוסף בהצלחה");
                 }
 
+                // ─── עובד שהוסר ─────────────────────────────────
                 case ChangeType.RemovedEmployee:
                 {
+                    // ─── חפש מייל בכל העמודות - לא hardcode עמודה 7 ──
                     var newLines = lines.Where((line, idx) =>
                     {
                         if (idx == 0) return true; // שמור כותרת
-                        var cols = SplitCsvLine(line);
-                        
-                        // ← בדוק לפי Email (עמודה 7)
-                        var emailInLine = cols.Length > 7 ? cols[7].Trim() : "";
-                        return string.IsNullOrEmpty(emailInLine) ||
+
+                        var lineCols = SplitCsvLine(line);
+
+                        // ─── מצא מייל בכל העמודות ────────────────
+                        var emailFound = "";
+                        for (int c = 0; c < lineCols.Length; c++)
+                        {
+                            var val = lineCols[c].Trim();
+                            if (IsValidEmail(val))
+                            {
+                                emailFound = val;
+                                break;
+                            }
+                        }
+
+                        return string.IsNullOrEmpty(emailFound) ||
                             !string.Equals(
-                                emailInLine,
+                                emailFound,
                                 request.Email,
                                 StringComparison.OrdinalIgnoreCase);
                     }).ToList();
@@ -1329,31 +1605,76 @@ private bool IsValidEmail(string val)
                     return (true, "עובד הוסר בהצלחה");
                 }
 
+                // ─── שינוי שדה ──────────────────────────────────
                 default:
                 {
                     int colIndex = GetColumnIndex(request.FieldName);
                     if (colIndex < 0)
                         return (false, $"שדה לא מוכר: {request.FieldName}");
 
+                    // ← טען את הקובץ המעודכן פעם אחת לצורך username
+                    var latestFile      = GetLatestUpdatedCsvFile();
+                    var updatedContacts = latestFile != null
+                        ? ReadCsvContacts(latestFile)
+                        : new List<CsvContact>();
+
+                    // ← בנה מילון username לפי מייל
+                    var userNameByEmail = updatedContacts
+                        .Where(c => !string.IsNullOrWhiteSpace(c.Email))
+                        .GroupBy(c => c.Email, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(
+                            g => g.Key,
+                            g => g.First().UserName,
+                            StringComparer.OrdinalIgnoreCase);
+
                     bool found = false;
                     for (int i = 1; i < lines.Count; i++)
                     {
-                        var cols = SplitCsvLine(lines[i]).ToList();
-                        if (cols.Count == 0) continue;
+                        var rowCols = SplitCsvLine(lines[i]).ToList();
+                        if (rowCols.Count == 0) continue;
 
-                        // ← חיפוש לפי Email (עמודה 7)
-                        var emailInLine = cols.Count > 7 ? cols[7].Trim() : "";
+                        // ─── חפש מייל בכל העמודות ────────────────────────
+                        var emailFound = "";
+                        for (int c = 0; c < rowCols.Count; c++)
+                        {
+                            var val = rowCols[c].Trim();
+                            if (IsValidEmail(val))
+                            {
+                                emailFound = val;
+                                break;
+                            }
+                        }
+
                         if (!string.Equals(
-                                emailInLine,
+                                emailFound,
                                 request.Email,
                                 StringComparison.OrdinalIgnoreCase))
                             continue;
 
-                        while (cols.Count <= colIndex)
-                            cols.Add("");
+                        while (rowCols.Count <= colIndex)
+                            rowCols.Add("");
 
-                        cols[colIndex] = request.NewValue ?? "";
-                        lines[i] = string.Join(",", cols.Select(EscapeCsvValue));
+                        // ─── עדכן את השדה המבוקש ─────────────────────────
+                        rowCols[colIndex] = request.NewValue ?? "";
+
+                        // ← עדכן username אוטומטית אם יש ערך חדש
+                        if (userNameByEmail.TryGetValue(
+                                emailFound, out var newUserName) &&
+                            !string.IsNullOrWhiteSpace(newUserName))
+                        {
+                            int usernameColIndex = GetColumnIndex("username");
+
+                            if (usernameColIndex >= 0)
+                            {
+                                while (rowCols.Count <= usernameColIndex)
+                                    rowCols.Add("");
+
+                                rowCols[usernameColIndex] = newUserName;
+                            }
+                        }
+
+                        lines[i] = string.Join(",",
+                            rowCols.Select(EscapeCsvValue));
                         found = true;
                         break;
                     }
@@ -1390,6 +1711,7 @@ private bool IsValidEmail(string val)
             "מייל"      => 7,
             "מזהה עובד" => 8,
             "אגף"       => 9,
+            "יוזר"    => 10,
             _           => -1
         };
     }
@@ -1416,21 +1738,25 @@ private bool IsValidEmail(string val)
     // ─── עצב שורת CSV מ-CsvContact ───────────────────────────────
     private string FormatCsvLine(CsvContact contact)
     {
+        // ─── חייב להיות זהה לכותרת ב-SavePhoneDirectoryToCsv ────
+        // כותרת: שם מלא,תפקיד,תחום,מחלקה,צוות,טלפון,שלוחה,מייל,מזהה עובד,אגף
         var fields = new[]
         {
-            contact.FullName,
-            contact.Role,
-            contact.Division,
-            contact.Domain,
-            contact.Department,
-            contact.Team,
-            contact.PhoneNumber,
-            contact.Extension,
-            contact.Email,
-            contact.EmployeeId
+            contact.FullName,    // 0 - שם מלא
+            contact.Role,        // 1 - תפקיד
+            contact.Domain,      // 2 - תחום      ← היה Division בטעות
+            contact.Department,  // 3 - מחלקה
+            contact.Team,        // 4 - צוות
+            contact.PhoneNumber, // 5 - טלפון
+            contact.Extension,   // 6 - שלוחה
+            contact.Email,       // 7 - מייל
+            contact.EmployeeId,  // 8 - מזהה עובד
+            contact.Division,    // 9 - אגף
+            contact.UserName     // 10 - username
         };
         return string.Join(",", fields.Select(EscapeCsvValue));
     }
+
 
     // ─── עצב תקציר איש קשר ───────────────────────────────────────
     private string FormatContactSummary(CsvContact contact)
@@ -1556,6 +1882,7 @@ private bool IsValidEmail(string val)
         public string Email       { get; set; } = "";
         public string EmployeeId  { get; set; } = "";
         public string Division    { get; set; } = ""; 
+        public string UserName    { get; set; } = "";
     }
 
     public class DirectoryChange
@@ -1630,7 +1957,8 @@ private bool IsValidEmail(string val)
         RoleChange,
         PhoneChange,
         ExtensionChange,
-        OtherChange
+        OtherChange,
+        UserNameChange
     }
 
     public enum ChangeStatus

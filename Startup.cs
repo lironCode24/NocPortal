@@ -5,9 +5,12 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.HttpOverrides;
 using NocPortal.Services;
+using NocPortal.Middleware;
+using System.Security.Claims;
 
 namespace MyWebApp
 {
@@ -56,16 +59,35 @@ namespace MyWebApp
                     options.Cookie.Name      = "NocPortal.Auth";
                     options.Cookie.HttpOnly  = true;
                     options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+
+                    options.Events = new CookieAuthenticationEvents
+                    {
+                        OnValidatePrincipal = async context =>
+                        {
+                            var userId = context.Principal?.FindFirstValue("UserId");
+                            if (string.IsNullOrEmpty(userId))
+                                return;
+
+                            var userService = context.HttpContext.RequestServices
+                                .GetRequiredService<UserService>();
+                            var user = userService.GetUserById(userId);
+
+                            if (user == null)
+                            {
+                                context.RejectPrincipal();
+                                await context.HttpContext.SignOutAsync(
+                                    CookieAuthenticationDefaults.AuthenticationScheme);
+                            }
+                        }
+                    };
                 });
 
             // ── Authorization + Policies ─────────────────────────────
             services.AddAuthorization(options =>
             {
-                // רק NOC
                 options.AddPolicy("NocOnly", policy =>
                     policy.RequireRole("NOC", "Admin"));
 
-                // NOC או DASHBOARD
                 options.AddPolicy("DashboardAccess", policy =>
                     policy.RequireRole("NOC", "DASHBOARD", "Admin"));
             });
@@ -78,7 +100,9 @@ namespace MyWebApp
             services.AddSingleton<PasswordResetService>();
             services.AddSingleton<SecretsService>();
             services.AddSingleton<RoomLayoutService>();
+            services.AddSingleton<PublicDashboardService>();
             services.AddHostedService<ValidationReminderService>();
+            services.AddHostedService<NutanixSyncService>();
         }
 
         public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
@@ -100,8 +124,13 @@ namespace MyWebApp
             app.UseCookiePolicy();
             app.UseRouting();
 
-            // ── סדר חשוב! ────────────────────────────────────────────
+            if (!env.IsDevelopment())
+            {
+                app.UseMiddleware<BrowserCheckMiddleware>();
+            }
+
             app.UseAuthentication();
+            app.UseSsoHeaderAuth();
             app.UseAuthorization();
 
             app.UseEndpoints(endpoints =>
@@ -146,7 +175,6 @@ namespace MyWebApp
                     pattern: "{controller=Auth}/{action=Login}/{id?}");
             });
 
-            // ── אתחל UserService בהפעלה ──────────────────────────────
             app.ApplicationServices.GetRequiredService<UserService>();
         }
     }

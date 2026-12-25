@@ -1013,10 +1013,30 @@ public class EmployeeTasksController : Controller
                     {
                         status = "בוצע";
                         completed = true;
-                        completedTime = "00:00";
-                        completedDate = !string.IsNullOrEmpty(row.CompletedDate)
-                            ? row.CompletedDate
-                            : DateTime.Now.ToString("yyyy-MM-dd");
+                        
+                        // ── תיקון: זמן ביצוע = תאריך היעד מהאקסל (אם קיים) ──
+                        if (!string.IsNullOrEmpty(row.CompletedDate))
+                        {
+                            // פרמט את תאריך היעד לתצוגה dd/MM/yyyy
+                            if (DateTime.TryParse(row.CompletedDate, 
+                                out DateTime parsedCompleted))
+                            {
+                                completedTime = parsedCompleted.ToString("dd/MM/yyyy");
+                                completedDate = row.CompletedDate; // yyyy-MM-dd לשמירה פנימית
+                            }
+                            else
+                            {
+                                // אם הפרסור נכשל - השתמש בערך המקורי
+                                completedTime = row.CompletedDate;
+                                completedDate = row.CompletedDate;
+                            }
+                        }
+                        else
+                        {
+                            // אין תאריך יעד - השתמש בתאריך הנוכחי
+                            completedTime = DateTime.Now.ToString("dd/MM/yyyy");
+                            completedDate = DateTime.Now.ToString("yyyy-MM-dd");
+                        }
                     }
                     else if (s.Contains("ביצוע") || s.Contains("המשך"))
                         status = "בביצוע";

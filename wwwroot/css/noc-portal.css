@@ -504,6 +504,7 @@ body {
     gap: 15px;
 }
 
+
 /* ═══════════════════════════════════════════
    User Menu - Header
 ═══════════════════════════════════════════ */
@@ -13394,7 +13395,7 @@ button.folder-view-btn:focus,
     padding: 5px 8px;
     border-radius: 5px;
     cursor: pointer;
-    font-size: 0.85rem;
+    font-size: 0.65rem;
     transition: all 0.2s ease;
 }
 
@@ -13521,7 +13522,7 @@ button.folder-view-btn:focus,
     padding: 0;
     border-radius: 15px;
     width: 90%;
-    max-width: 600px;
+    max-width: 900px;
     max-height: 95vh;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
     display: flex;
@@ -17337,93 +17338,35 @@ button.folder-view-btn:focus,
     border-color: #1565c0;
 }
 
-/* סימון ארונות בתוצאות חיפוש ציוד - ירוק */
-.room.search-result, .rack.search-result {
-    background-color: #c8e6c9 !important;
-    border: 2px solid #28a745 !important;
-    box-shadow: 0 0 10px rgba(40, 167, 69, 0.5) !important;
-    z-index: 10;
-}
-
-/* חיפוש מקום פנוי - כחול */
-.room.free-space-rack, .rack.free-space-rack {
-    background-color: #bbdefb !important;
-    border: 2px solid #2196f3 !important;
-    box-shadow: 0 0 10px rgba(33, 150, 243, 0.5) !important;
-    z-index: 10;
-    animation: freeSpacePulse 2s ease-in-out infinite;
-}
-
-/* ארון שמופיע בשני החיפושים - צבע משולב */
-.room.search-result.free-space-rack,
-.rack.search-result.free-space-rack {
-    background: linear-gradient(135deg, #c8e6c9 50%, #bbdefb 50%) !important;
-    border: 2px solid #9c27b0 !important;
-    box-shadow: 0 0 12px rgba(156, 39, 176, 0.6) !important;
-}
-
-/* תוצאות מקום פנוי - כחול */
-.search-results-info.free-space-results {
-    background: #e3f2fd;
-    border: 1px solid #2196f3;
-    color: #0d47a1;
-    margin-bottom: 0;
-}
-
-.search-results-info.free-space-results .btn-clear-search {
-    border-color: #2196f3;
-    color: #0d47a1;
-}
-
-/* שדה חיפוש ציוד */
-.search-box-equipment input:not(:placeholder-shown) {
-    border-color: #2196f3;
-    background: #e3f2fd;
-}
-
-/* סגנונות לסימון ציוד בתוצאות חיפוש */
-.equipment-item.search-highlight-equipment {
-    background: linear-gradient(135deg, #ffeb3b, #ffc107) !important;
-    border: 2px solid #ff9800 !important;
-    box-shadow: 0 0 15px rgba(255, 152, 0, 0.7) !important;
-    z-index: 10;
-}
-
-.equipment-item.search-highlight-equipment .model-name {
-    color: #d50000 !important;
-    font-weight: bold !important;
-    text-shadow: 0 0 2px rgba(255, 255, 255, 0.8) !important;
-}
-
 /* סגנונות למודל חיבורי ציוד */
 .equipment-connections-modal {
     max-width: 1500px;
-    width: 90%;
-    height: 87%;
+    width: 95%;                    /* ← רחב יותר */
+    height: auto;                  /* ← במקום 87% */
+    max-height: 95vh;              /* ← תקרה גמישה */
+    display: flex;
+    flex-direction: column;
 }
 
-.equipment-connections-modal .modal-body{
-    height: 70vh;
+.equipment-connections-modal .modal-body {
+    height: auto;                  /* ← במקום 70vh קבוע */
+    flex: 1;
+    overflow-y: auto;              /* ← גלילה פנימית */
+    min-height: 0;
+    padding: 12px 16px;
 }
 
 .connections-upload-container {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 15px;
+    margin-bottom: 5px;
     padding: 3px;
     border-radius: 5px;
 }
 
 .file-upload-wrapper {
     flex: 1;
-    margin-right: 10px;
-}
-
-.connections-table-container {
-    max-height: 59vh;
-    overflow-y: auto;
-    margin-bottom: 15px;
 }
 
 .connections-table {
@@ -17447,7 +17390,7 @@ button.folder-view-btn:focus,
 
 .connections-table th:nth-child(1), 
 .connections-table td:nth-child(1) {
-    width: 8%; /* פורט */
+    width: 11%; /* פורט */
 }
 .connections-table th:nth-child(2), 
 .connections-table td:nth-child(2),
@@ -19308,6 +19251,9 @@ tr.severity-text-dark-unknown .actions-btn {
     cursor: pointer;
     padding: 5px;
 }
+
+.severity-text-dark-major .send-mail-btn,
+.severity-text-dark-unknown .send-mail-btn,
 .severity-text-dark-critical .send-mail-btn {
     color: #657398;
 }
@@ -22419,7 +22365,7 @@ tr.severity-text-dark-unknown .actions-btn {
     .activity-tab-actions {
         opacity: 1;
         flex-direction: column;
-        gap: 3px;
+        gap: 1px;
     }
     
     .activity-tab-action {
@@ -28911,6 +28857,24 @@ mark.quick-highlight {
     color: #a78bfa;
 }
 
+.flex-mode-active {
+    background: rgba(245, 158, 11, 0.25) !important;
+    color: #f59e0b !important;
+    border: 1px solid rgba(245, 158, 11, 0.4) !important;
+}
+
+.flex-mode-active:hover {
+    background: rgba(245, 158, 11, 0.4) !important;
+    color: #fbbf24 !important;
+}
+
+/* וכשהטאב פעיל (active) */
+.flex-mode-active {
+    background: rgba(245, 158, 11, 0.35) !important;
+    color: #fef3c7 !important;
+    border: 1px solid rgba(245, 158, 11, 0.6) !important;
+}
+
 [data-theme="dark"] .activity-tab:not(.active) .activity-tab-action:hover {
     background: rgba(102, 126, 234, 0.2);
 }
@@ -33072,6 +33036,283 @@ mark.quick-highlight {
     background: #e5e7eb;
 }
 
+/* ======================================================
+   Snooze Picker Modal
+   ====================================================== */
+
+#snoozePicker {
+    position: fixed;
+    inset: 0;
+    z-index: 999999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+}
+
+#snoozePicker.show {
+    opacity: 1;
+}
+
+.snooze-picker-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(4px);
+}
+
+.snooze-picker-content {
+    position: relative;
+    background: #1f2937;
+    border: 1px solid #374151;
+    border-radius: 16px;
+    width: 92%;
+    max-width: 700px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+    direction: rtl;
+    transform: scale(0.9);
+    transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+#snoozePicker.show .snooze-picker-content {
+    transform: scale(1);
+}
+
+/* כותרת */
+.snooze-picker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 20px;
+    background: linear-gradient(135deg, #1e1b4b, #312e81, #4c1d95);
+    border-bottom: 1px solid #374151;
+}
+
+.snooze-picker-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: #fff;
+    font-size: 1rem;
+    font-weight: 700;
+}
+
+.snooze-picker-title i {
+    font-size: 1.1rem;
+    color: #a78bfa;
+}
+
+.snooze-picker-close {
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    color: #fff;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.85rem;
+    transition: background 0.2s;
+}
+
+.snooze-picker-close:hover {
+    background: rgba(239, 68, 68, 0.3);
+}
+
+/* מידע שינוי */
+.snooze-picker-info {
+    padding: 12px 20px;
+    background: #111827;
+    border-bottom: 1px solid #374151;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.snooze-info-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+    color: #9ca3af;
+}
+
+.snooze-info-row i {
+    color: #6d28d9;
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+}
+
+.snooze-info-row strong {
+    color: #e0e0e0;
+}
+
+/* כותרת בחירה */
+.snooze-picker-subtitle {
+    margin: 14px 20px 10px;
+    font-size: 0.85rem;
+    color: #9ca3af;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.snooze-picker-subtitle i {
+    color: #a78bfa;
+}
+
+/* גריד כפתורי דחייה */
+.snooze-options-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    padding: 0 20px;
+}
+
+.snooze-option-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 10px 6px;
+    background: #111827;
+    border: 1.5px solid #374151;
+    border-radius: 10px;
+    color: #d1d5db;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    white-space: nowrap;
+}
+
+.snooze-option-btn i {
+    font-size: 1rem;
+    color: #a78bfa;
+    transition: transform 0.2s;
+}
+
+.snooze-option-btn:hover {
+    background: #1a1030;
+    border-color: #7c3aed;
+    color: #fff;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(124, 58, 237, 0.25);
+}
+
+.snooze-option-btn:hover i {
+    transform: scale(1.15);
+}
+
+/* מפריד */
+.snooze-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 16px 20px 12px;
+    color: #4b5563;
+    font-size: 0.78rem;
+}
+
+.snooze-divider::before,
+.snooze-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: #374151;
+}
+
+.snooze-divider span {
+    white-space: nowrap;
+    color: #6b7280;
+}
+
+/* בחירת שעה ספציפית */
+.snooze-custom-time {
+    padding: 0 20px 20px;
+}
+
+.snooze-custom-label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.82rem;
+    color: #9ca3af;
+    font-weight: 600;
+    margin-bottom: 8px;
+}
+
+.snooze-custom-label i {
+    color: #a78bfa;
+}
+
+.snooze-custom-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.snooze-time-input {
+    flex: 1;
+    background: #111827;
+    border: 1.5px solid #374151;
+    border-radius: 8px;
+    color: #e0e0e0;
+    padding: 9px 12px;
+    font-size: 1rem;
+    font-family: monospace;
+    text-align: center;
+    direction: ltr;
+    transition: border-color 0.2s, box-shadow 0.2s;
+    outline: none;
+    cursor: pointer;
+}
+
+.snooze-time-input:focus {
+    border-color: #7c3aed;
+    box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.2);
+}
+
+.snooze-custom-confirm {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 16px;
+    background: linear-gradient(135deg, #320f5b, #7c3aed);
+    border: 1px solid #7c3aed;
+    border-radius: 8px;
+    color: #fff;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.2s;
+    box-shadow: 0 2px 8px rgba(124, 58, 237, 0.3);
+}
+
+.snooze-custom-confirm:hover {
+    background: linear-gradient(135deg, #4a1a8c, #8b5cf6);
+    transform: translateY(-1px);
+    box-shadow: 0 4px 14px rgba(124, 58, 237, 0.4);
+}
+
+.snooze-custom-hint {
+    margin: 7px 0 0 0;
+    font-size: 0.75rem;
+    color: #6b7280;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    transition: color 0.2s;
+}
+
 .change-alarm-btn-close {
     background: #dc2626;
     color: #fff;
@@ -33116,6 +33357,2113 @@ mark.quick-highlight {
     font-weight: 700;
     color: var(--text-secondary);
     white-space: nowrap;
+}
+
+/* תיקון גלילה בהיסטוריה */
+.task-view-tab-content.active {
+    display: flex;           /* ← תיקון: flex במקום block */
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.history-body {
+    padding: 0 !important;
+    overflow-y: auto !important;     /* ← חיוני */
+    max-height: 100%;
+    flex: 1;
+    min-height: 0;
+}
+
+.task-history-list {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    /* הסר min-height אם קיים */
+}
+
+/* ==========================================
+   CONNECTIONS TABLE - טבלת חיבורי ציוד
+   ========================================== */
+
+/* ── מיכל הטבלה ── */
+/* החלף את הקיים */
+.connections-table-container {
+    max-height: 35vh;    /* ← קטן מדי */
+    overflow-y: auto;
+    overflow-x: auto;
+    margin-bottom: 15px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color, #e2e8f0);
+    background: var(--bg-secondary, #ffffff);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+/* תיקון */
+.connections-table-container {
+    max-height: clamp(180px, 28vh, 400px);  /* ← גמיש - מינימום 180px */
+    overflow-y: auto;
+    overflow-x: auto;
+    margin-bottom: 15px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color, #e2e8f0);
+    background: var(--bg-secondary, #ffffff);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.power-table-container {
+    max-height: clamp(150px, 22vh, 300px);  /* ← גמיש */
+}
+
+/* ── Scrollbar ── */
+.connections-table-container::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+.connections-table-container::-webkit-scrollbar-track {
+    background: var(--bg-primary, #f1f1f1);
+    border-radius: 10px;
+}
+
+.connections-table-container::-webkit-scrollbar-thumb {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+    border-radius: 10px;
+}
+
+.connections-table-container::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(135deg, #5a67d8, #6a3f8f);
+}
+
+.connections-table-container::-webkit-scrollbar-corner {
+    background: var(--bg-primary, #f1f1f1);
+}
+
+/* ── הטבלה עצמה ── */
+.connections-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+    direction: rtl;
+    min-width: 650px;
+}
+
+/* ── כותרות ── */
+.connections-table thead {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+}
+
+.connections-table thead tr {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+}
+
+.connections-table th {
+    padding: 12px 14px;
+    text-align: right;
+    font-weight: 600;
+    font-size: 0.82rem;
+    white-space: nowrap;
+    letter-spacing: 0.3px;
+    border-bottom: 2px solid rgba(255, 255, 255, 0.15);
+    text-transform: uppercase;
+}
+
+.connections-table th:first-child {
+    border-radius: 0;
+}
+
+/* ── שורות גוף ── */
+.connections-table tbody tr {
+    transition: background 0.15s ease;
+    border-bottom: 1px solid var(--border-color, #f0f0f0);
+}
+
+.connections-table tbody tr:last-child {
+    border-bottom: none;
+}
+
+.connections-table tbody tr:nth-child(even) {
+    background: var(--table-row-even, rgba(102, 126, 234, 0.03));
+}
+
+.connections-table tbody tr:hover {
+    background: var(--table-row-hover, rgba(102, 126, 234, 0.07)) !important;
+}
+
+/* ── תאים ── */
+.connections-table td {
+    padding: 10px 14px;
+    text-align: right;
+    vertical-align: middle;
+    color: var(--text-primary, #334155);
+    font-size: 0.87rem;
+    line-height: 1.4;
+}
+
+/* ── רוחב עמודות ── */
+.connections-table th:nth-child(1),
+.connections-table td:nth-child(1) {
+    text-align: center;
+    font-weight: 600;
+    color: var(--text-heading, #320F5B);
+}
+
+.connections-table th
+.connections-table td {
+    color: var(--text-heading, #320F5B);
+}
+
+.connections-table th:nth-child(2),
+.connections-table td:nth-child(2) {
+    width: 9%;
+    text-align: center;
+}
+
+.connections-table th:nth-child(3),
+.connections-table td:nth-child(3) {
+    width: 8%;
+    text-align: center;
+}
+
+.connections-table th:nth-child(4),
+.connections-table td:nth-child(4) {
+    width: 55%;
+}
+
+.connections-table th:nth-child(5),
+.connections-table td:nth-child(5) {
+    width: 20%;
+}
+
+/* עמודת פעולות (edit mode) */
+.connections-table th.actions-column,
+.connections-table td.actions-cell {
+    width: 6%;
+    text-align: center;
+    white-space: nowrap;
+}
+
+/* ── View Mode ── */
+.connections-table tr.view-mode-row td {
+    cursor: default;
+}
+
+/* ── Edit Mode ── */
+.connections-table tr.edit-mode-row td {
+    padding: 6px 10px;
+    vertical-align: top;
+}
+
+.connections-table tr.edit-mode-row:hover {
+    background: var(--table-row-hover, rgba(102, 126, 234, 0.07)) !important;
+}
+
+/* ── שדות קלט בתוך הטבלה ── */
+.connections-table input[type="text"],
+.connections-table input[type="number"],
+.connections-table select {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1.5px solid var(--input-border, #e1e8ed);
+    border-radius: 6px;
+    font-size: 0.85rem;
+    font-family: inherit;
+    background: var(--input-bg, #ffffff);
+    color: var(--text-primary, #334155);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    box-sizing: border-box;
+    direction: rtl;
+}
+
+.connections-table input[type="text"]:focus,
+.connections-table input[type="number"]:focus,
+.connections-table select:focus {
+    outline: none;
+    border-color: #667eea;
+    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.12);
+    background: var(--bg-secondary, #ffffff);
+}
+
+.connections-table input[type="number"] {
+    width: 70px;
+    text-align: center;
+}
+
+/* ── שדות "מחובר אל" ── */
+.connection-target-fields {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+}
+
+.target-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+    min-width: 80px;
+}
+
+.target-field:first-child {
+    flex: 2.5;
+    min-width: 140px;
+}
+
+.target-field label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--text-secondary, #94a3b8);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+}
+
+.target-field input,
+.target-field select {
+    margin-top: 0 !important;
+}
+
+/* ── תצוגת פרטי חיבור (view mode) ── */
+.connection-details {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    align-items: center;
+}
+
+.connection-detail {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.83rem;
+    color: var(--text-secondary, #64748b);
+    line-height: 1.3;
+}
+
+.connection-detail strong {
+    color: var(--text-primary, #334155);
+    font-weight: 600;
+}
+
+/* ── Badge סוג חיבור ── */
+.connection-type-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    background: rgba(102, 126, 234, 0.1);
+    color: #667eea;
+    border: 1px solid rgba(102, 126, 234, 0.2);
+}
+
+/* Badge לפי סוג */
+.type-RJ45   { background: rgba(33,150,243,0.1); color: #1976d2; border-color: rgba(33,150,243,0.25); }
+.type-Optic  { background: rgba(76,175,80,0.1);  color: #2e7d32; border-color: rgba(76,175,80,0.25);  }
+.type-IDRAC  { background: rgba(156,39,176,0.1); color: #7b1fa2; border-color: rgba(156,39,176,0.25); }
+.type-MGMT   { background: rgba(255,152,0,0.1);  color: #e65100; border-color: rgba(255,152,0,0.25);  }
+.type-ILO    { background: rgba(0,150,136,0.1);  color: #00695c; border-color: rgba(0,150,136,0.25);  }
+.type-MPO    { background: rgba(233,30,99,0.1);  color: #880e4f; border-color: rgba(233,30,99,0.25);  }
+.type-MTP    { background: rgba(121,85,72,0.1);  color: #4e342e; border-color: rgba(121,85,72,0.25);  }
+.type-DAC    { background: rgba(96,125,139,0.1); color: #37474f; border-color: rgba(96,125,139,0.25); }
+
+/* ── Badge מהירות ── */
+.connection-speed-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 8px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    font-family: 'Courier New', monospace;
+    direction: ltr;
+    white-space: nowrap;
+    background: rgba(40,167,69,0.1);
+    color: #28a745;
+    border: 1px solid rgba(40,167,69,0.25);
+}
+
+.speed-100G { background: rgba(220,53,69,0.1);  color: #dc3545; border-color: rgba(220,53,69,0.25);  }
+.speed-32G  { background: rgba(255,152,0,0.1);  color: #e65100; border-color: rgba(255,152,0,0.25);  }
+.speed-25G  { background: rgba(255,193,7,0.1);  color: #856404; border-color: rgba(255,193,7,0.25);  }
+.speed-16G  { background: rgba(33,150,243,0.1); color: #1565c0; border-color: rgba(33,150,243,0.25); }
+.speed-10G  { background: rgba(102,126,234,0.1);color: #5c35cc; border-color: rgba(102,126,234,0.25);}
+.speed-1G   { background: rgba(40,167,69,0.1);  color: #1e7e34; border-color: rgba(40,167,69,0.25);  }
+
+/* ── מצבים ריקים ושגיאות ── */
+.loading-cell,
+.error-cell,
+.empty-cell {
+    text-align: center !important;
+    padding: 40px 20px !important;
+}
+
+.loading-cell .loading-spinner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    color: #667eea;
+}
+
+.loading-cell .loading-spinner i {
+    font-size: 1.8rem;
+    animation: spin 1s linear infinite;
+}
+
+.loading-cell .loading-spinner span {
+    font-size: 0.9rem;
+    color: var(--text-secondary, #64748b);
+}
+
+.error-cell .error-message {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    color: #dc3545;
+    font-size: 0.9rem;
+}
+
+.error-cell .error-message i {
+    font-size: 2rem;
+    opacity: 0.7;
+}
+
+.empty-cell .empty-message {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-secondary, #94a3b8);
+    font-size: 0.9rem;
+    font-style: italic;
+}
+
+.empty-cell .empty-message i {
+    color: #667eea;
+    opacity: 0.5;
+}
+
+/* ── Autocomplete Dropdown ── */
+.autocomplete-container {
+    position: relative;
+    width: 100%;
+}
+
+.autocomplete-dropdown {
+    position: absolute;
+    top: calc(100% + 3px);
+    right: 0;
+    left: 0;
+    background: var(--bg-secondary, #ffffff);
+    border: 1.5px solid var(--border-color, #e1e8ed);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    z-index: 9999;
+    max-height: 200px;
+    overflow-y: auto;
+    animation: dropdownFadeIn 0.15s ease;
+}
+
+.autocomplete-item {
+    padding: 8px 12px;
+    cursor: pointer;
+    border-bottom: 1px solid var(--border-color, #f0f0f0);
+    font-size: 0.83rem;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.1s ease;
+    color: var(--text-primary, #334155);
+}
+
+.autocomplete-item:last-child {
+    border-bottom: none;
+}
+
+.autocomplete-item:hover {
+    background: rgba(102, 126, 234, 0.08);
+}
+
+.autocomplete-item .equip-name {
+    font-weight: 600;
+    color: var(--text-heading, #320F5B);
+}
+
+.autocomplete-item .equip-rack {
+    color: #667eea;
+    font-size: 0.78rem;
+}
+
+.autocomplete-item .equip-position {
+    color: #28a745;
+    font-size: 0.78rem;
+}
+
+.autocomplete-item .equip-dataCenterType {
+    color: #ff9800;
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+/* ── כפתורי פעולה בטבלה ── */
+.btn-delete-connection {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    background: rgba(220, 53, 69, 0.1);
+    color: #dc3545;
+    border: 1px solid rgba(220, 53, 69, 0.3);
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.82rem;
+    font-weight: 600;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+
+.btn-delete-connection:hover {
+    background: #dc3545;
+    color: #ffffff;
+    border-color: #dc3545;
+    transform: translateY(-1px);
+    box-shadow: 0 3px 8px rgba(220, 53, 69, 0.25);
+}
+
+/* ── מיכל הוספת חיבור ── */
+.add-connection-container {
+    padding: 12px 16px;
+    display: flex;
+    justify-content: flex-start;
+    border-top: 1px dashed var(--border-color, #e2e8f0);
+    background: var(--bg-primary, #f8f9fa);
+}
+
+/* ── Upload section ── */
+.connections-upload-container {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 8px;
+    background: var(--bg-primary, #f8f9fa);
+    border-bottom: 1px solid var(--border-color, #e2e8f0);
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.file-upload-wrapper {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.file-upload-wrapper .btn-primary {
+    font-size: 13px;
+    padding: 10px 9px;
+}
+
+/* ==========================================
+   DARK MODE - CONNECTIONS TABLE
+   ========================================== */
+
+[data-theme="dark"] .connections-table-container {
+    border-color: var(--border-color);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+[data-theme="dark"] .connections-table tbody tr {
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] .connections-table tbody tr:nth-child(even) {
+    background: rgba(102, 126, 234, 0.04);
+}
+
+[data-theme="dark"] .connections-table tbody tr:hover {
+    background: rgba(102, 126, 234, 0.1) !important;
+}
+
+[data-theme="dark"] .connections-table th {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] .connections-table td {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] #equipmentConnectionsTitle {
+    color: #ffffff;
+}
+
+[data-theme="dark"] .connections-table th:nth-child(1),
+[data-theme="dark"] .connections-table td:nth-child(1) {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] .connections-table input[type="text"],
+[data-theme="dark"] .connections-table input[type="number"],
+[data-theme="dark"] .connections-table select {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .connections-table input[type="text"]:focus,
+[data-theme="dark"] .connections-table input[type="number"]:focus,
+[data-theme="dark"] .connections-table select:focus {
+    border-color: #667eea;
+    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.18);
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] .target-field label {
+    color: #5a5a7a;
+}
+
+[data-theme="dark"] .connection-detail {
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .connection-detail strong {
+    color: var(--text-primary);
+}
+
+/* Dark - Type Badges */
+[data-theme="dark"] .connection-type-badge {
+    background: rgba(102, 126, 234, 0.15);
+    color: #a78bfa;
+    border-color: rgba(102, 126, 234, 0.3);
+}
+
+[data-theme="dark"] .type-RJ45   { background: rgba(33,150,243,0.15); color: #7ec8f8; border-color: rgba(33,150,243,0.3); }
+[data-theme="dark"] .type-Optic  { background: rgba(76,175,80,0.15);  color: #80d080; border-color: rgba(76,175,80,0.3);  }
+[data-theme="dark"] .type-IDRAC  { background: rgba(156,39,176,0.15); color: #ce93d8; border-color: rgba(156,39,176,0.3); }
+[data-theme="dark"] .type-MGMT   { background: rgba(255,152,0,0.15);  color: #ffb74d; border-color: rgba(255,152,0,0.3);  }
+[data-theme="dark"] .type-ILO    { background: rgba(0,150,136,0.15);  color: #80cbc4; border-color: rgba(0,150,136,0.3);  }
+[data-theme="dark"] .type-MPO    { background: rgba(233,30,99,0.15);  color: #f48fb1; border-color: rgba(233,30,99,0.3);  }
+[data-theme="dark"] .type-MTP    { background: rgba(121,85,72,0.15);  color: #bcaaa4; border-color: rgba(121,85,72,0.3);  }
+[data-theme="dark"] .type-DAC    { background: rgba(96,125,139,0.15); color: #b0bec5; border-color: rgba(96,125,139,0.3); }
+
+/* Dark - Speed Badges */
+[data-theme="dark"] .connection-speed-badge { background: rgba(40,167,69,0.15); color: #80d080; border-color: rgba(40,167,69,0.3); }
+[data-theme="dark"] .speed-100G { background: rgba(220,53,69,0.15);  color: #ff8080; border-color: rgba(220,53,69,0.3);  }
+[data-theme="dark"] .speed-32G  { background: rgba(255,152,0,0.15);  color: #ffb74d; border-color: rgba(255,152,0,0.3);  }
+[data-theme="dark"] .speed-25G  { background: rgba(255,193,7,0.15);  color: #ffd54f; border-color: rgba(255,193,7,0.3);  }
+[data-theme="dark"] .speed-16G  { background: rgba(33,150,243,0.15); color: #7ec8f8; border-color: rgba(33,150,243,0.3); }
+[data-theme="dark"] .speed-10G  { background: rgba(102,126,234,0.15);color: #a78bfa; border-color: rgba(102,126,234,0.3);}
+[data-theme="dark"] .speed-1G   { background: rgba(40,167,69,0.15);  color: #80d080; border-color: rgba(40,167,69,0.3);  }
+
+[data-theme="dark"] .empty-cell .empty-message {
+    color: #5a5a7a;
+}
+
+[data-theme="dark"] .autocomplete-dropdown {
+    background: var(--bg-secondary);
+    border-color: var(--border-color);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="dark"] .autocomplete-item {
+    border-bottom-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .autocomplete-item:hover {
+    background: rgba(102, 126, 234, 0.12);
+}
+
+[data-theme="dark"] .autocomplete-item .equip-name {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] .autocomplete-item .equip-rack {
+    color: #a78bfa;
+}
+
+[data-theme="dark"] .autocomplete-item .equip-position {
+    color: #80d080;
+}
+
+[data-theme="dark"] .autocomplete-item .equip-dataCenterType {
+    color: #ffb74d;
+}
+
+[data-theme="dark"] .btn-delete-connection {
+    background: rgba(220, 53, 69, 0.15);
+    color: #ff8080;
+    border-color: rgba(220, 53, 69, 0.3);
+}
+
+[data-theme="dark"] .btn-delete-connection:hover {
+    background: #dc3545;
+    color: #ffffff;
+    border-color: #dc3545;
+}
+
+[data-theme="dark"] .add-connection-container {
+    border-top-color: var(--border-color);
+}
+
+[data-theme="dark"] .connections-upload-container {
+    background: var(--bg-primary);
+    border-bottom-color: var(--border-color);
+}
+
+.instructions-popup-body {
+    margin: 16px 0 0 0;
+    padding: 10px 14px;
+    border-right: 3px solid #D97706;
+    font-size: 15px;
+    color: #000000;
+    background-color: transparent;
+    line-height: 1.6;
+}
+
+.instructions-popup-body a {
+    color: #2563EB;
+    font-weight: 600;
+    text-decoration: underline;
+}
+
+.instructions-popup-body a:hover {
+    color: #1D4ED8;
+}
+
+/* ==========================================
+   DARK MODE - INSTRUCTIONS POPUP
+   ========================================== */
+
+[data-theme="dark"] .instructions-popup-body {
+    color: var(--text-primary);
+    border-right-color: #f59e0b;
+}
+
+[data-theme="dark"] .instructions-popup-body a {
+    color: #93c5fd;
+}
+
+[data-theme="dark"] .instructions-popup-body a:hover {
+    color: #bfdbfe;
+}
+
+[data-theme="dark"] .instructions-popup-content {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+
+/* ── רוחב עמודות ── */
+#powerFeedsTable th:nth-child(1),
+#powerFeedsTable td:nth-child(1) {
+    width: 10%;
+    text-align: center;
+    font-weight: 600;
+    color: var(--text-heading, #320F5B);
+}
+
+#powerFeedsTable th:nth-child(2),
+#powerFeedsTable td:nth-child(2) {
+    width: 8%;
+    text-align: center;
+}
+
+#powerFeedsTable th:nth-child(3),
+#powerFeedsTable td:nth-child(3) {
+    width: 12%;
+    text-align: center;
+}
+
+#powerFeedsTable th:nth-child(4),
+#powerFeedsTable td:nth-child(4) {
+    width: 15%;
+}
+
+#powerFeedsTable th:nth-child(5),
+#powerFeedsTable td:nth-child(5) {
+    width: 15%;
+}
+
+#powerFeedsTable th:nth-child(6),
+#powerFeedsTable td:nth-child(6) {
+    width: 50%;
+}
+
+/* אינדיקציה שקטה לחיבורים */
+.equipment-item .connection-indicator {
+    position: absolute;
+    top: 1px;
+    left: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: rgba(59, 130, 246, 0.55);
+    z-index: 5;
+    pointer-events: none;
+}
+
+/* ── אינדיקטורי תיעוד על ארונות במפה ── */
+.room.has-documentation {
+    box-shadow: inset 0 0 0 1px var(--rack-doc-border, transparent);
+    transition: background-color 0.3s ease, box-shadow 0.3s ease;
+}
+
+/* כל הציודים עם רשת → כחול */
+.room[data-doc-level="full-conn"],
+.rack[data-doc-level="full-conn"] {
+    background-color: var(--rack-doc-bg, 0.3) !important;
+    border: 2px solid var(--rack-doc-border) !important;
+}
+
+/* כל הציודים עם חשמל → צהוב */
+.room[data-doc-level="full-power"],
+.rack[data-doc-level="full-power"] {
+    background-color: var(--rack-doc-bg, 0.3) !important;
+    border: 2px solid var(--rack-doc-border) !important;
+}
+
+/* כל הציודים עם גם וגם → ירוק */
+.room[data-doc-level="full-both"],
+.rack[data-doc-level="full-both"] {
+    background-color: var(--rack-doc-bg, 0.3) !important;
+    border: 2px solid var(--rack-doc-border) !important;
+}
+
+/* אנימציה עדינה לארון מתועד במלואו */
+.room[data-doc-level^="full"]:hover,
+.rack[data-doc-level^="full"]:hover {
+    filter: brightness(0.92);
+    transform: scale(1.02);
+}
+
+/* Legend בסרגל */
+.doc-legend {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    font-size: 0.75rem;
+    color: #666;
+    padding: 4px 0;
+    flex-wrap: wrap;
+}
+
+.doc-legend-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.doc-legend-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.room.clickable:hover .rack-doc-badge {
+    opacity: 1 !important;
+}
+
+/* אינדיקטור על הציוד עצמו */
+.connection-indicator {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    margin-left: 3px;
+    vertical-align: middle;
+}
+
+/* ציוד עם רשת בלבד */
+.equipment-item.has-connections:not(.has-power) {
+    border-right: 2px solid rgba(59, 130, 246, 0.5) !important;
+}
+
+/* ציוד עם חשמל בלבד */
+.equipment-item.has-power:not(.has-connections) {
+    border-right: 2px solid rgba(245, 158, 11, 0.5) !important;
+}
+
+/* ציוד עם שניהם */
+.equipment-item.has-both {
+    border-right: 2px solid rgba(34, 197, 94, 0.5) !important;
+}
+
+.srv-toggle-hidden-btn {
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    color: #555;
+    cursor: pointer;
+    font-size: 0.72rem;
+    padding: 3px 6px;
+    transition: all 0.2s;
+}
+.srv-toggle-hidden-btn:hover {
+    background: rgba(99,102,241,0.15);
+    border-color: rgba(99,102,241,0.4);
+    color: #a5b4fc;
+}
+.srv-toggle-hidden-btn.srv-hidden-active {
+    color: #6366f1;
+    background: rgba(99,102,241,0.1);
+    border-color: rgba(99,102,241,0.3);
+}
+[data-theme="light"] .srv-toggle-hidden-btn:hover {
+    background: rgba(99,102,241,0.08);
+    color: #4338ca;
+}
+[data-theme="light"] .srv-toggle-hidden-btn.srv-hidden-active {
+    color: #4338ca;
+    background: rgba(99,102,241,0.08);
+}
+
+/* Badge השלמה על פריט ציוד */
+.equipment-item[data-completion="both"] {
+    outline: 1.5px solid rgba(34, 197, 94, 0.5);
+}
+.equipment-item[data-completion="connections"] {
+    outline: 1.5px solid rgba(59, 130, 246, 0.5);
+}
+.equipment-item[data-completion="powerfeeds"] {
+    outline: 1.5px solid rgba(245, 158, 11, 0.5);
+}
+
+/* כפתור הושלם - מוצמד לשמאל */
+.btn-complete {
+    margin-inline-start: auto;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.btn-complete.completed {
+    background: #dcfce7;
+    border: 1px solid #22c55e;
+    color: #166534;
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    font-size: 0.82rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 110px;
+}
+
+.btn-complete.not-completed {
+    background: #f8f9fa;
+    border: 1px solid #dee2e6;
+    color: #6c757d;
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    font-size: 0.82rem;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+/* ==========================================
+   DARK MODE - DATA CENTER
+   ========================================== */
+
+/* ── מפת חדר שרתים ── */
+[data-theme="dark"] .datacenter-section {
+    background: var(--section-bg);
+    border-color: var(--border-color);
+}
+
+[data-theme="dark"] .datacenter-title {
+    color: var(--text-heading);
+}
+
+/* ── כפתורי אתרים ── */
+[data-theme="dark"] .datacenter-button {
+    background: linear-gradient(135deg, #1a3a5a, #1e4a6a);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] .datacenter-button:hover {
+    background: linear-gradient(135deg, #1e4a6a, #1565c0);
+}
+
+/* ── Floor Plan ── */
+[data-theme="dark"] .building-wrapper {
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] .building-main {
+    background-color: #1a1a2e;
+}
+
+[data-theme="dark"] .building-main::before {
+    background-image:
+        linear-gradient(to right, rgba(255,255,255,0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255,255,255,0.08) 1px, transparent 1px);
+}
+
+[data-theme="dark"] .wall {
+    background-color: #aaa;
+}
+
+/* ── ארונות במפה ── */
+[data-theme="dark"] .room {
+    background-color: #2a2a3e;
+    border-color: #555;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .room span {
+    color: #c9b8ff;
+}
+
+[data-theme="dark"] .room.clickable:hover {
+    background-color: #353550;
+    box-shadow: 0 2px 8px rgba(167, 139, 250, 0.3);
+}
+
+/* ── Row backgrounds ── */
+[data-theme="dark"] .row-bg {
+    background-color: #1e1e30 !important;
+    border-color: #3d3d5c !important;
+}
+
+/* ── Title Button ── */
+[data-theme="dark"] .title-btn {
+    background: linear-gradient(135deg, #1a1a2e, #252535);
+    color: var(--text-heading);
+    border-left-color: #667eea;
+}
+
+/* ── חיפוש ── */
+[data-theme="dark"] .datacenter-search-container .search-box {
+    background: var(--input-bg);
+    box-shadow: 0 2px 10px var(--shadow-color);
+}
+
+[data-theme="dark"] .datacenter-search-container .search-box input {
+    background: transparent;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .datacenter-search-container .search-box input::placeholder {
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .search-results-info {
+    background: rgba(102, 126, 234, 0.12);
+    border-color: rgba(102, 126, 234, 0.3);
+    color: #a78bfa;
+}
+
+[data-theme="dark"] .search-results-info.free-space-results {
+    background: rgba(33, 150, 243, 0.12);
+    border-color: rgba(33, 150, 243, 0.3);
+    color: #7ec8f8;
+}
+
+[data-theme="dark"] .btn-clear-search {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(102, 126, 234, 0.4);
+    color: #a78bfa;
+}
+
+[data-theme="dark"] .btn-clear-search:hover {
+    background: rgba(102, 126, 234, 0.2);
+}
+
+/* ── כפתור מקום פנוי ── */
+[data-theme="dark"] #findFreeSpaceBtn {
+    background: linear-gradient(135deg, #1565c0, #1976d2);
+}
+
+[data-theme="dark"] #findFreeSpaceBtn:hover {
+    background: linear-gradient(135deg, #1976d2, #1565c0);
+}
+
+[data-theme="dark"] .room.free-space-rack,
+[data-theme="dark"] .rack.free-space-rack {
+    background-color: #1a2a3a !important;
+    border-color: #2196f3 !important;
+    box-shadow: 0 0 10px rgba(33, 150, 243, 0.4) !important;
+}
+
+/* ── כרטיס ארון (rack details modal) ── */
+[data-theme="dark"] #rackDetailsModal .modal-content,
+[data-theme="dark"] #allRacksModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+}
+
+[data-theme="dark"] #rackDetailsModal .modal-header,
+[data-theme="dark"] #allRacksModal .modal-header {
+    background: var(--bg-secondary);
+    border-right-color: var(--border-color);
+    border-bottom-color: var(--border-color);
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #rackDetailsModal .modal-header h3,
+[data-theme="dark"] #allRacksModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #rackDetailsModal .modal-footer,
+[data-theme="dark"] #allRacksModal .modal-footer {
+    background: var(--bg-primary);
+    border-left-color: var(--border-color);
+    border-top-color: var(--border-color);
+}
+
+/* ── ארון עצמו ── */
+[data-theme="dark"] .rack-container {
+    background-color: #1a1a2e;
+    border-color: #3d3d5c;
+}
+
+[data-theme="dark"] .rack-header {
+    background-color: #252535;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .rack-units {
+    background: linear-gradient(145deg, #1e1e30, #1a1a2e);
+    border-color: #555;
+    background-image:
+        repeating-linear-gradient(
+            0deg,
+            rgba(255,255,255,0.06) 0px,
+            rgba(255,255,255,0.06) 0px,
+            transparent 0.6px,
+            transparent 15px
+        ),
+        linear-gradient(
+            90deg,
+            #3d3d5c 0px,
+            #3d3d5c 14px,
+            transparent 8px,
+            transparent calc(100% - 24px),
+            #3d3d5c calc(100% - 24px),
+            #3d3d5c 100%
+        );
+}
+
+[data-theme="dark"] .unit-numbers::before {
+    color: #a0a0b0;
+}
+
+/* ── פריטי ציוד ── */
+[data-theme="dark"] .equipment-item {
+    background: linear-gradient(
+        135deg,
+        #3a3a4e 0%,
+        #2a2a3e 25%,
+        #1e1e30 50%,
+        #2a2a3e 75%,
+        #3a3a4e 100%
+    );
+    border-color: #555;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .equipment-item::before {
+    background-image:
+        radial-gradient(
+            circle at 2px 2px,
+            rgba(255,255,255,0.15) 0.8px,
+            transparent 0.8px
+        );
+}
+
+[data-theme="dark"] #allRacksModal .model-name,
+[data-theme="dark"] #rackDetailsModal .model-name {
+    background: linear-gradient(
+        135deg,
+        rgba(30, 30, 50, 0.9) 0%,
+        rgba(26, 26, 46, 0.95) 50%,
+        rgba(30, 30, 50, 0.9) 100%
+    );
+    color: #c9b8ff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="dark"] .equipment-item.search-highlight-equipment {
+    background: linear-gradient(135deg, #3a3010, #4a3a10) !important;
+    border-color: #f59e0b !important;
+    box-shadow: 0 0 15px rgba(245, 158, 11, 0.5) !important;
+}
+
+[data-theme="dark"] .equipment-item.search-highlight-equipment .model-name {
+    color: #fcd34d !important;
+}
+
+/* ── כפתור פעולות ציוד ── */
+[data-theme="dark"] .equipment-actions-button {
+    background: rgba(26, 26, 46, 0.8);
+    color: #a78bfa;
+}
+
+[data-theme="dark"] .equipment-actions-button:hover {
+    background: rgba(102, 126, 234, 0.3);
+}
+
+[data-theme="dark"] .equipment-actions-menu {
+    background: var(--bg-secondary);
+    box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] .equipment-action-btn {
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .equipment-action-btn:hover {
+    background: #252535;
+}
+
+[data-theme="dark"] .equipment-action-btn.edit:hover {
+    background: rgba(33, 150, 243, 0.15);
+    color: #7ec8f8;
+}
+
+[data-theme="dark"] .equipment-action-btn.delete:hover {
+    background: rgba(220, 53, 69, 0.15);
+    color: #ff8080;
+}
+
+/* ── כרטיסי ארון ב"כל הארונות" ── */
+[data-theme="dark"] .all-racks-container {
+    background: transparent;
+}
+
+[data-theme="dark"] .rack-container-wrapper {
+    background-color: #1a1a2e;
+    border-color: var(--border-color);
+}
+
+[data-theme="dark"] .row-separator {
+    color: var(--text-heading);
+    border-bottom-color: var(--border-color);
+}
+
+/* ── כפתור הוסף ציוד ── */
+[data-theme="dark"] .add-equipment-btn {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+    box-shadow: 0 2px 8px rgba(102, 126, 234, 0.3);
+}
+
+/* ── מודל עריכת ציוד ── */
+[data-theme="dark"] #equipmentEditModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #equipmentEditModal .modal-header {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] #equipmentEditModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #equipmentEditModal .modal-footer {
+    background: var(--bg-primary);
+    border-top-color: var(--border-color);
+}
+
+[data-theme="dark"] #equipmentEditModal .form-label {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #equipmentEditModal .form-input,
+[data-theme="dark"] #equipmentEditModal .form-select {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] #equipmentEditModal .form-input:focus,
+[data-theme="dark"] #equipmentEditModal .form-select:focus {
+    border-color: #667eea;
+    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+}
+
+[data-theme="dark"] .position-error-message {
+    color: #ff8080;
+}
+
+[data-theme="dark"] .readonly-field {
+    background: #1a1a2e;
+    opacity: 0.7;
+}
+
+[data-theme="dark"] #newRackIdSelect {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+/* ── מודל חיבורי ציוד ── */
+[data-theme="dark"] #equipmentConnectionsModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+}
+
+[data-theme="dark"] #equipmentConnectionsModal .modal-header {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] #equipmentConnectionsModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #equipmentConnectionsModal .modal-footer {
+    background: var(--bg-primary);
+    border-top-color: var(--border-color);
+}
+
+/* ── מודל DataCenter הראשי ── */
+[data-theme="dark"] #dataCenterModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #dataCenterModal .modal-header {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] #dataCenterModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #dataCenterModal .modal-footer {
+    background: var(--bg-primary);
+    border-top-color: var(--border-color);
+    border-left-color: var(--border-color);
+}
+
+/* ── מטריקות פאנלים ── */
+[data-theme="dark"] #metricsRightPanel > div,
+[data-theme="dark"] #metricsLeftPanel > div {
+    background: #1e1e30 !important;
+    border-color: var(--border-color) !important;
+}
+
+[data-theme="dark"] #metricsRightPanel h4,
+[data-theme="dark"] #metricsLeftPanel h4 {
+    color: var(--text-heading);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] .metric-item {
+    background: #252535;
+}
+
+[data-theme="dark"] .metric-label {
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .no-data-message {
+    color: var(--text-secondary);
+}
+
+/* ── כפתורי מטריקות גרף ── */
+[data-theme="dark"] #customModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #customModal .modal-header {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] #customModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] .metrics-side-by-side {
+    background: transparent;
+}
+
+[data-theme="dark"] .metrics-side h4 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] .chart-section h5 {
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] #timeRangeSelector {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] #timeRangeSelector:focus {
+    border-color: #667eea;
+}
+
+/* ── מודל מציאת מקום פנוי ── */
+[data-theme="dark"] #findFreeSpaceModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .modal-header {
+    background: linear-gradient(135deg, #1565c0, #1976d2);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .modal-body {
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .modal-footer {
+    background: var(--bg-primary);
+    border-top-color: var(--border-color);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .form-label {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .free-space-hint {
+    background: rgba(33, 150, 243, 0.1);
+    border-right-color: #2196f3;
+    color: #7ec8f8;
+}
+
+[data-theme="dark"] #freeSpaceUnitsSelect {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%232196f3' d='M6 9L1 4h10z'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: left 14px center;
+}
+
+[data-theme="dark"] #freeSpaceUnitsSelect:focus {
+    border-color: #2196f3;
+    box-shadow: 0 0 0 3px rgba(33, 150, 243, 0.2);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .btn-cancel {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] #findFreeSpaceModal .btn-cancel:hover {
+    background: #252535;
+    color: var(--text-primary);
+}
+
+/* ── מודל הרשאות ── */
+[data-theme="dark"] #dcPermissionsModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #dcPermissionsModal .modal-header {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border-color);
+}
+
+[data-theme="dark"] #dcPermissionsModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+[data-theme="dark"] #dcPermissionsModal .modal-body {
+    background: var(--bg-secondary);
+}
+
+[data-theme="dark"] #dcPermissionsModal .modal-footer {
+    background: var(--bg-primary);
+    border-top-color: var(--border-color);
+}
+
+/* תיבת מידע */
+[data-theme="dark"] #dcPermissionsModal [style*="background:#f8f9fa"] {
+    background: #1e1e30 !important;
+    border-color: var(--border-color) !important;
+    color: var(--text-secondary) !important;
+}
+
+/* תיבת עורכים */
+[data-theme="dark"] #dcPermissionsModal [style*="border:1px solid #dee2e6"] {
+    border-color: var(--border-color) !important;
+    background: var(--bg-secondary) !important;
+}
+
+/* Badge ספירה */
+[data-theme="dark"] #dcEditorsCount,
+[data-theme="dark"] #dcViewersCount {
+    background: rgba(102, 126, 234, 0.2) !important;
+    color: #a78bfa !important;
+}
+
+/* Select משתמש */
+[data-theme="dark"] #dcEditorUserSelect,
+[data-theme="dark"] #dcViewerUserSelect {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+/* רשימת משתמשים */
+[data-theme="dark"] .dc-remove-permission {
+    background: rgba(220, 53, 69, 0.2) !important;
+    color: #ff8080 !important;
+}
+
+[data-theme="dark"] .dc-remove-permission:hover {
+    background: #dc3545 !important;
+    color: white !important;
+}
+
+/* שם תצוגה */
+[data-theme="dark"] #dcPermissionsModal [style*="font-weight:600"] {
+    color: var(--text-primary) !important;
+}
+
+/* ── מודל גריטה ── */
+[data-theme="dark"] #scrapListModal .modal-content {
+    background: var(--bg-secondary);
+    border-color: var(--border-color);
+}
+
+[data-theme="dark"] #scrapListModal .modal-header h3 {
+    color: var(--text-heading);
+}
+
+/* ── מודל Preview ארון ── */
+[data-theme="dark"] #rackPreviewPopup {
+    background: var(--bg-secondary);
+    border-color: #667eea;
+}
+
+[data-theme="dark"] .rack-preview-body {
+    background: #1a1a2e;
+}
+
+[data-theme="dark"] .rack-preview-rack-frame {
+    background: #252535;
+    border-color: #555;
+}
+
+[data-theme="dark"] .rack-preview-rack-header {
+    background: #333;
+    color: #c9b8ff;
+}
+
+[data-theme="dark"] .rack-preview-row {
+    background-color: #2a3a4a;
+    border-color: rgba(102, 126, 234, 0.3);
+}
+
+[data-theme="dark"] .rack-preview-row.empty-row {
+    background: linear-gradient(90deg, #252535, #2a2a3e, #252535);
+}
+
+[data-theme="dark"] .rack-preview-equip-name {
+    color: #c9b8ff;
+}
+
+[data-theme="dark"] .rack-preview-empty-label {
+    color: #5a5a7a;
+}
+
+[data-theme="dark"] .rack-preview-u-num {
+    background: rgba(0, 0, 0, 0.2);
+    border-left-color: rgba(255, 255, 255, 0.08);
+    color: #a0a0b0;
+}
+
+[data-theme="dark"] .u-top,
+[data-theme="dark"] .u-bottom,
+[data-theme="dark"] .u-single,
+[data-theme="dark"] .u-milestone {
+    color: #a0a0b0;
+}
+
+[data-theme="dark"] .rack-preview-footer {
+    background: var(--bg-secondary);
+    border-top-color: var(--border-color);
+}
+
+[data-theme="dark"] .rack-preview-occupancy {
+    background: #1e1e30;
+    border-bottom-color: var(--border-color);
+}
+
+/* ── כפתור loading indicator ── */
+[data-theme="dark"] .global-loading-indicator {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] .global-loading-indicator .loading-spinner {
+    color: #a78bfa;
+}
+
+/* ── Entrances ── */
+[data-theme="dark"] .entrance {
+    border-color: #aaa;
+}
+
+/* ── DataCenter Modal ── */
+[data-theme="dark"] #dataCenterTitle {
+    color: var(--text-heading);
+}
+
+/* ── כפתורי footer ב-DataCenter Modal ── */
+[data-theme="dark"] #dataCenterModal .modal-footer .btn-primary {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+}
+
+[data-theme="dark"] #dataCenterModal .modal-footer .btn-cancel {
+    background: var(--input-bg);
+    color: var(--text-secondary);
+    border-color: var(--border-color);
+}
+
+[data-theme="dark"] #dataCenterModal .modal-footer .btn-cancel:hover {
+    background: #252535;
+    color: var(--text-primary);
+}
+
+/* ── כפתור גריטה ב-Footer ── */
+[data-theme="dark"] #showScrapListBtn {
+    background: rgba(220, 53, 69, 0.8) !important;
+    border-color: #dc3545 !important;
+}
+
+[data-theme="dark"] #showScrapListBtn:hover {
+    background: #dc3545 !important;
+}
+
+/* ── כפתור ניהול הרשאות ── */
+[data-theme="dark"] #dcPermissionsBtn {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+}
+
+/* ── Summary Modal (סיכום מיפויים) ── */
+[data-theme="dark"] #mappingSummaryModal .modal-content {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] #mappingSummaryModal .modal-body {
+    background: var(--bg-secondary);
+}
+
+/* כרטיסי סטטיסטיקה */
+[data-theme="dark"] #mappingSummaryModal [style*="background: #f0f4ff"] {
+    background: rgba(102, 126, 234, 0.12) !important;
+    border-color: rgba(102, 126, 234, 0.3) !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="background: #f0fdf4"] {
+    background: rgba(34, 197, 94, 0.1) !important;
+    border-color: rgba(34, 197, 94, 0.25) !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="background: #eff6ff"] {
+    background: rgba(59, 130, 246, 0.1) !important;
+    border-color: rgba(59, 130, 246, 0.25) !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="background: #fffbeb"] {
+    background: rgba(245, 158, 11, 0.1) !important;
+    border-color: rgba(245, 158, 11, 0.25) !important;
+}
+
+/* מספרים בכרטיסים */
+[data-theme="dark"] #mappingSummaryModal [style*="color:#6366f1"] {
+    color: #a78bfa !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="color:#16a34a"] {
+    color: #80d080 !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="color:#1d4ed8"] {
+    color: #7ec8f8 !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="color:#b45309"] {
+    color: #fcd34d !important;
+}
+
+/* תוויות */
+[data-theme="dark"] #mappingSummaryModal [style*="color:#6366f1"][style*="font-size:0.82rem"],
+[data-theme="dark"] #mappingSummaryModal [style*="color:#16a34a"][style*="font-size:0.82rem"],
+[data-theme="dark"] #mappingSummaryModal [style*="color:#1d4ed8"][style*="font-size:0.82rem"],
+[data-theme="dark"] #mappingSummaryModal [style*="color:#b45309"][style*="font-size:0.82rem"] {
+    opacity: 0.75;
+}
+
+/* פס הפרדה */
+[data-theme="dark"] #mappingSummaryModal [style*="font-weight: 600"][style*="color:#374151"] {
+    color: var(--text-heading) !important;
+    border-bottom-color: var(--border-color) !important;
+}
+
+/* פסי התקדמות */
+[data-theme="dark"] #mappingSummaryModal [style*="background: #e5e7eb"] {
+    background: #2a2a3e !important;
+}
+
+/* ציון כולל */
+[data-theme="dark"] #mappingSummaryModal [style*="border-radius: 10px"][style*="border:"] {
+    background: rgba(102, 126, 234, 0.08) !important;
+}
+
+[data-theme="dark"] #mappingSummaryModal [style*="font-size: 0.9rem"][style*="font-weight: 600"][style*="color:#374151"] {
+    color: var(--text-primary) !important;
+}
+
+/* תאריך עדכון */
+[data-theme="dark"] #mappingSummaryModal [style*="color: #9ca3af"] {
+    color: #5a5a7a !important;
+}
+
+/* ── כפתור סיכום מיפויים ── */
+[data-theme="dark"] #showMappingSummaryBtn {
+    background: linear-gradient(135deg, #4c1d95, #6d28d9) !important;
+    border: none !important;
+    color: white !important;
+    opacity: 0.9;
+}
+
+[data-theme="dark"] #showMappingSummaryBtn:hover {
+    opacity: 1;
+    box-shadow: 0 4px 14px rgba(109, 40, 217, 0.5);
+}
+
+/* ── אינדיקטורי תיעוד על ארונות ── */
+[data-theme="dark"] .room.has-documentation {
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+
+/* ── סימון ארונות בחיפוש ── */
+[data-theme="dark"] .room.search-result,
+[data-theme="dark"] .rack.search-result {
+    background-color: #1a3a1a !important;
+    border-color: #28a745 !important;
+    box-shadow: 0 0 10px rgba(40, 167, 69, 0.4) !important;
+}
+
+.room.search-result, .rack.search-result {
+    background: linear-gradient(135deg, #ef9b94, #ff5252) !important;
+    border: 2px solid #e53935 !important;
+    box-shadow: 0 0 12px rgba(229, 57, 53, 0.5) !important;
+    z-index: 10;
+}
+
+
+/* חיפוש מקום פנוי - כחול */
+.room.free-space-rack, .rack.free-space-rack {
+    background-color: #bbdefb !important;
+    border: 2px solid #2196f3 !important;
+    box-shadow: 0 0 10px rgba(33, 150, 243, 0.5) !important;
+    z-index: 10;
+    animation: freeSpacePulse 2s ease-in-out infinite;
+}
+
+/* ארון שמופיע בשני החיפושים - צבע משולב */
+.room.search-result.free-space-rack,
+.rack.search-result.free-space-rack {
+    background: linear-gradient(135deg, #c8e6c9 50%, #bbdefb 50%) !important;
+    border: 2px solid #9c27b0 !important;
+    box-shadow: 0 0 12px rgba(156, 39, 176, 0.6) !important;
+}
+
+/* ── תצוגה מקדימה Excel ── */
+#rackExcelPreviewModal .modal-content {
+    overflow: hidden;
+}
+
+/* אנימציה לכרטיסי הסטטיסטיקה */
+#rackExcelPreviewModal [style*="border-radius: 8px"] {
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+#rackExcelPreviewModal [style*="border-radius: 8px"]:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+}
+
+/* גלילה חלקה */
+#rackPreviewVisual {
+    overflow-y: auto;
+    max-height: calc(85vh - 180px);
+    scroll-behavior: smooth;
+}
+
+/* Collapseable summary - הסרת גריד ברירת מחדל */
+details > summary::-webkit-details-marker { display: none; }
+details > summary::marker { display: none; }
+
+/* אנימציית פתיחה */
+details[open] > summary .chevron-icon {
+    transform: rotate(180deg) !important;
+}
+
+/* תוצאות מקום פנוי - כחול */
+.search-results-info.free-space-results {
+    background: #e3f2fd;
+    border: 1px solid #2196f3;
+    color: #0d47a1;
+    margin-bottom: 0;
+}
+
+.search-results-info.free-space-results .btn-clear-search {
+    border-color: #2196f3;
+    color: #0d47a1;
+}
+
+/* שדה חיפוש ציוד */
+.search-box-equipment input:not(:placeholder-shown) {
+    border-color: #2196f3;
+    background: #e3f2fd;
+}
+
+/* סגנונות לסימון ציוד בתוצאות חיפוש */
+.equipment-item.search-highlight-equipment {
+    background: linear-gradient(135deg, #ffeb3b, #ffc107) !important;
+    border: 2px solid #ff9800 !important;
+    box-shadow: 0 0 15px rgba(255, 152, 0, 0.7) !important;
+    z-index: 10;
+}
+
+.equipment-item.search-highlight-equipment .model-name {
+    color: #d50000 !important;
+    font-weight: bold !important;
+    text-shadow: 0 0 2px rgba(255, 255, 255, 0.8) !important;
+}
+
+
+[data-theme="dark"] .room[data-doc-level="full-both"],
+[data-theme="dark"] .rack[data-doc-level="full-both"] {
+    background-color: rgba(34, 197, 94, 0.15) !important;
+    border-color: rgba(34, 197, 94, 0.4) !important;
+}
+
+[data-theme="dark"] .room[data-doc-level="full-conn"],
+[data-theme="dark"] .rack[data-doc-level="full-conn"] {
+    background-color: rgba(59, 130, 246, 0.15) !important;
+    border-color: rgba(59, 130, 246, 0.4) !important;
+}
+
+[data-theme="dark"] .room[data-doc-level="full-power"],
+[data-theme="dark"] .rack[data-doc-level="full-power"] {
+    background-color: rgba(234, 179, 8, 0.15) !important;
+    border-color: rgba(234, 179, 8, 0.4) !important;
+}
+
+[data-theme="dark"] .room[data-doc-level="partial"],
+[data-theme="dark"] .rack[data-doc-level="partial"] {
+    background-color: rgba(99, 102, 241, 0.1) !important;
+    border-color: rgba(99, 102, 241, 0.25) !important;
+}
+
+/* ── Badge תיעוד על ארון ── */
+[data-theme="dark"] .rack-doc-badge {
+    box-shadow: 0 0 4px rgba(255, 255, 255, 0.3);
+}
+
+/* ── Badge השלמה על ארון ── */
+[data-theme="dark"] .rack-completion-badge {
+    box-shadow: 0 0 4px rgba(255, 255, 255, 0.3);
+}
+
+/* ── Badge השלמה על ציוד ── */
+[data-theme="dark"] .equipment-completion-badge {
+    box-shadow: 0 0 4px rgba(255, 255, 255, 0.2);
+}
+
+/* ── כפתורי "הושלם" בטבלת חיבורים ── */
+[data-theme="dark"] .btn-complete.not-completed {
+    background: #1e1e30;
+    border-color: var(--border-color);
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .btn-complete.not-completed:hover {
+    background: #252535;
+    border-color: #667eea;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .btn-complete.completed {
+    background: rgba(34, 197, 94, 0.15);
+    border-color: rgba(34, 197, 94, 0.4);
+    color: #80d080;
+}
+
+[data-theme="dark"] .btn-complete.completed:hover {
+    background: rgba(34, 197, 94, 0.25);
+}
+
+/* ── אינדיקטורי חיבורים על ציוד ── */
+[data-theme="dark"] .equipment-item.has-connections:not(.has-power) {
+    border-right-color: rgba(59, 130, 246, 0.6) !important;
+}
+
+[data-theme="dark"] .equipment-item.has-power:not(.has-connections) {
+    border-right-color: rgba(245, 158, 11, 0.6) !important;
+}
+
+[data-theme="dark"] .equipment-item.has-both {
+    border-right-color: rgba(34, 197, 94, 0.6) !important;
+}
+
+/* ── DataCenter Modal ── */
+[data-theme="dark"] .datacenter-modal {
+    background: var(--bg-secondary);
+}
+
+/* ── Scale wrapper ── */
+[data-theme="dark"] .datacenter-scale-wrapper {
+    background: transparent;
+}
+
+/* ── Loading Indicator ── */
+[data-theme="dark"] #globalLoadingIndicator {
+    background: rgba(15, 15, 26, 0.85);
+}
+
+[data-theme="dark"] #globalLoadingIndicator .loading-spinner {
+    color: #a78bfa;
+}
+
+[data-theme="dark"] #globalLoadingIndicator .loading-spinner span {
+    color: var(--text-secondary);
+}
+
+/* ── Floor Plan Container (RG - שני חדרים) ── */
+[data-theme="dark"] .floor-plan-container {
+    background: transparent;
+}
+
+[data-theme="dark"] .floor-plan {
+    background: transparent;
+}
+
+/* ── כותרות חדרים ── */
+[data-theme="dark"] .floor-plan h2.title-btn {
+    background: linear-gradient(135deg, #1a1a2e, #252535);
+    color: var(--text-heading);
+    border-left-color: #667eea;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+}
+
+/* ── Dashed areas ── */
+[data-theme="dark"] .dashed-area-2,
+[data-theme="dark"] .dashed-area-3 {
+    border-color: #555;
+}
+
+/* ── Empty rack message ── */
+[data-theme="dark"] .empty-rack-message {
+    color: #5a5a7a;
+}
+
+/* ── Tooltip בציוד ── */
+[data-theme="dark"] .tooltip-text {
+    background: linear-gradient(135deg, #1e1e30, #252535);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] .tooltip-text::after {
+    border-top-color: #252535;
+}
+
+[data-theme="dark"] .tooltip-icon {
+    color: #a78bfa;
+}
+
+/* ── Refresh button ── */
+[data-theme="dark"] #refreshCurrentDataCenter {
+    background: rgba(102, 126, 234, 0.15);
+    border: 1px solid rgba(102, 126, 234, 0.3);
+    color: #a78bfa;
+}
+
+[data-theme="dark"] #refreshCurrentDataCenter:hover {
+    background: rgba(102, 126, 234, 0.25);
+}
+
+[data-theme="dark"] #refreshCurrentDataCenter.has-updates {
+    background: rgba(245, 158, 11, 0.2);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #fcd34d;
+}
+
+/* ── כפתורי Header בארון ── */
+[data-theme="dark"] .header-buttons {
+    gap: 6px;
+}
+
+[data-theme="dark"] .view-metrics-btn {
+    background: linear-gradient(135deg, #1a4a5a, #0e6a8a);
+    border: 1px solid rgba(23, 162, 184, 0.4);
+}
+
+[data-theme="dark"] #addEquipmentBtn {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+}
+
+/* ── Layout Rack (ארון מותאם) ── */
+[data-theme="dark"] .rack-container.layout-rack {
+    background-color: #1a1a2e;
+    border-color: #3d3d5c;
+}
+
+[data-theme="dark"] .rack-units.u-sized {
+    background-color: #1e1e30;
+    border-color: #555;
+}
+
+[data-theme="dark"] .rack-units.u-sized .unit-numbers span {
+    color: #a0a0b0;
+}
+
+/* ── כפתורי Header Modal (סגור / הוסף) ── */
+[data-theme="dark"] #rackDetailsModal .modal-close,
+[data-theme="dark"] #allRacksModal .modal-close {
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] #rackDetailsModal .modal-close:hover,
+[data-theme="dark"] #allRacksModal .modal-close:hover {
+    background: #252535;
+    color: var(--text-heading);
+}
+
+/* =====================================
+   IMPERSONATION MODE
+===================================== */
+
+#userHi {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+/* תג מצב התחזות */
+.impersonation-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+
+    padding: 5px 10px;
+
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: 20px;
+
+    color: #d97706;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.impersonation-badge i {
+    font-size: 12px;
+}
+
+/* טופס חזרה */
+.stop-impersonation-form {
+    margin: 0;
+    display: inline-flex;
+}
+
+/* כפתור חזרה לאדמין */
+.btn-back-to-admin {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+
+    padding: 6px 12px;
+
+    background: #fff7ed;
+    border: 1px solid #fdba74;
+    border-radius: 7px;
+
+    color: #c2410c;
+
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+
+    cursor: pointer;
+    white-space: nowrap;
+
+    transition: all 0.2s ease;
+}
+
+.btn-back-to-admin:hover {
+    background: #ffedd5;
+    border-color: #fb923c;
+    color: #9a3412;
+    transform: translateY(-1px);
+}
+
+.btn-back-to-admin:active {
+    transform: translateY(0);
+}
+
+.btn-back-to-admin i {
+    font-size: 12px;
+}
+
+@media (max-width: 1200px) {
+    .connection-target-fields {
+        flex-direction: column;    /* ← שדות אחד מתחת לשני */
+        gap: 4px;
+    }
+    
+    .target-field:first-child {
+        min-width: unset;
+    }
+    
+    /* צמצם עמודה 4 */
+    .connections-table th:nth-child(4),
+    .connections-table td:nth-child(4) {
+        width: 45%;               /* ← קטן יותר */
+    }
+}
+
+@media (max-width: 900px) {
+    /* גלילה אופקית בטבלה במסך קטן */
+    .connections-table {
+        min-width: 550px;         /* ← אפשר גלילה אופקית */
+    }
 }
 
 /* ==========================================

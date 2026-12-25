@@ -3,9 +3,6 @@ using NocPortal.Models;
 
 namespace NocPortal.Services
 {
-    /// <summary>
-    /// Pure Room → Row → Rack operations. Persistence is handled by <see cref="RoomLayoutService"/>.
-    /// </summary>
     public static class RoomLayoutLogic
     {
         public const int LegacyRackUSize = 42;
@@ -35,6 +32,8 @@ namespace NocPortal.Services
                     row.Racks ??= new List<RoomRack>();
                     if (string.IsNullOrEmpty(row.RoomId))
                         row.RoomId = room.Id;
+                    if (row.RacksPerRow <= 0)
+                        row.RacksPerRow = room.RacksPerRow;
                     foreach (var rack in row.Racks)
                     {
                         if (string.IsNullOrEmpty(rack.RowId))
@@ -85,7 +84,8 @@ namespace NocPortal.Services
             int rowCount,
             int defaultUSize,
             int racksPerRow,
-            bool confirmDestructive)
+            bool confirmDestructive,
+            Dictionary<string, int>? rowRacksOverride = null)
         {
             var room = doc.Rooms.FirstOrDefault(r => r.Id == roomId);
             if (room == null)
@@ -103,8 +103,9 @@ namespace NocPortal.Services
                 var dropped = orderedRows.Skip(rowCount).ToList();
                 var droppedRacks = dropped.Sum(r => r.Racks.Count);
                 warnings.Add(
-                    $"הפחתת השורות מ-{orderedRows.Count} ל-{rowCount} תמחק {dropped.Count} שורות " +
-                    $"ו-{droppedRacks} ארונות בסוף החדר. שורות קיימות יישמרו.");
+                    $"הפחתת השורות מ-{orderedRows.Count} ל-{rowCount} תמחק " +
+                    $"{dropped.Count} שורות ו-{droppedRacks} ארונות בסוף החדר. " +
+                    "שורות קיימות יישמרו.");
             }
 
             foreach (var row in orderedRows.Take(rowCount))
@@ -126,8 +127,9 @@ namespace NocPortal.Services
                 if (affected > 0)
                 {
                     warnings.Add(
-                        $"הקטנת גודל הארון מ-{room.DefaultUSize}U ל-{defaultUSize}U תעדכן {affected} ארונות " +
-                        "בגודל הסטנדרטי. ארונות שגודלם הוגדר בנפרד לא ישתנו.");
+                        $"הקטנת גודל הארון מ-{room.DefaultUSize}U ל-{defaultUSize}U " +
+                        $"תעדכן {affected} ארונות בגודל הסטנדרטי. " +
+                        "ארונות שגודלם הוגדר בנפרד לא ישתנו.");
                 }
             }
 
@@ -159,7 +161,19 @@ namespace NocPortal.Services
 
             var kept = orderedRows.Take(rowCount).ToList();
             foreach (var row in kept)
-                FitRowLength(row, racksPerRow, room.DefaultUSize);
+            {
+                // בדוק אם יש override לשורה זו
+                int targetCount = racksPerRow;
+                if (rowRacksOverride != null && 
+                    rowRacksOverride.TryGetValue(row.Id, out int overrideCount) &&
+                    overrideCount > 0 && overrideCount <= MaxRacksPerRow)
+                {
+                    targetCount = overrideCount;
+                }
+                FitRowLength(row, targetCount, room.DefaultUSize);
+                row.RacksPerRow = targetCount;  // ← שמור את המספר בשורה
+            }
+
 
             var nextIndex = kept.Count == 0 ? 1 : kept.Max(r => r.Index) + 1;
             while (kept.Count < rowCount)
@@ -172,12 +186,27 @@ namespace NocPortal.Services
             return Ok(room);
         }
 
-        public static RoomLayoutResult AddRackToRow(RoomLayoutDocument doc, string? rowId, int uSize)
+        // ✅ סטטית בלבד - רק לוגיקה
+        public static RoomLayoutResult Delete(RoomLayoutDocument doc, string? roomId)
+        {
+            var room = doc.Rooms.FirstOrDefault(r => r.Id == roomId);
+            if (room == null)
+                return Fail("החדר לא נמצא");
+
+            doc.Rooms.Remove(room);
+            return new RoomLayoutResult { Success = true };
+        }
+
+        // ❌ אין כאן DeleteRoom - הועברה ל-RoomLayoutService
+
+        public static RoomLayoutResult AddRackToRow(
+            RoomLayoutDocument doc, string? rowId, int uSize)
         {
             if (!AllowedUSizes.Contains(uSize))
                 return Fail("גודל ארון חייב להיות 42U, 48U או 52U");
 
-            var row = doc.Rooms.SelectMany(r => r.Rows).FirstOrDefault(r => r.Id == rowId);
+            var row = doc.Rooms.SelectMany(r => r.Rows)
+                .FirstOrDefault(r => r.Id == rowId);
             if (row == null)
                 return Fail("השורה לא נמצאה");
 
@@ -202,7 +231,8 @@ namespace NocPortal.Services
             return Ok(room);
         }
 
-        public static RoomLayoutResult UpdateRackUSize(RoomLayoutDocument doc, string? rackId, int uSize)
+        public static RoomLayoutResult UpdateRackUSize(
+            RoomLayoutDocument doc, string? rackId, int uSize)
         {
             if (!AllowedUSizes.Contains(uSize))
                 return Fail("גודל ארון חייב להיות 42U, 48U או 52U");
@@ -211,12 +241,9 @@ namespace NocPortal.Services
             RoomLayout? owner = null;
             foreach (var room in doc.Rooms)
             {
-                rack = room.Rows.SelectMany(r => r.Racks).FirstOrDefault(rk => rk.Id == rackId);
-                if (rack != null)
-                {
-                    owner = room;
-                    break;
-                }
+                rack = room.Rows.SelectMany(r => r.Racks)
+                    .FirstOrDefault(rk => rk.Id == rackId);
+                if (rack != null) { owner = room; break; }
             }
 
             if (rack == null || owner == null)
@@ -233,7 +260,8 @@ namespace NocPortal.Services
 
             foreach (var room in doc.Rooms)
             {
-                var rack = room.Rows.SelectMany(r => r.Racks).FirstOrDefault(rk => rk.Id == rackId);
+                var rack = room.Rows.SelectMany(r => r.Racks)
+                    .FirstOrDefault(rk => rk.Id == rackId);
                 if (rack != null)
                     return rack.USize;
             }
@@ -241,13 +269,17 @@ namespace NocPortal.Services
             return LegacyRackUSize;
         }
 
-        private static void FitRowLength(RoomRow row, int racksPerRow, int uSize)
+        // ✅ סטטית בלבד
+        public static void FitRowLength(RoomRow row, int racksPerRow, int uSize)
         {
             var ordered = row.Racks.OrderBy(r => r.PositionIndex).ToList();
             if (ordered.Count > racksPerRow)
                 ordered = ordered.Take(racksPerRow).ToList();
 
-            var next = ordered.Count == 0 ? 1 : ordered.Max(r => r.PositionIndex) + 1;
+            var next = ordered.Count == 0
+                ? 1
+                : ordered.Max(r => r.PositionIndex) + 1;
+
             while (ordered.Count < racksPerRow)
             {
                 ordered.Add(new RoomRack
@@ -264,13 +296,40 @@ namespace NocPortal.Services
             row.Racks = ordered;
         }
 
-        private static RoomRow CreateRow(RoomLayout room, int index, int racksPerRow, int uSize)
+        // ✅ סטטית בלבד - רק לוגיקה
+        public static RoomLayoutResult UpdateRowRacksPerRow(
+            RoomLayoutDocument doc, string? rowId, int racksPerRow)
+        {
+            if (racksPerRow <= 0 || racksPerRow > MaxRacksPerRow)
+                return Fail($"מספר ארונות בשורה חייב להיות בין 1 ל-{MaxRacksPerRow}");
+
+            RoomRow? row = null;
+            RoomLayout? owner = null;
+            foreach (var room in doc.Rooms)
+            {
+                row = room.Rows.FirstOrDefault(r => r.Id == rowId);
+                if (row != null) { owner = room; break; }
+            }
+
+            if (row == null || owner == null)
+                return Fail("השורה לא נמצאה");
+
+            FitRowLength(row, racksPerRow, owner.DefaultUSize);
+            row.RacksPerRow = racksPerRow;
+            return Ok(owner);
+        }
+
+        // ❌ אין כאן UpdateRowRacksPerRow(request) - הועברה ל-RoomLayoutService
+
+        private static RoomRow CreateRow(
+            RoomLayout room, int index, int racksPerRow, int uSize)
         {
             var row = new RoomRow
             {
                 Id = NewId(),
                 RoomId = room.Id,
-                Index = index
+                Index = index,
+                RacksPerRow = racksPerRow
             };
 
             for (var position = 1; position <= racksPerRow; position++)
@@ -332,6 +391,10 @@ namespace NocPortal.Services
             new() { Success = false, Error = error };
     }
 
+    // ─────────────────────────────────────────────────────────────
+    // RoomLayoutService - instance class
+    // כל מתודות ה-instance (עם _lock, Load, Save) כאן בלבד
+    // ─────────────────────────────────────────────────────────────
     public class RoomLayoutService
     {
         private readonly string _filePath;
@@ -400,7 +463,21 @@ namespace NocPortal.Services
                     request.RowCount,
                     request.DefaultUSize,
                     request.RacksPerRow,
-                    request.ConfirmDestructive);
+                    request.ConfirmDestructive,
+                    request.RowRacksOverride);
+                if (result.Success)
+                    Save(doc);
+                return result;
+            }
+        }
+
+        // ✅ כאן - ב-RoomLayoutService (instance class)
+        public RoomLayoutResult DeleteRoom(string? roomId)
+        {
+            lock (_lock)
+            {
+                var doc = Load();
+                var result = RoomLayoutLogic.Delete(doc, roomId);
                 if (result.Success)
                     Save(doc);
                 return result;
@@ -412,7 +489,8 @@ namespace NocPortal.Services
             lock (_lock)
             {
                 var doc = Load();
-                var result = RoomLayoutLogic.AddRackToRow(doc, request.RowId, request.USize);
+                var result = RoomLayoutLogic.AddRackToRow(
+                    doc, request.RowId, request.USize);
                 if (result.Success)
                     Save(doc);
                 return result;
@@ -424,7 +502,22 @@ namespace NocPortal.Services
             lock (_lock)
             {
                 var doc = Load();
-                var result = RoomLayoutLogic.UpdateRackUSize(doc, request.RackId, request.USize);
+                var result = RoomLayoutLogic.UpdateRackUSize(
+                    doc, request.RackId, request.USize);
+                if (result.Success)
+                    Save(doc);
+                return result;
+            }
+        }
+
+        // ✅ כאן - ב-RoomLayoutService (instance class)
+        public RoomLayoutResult UpdateRowRacksPerRow(UpdateRowRacksRequest request)
+        {
+            lock (_lock)
+            {
+                var doc = Load();
+                var result = RoomLayoutLogic.UpdateRowRacksPerRow(
+                    doc, request.RowId, request.RacksPerRow);
                 if (result.Success)
                     Save(doc);
                 return result;
@@ -450,5 +543,31 @@ namespace NocPortal.Services
             File.WriteAllText(tmp, json);
             File.Move(tmp, _filePath, overwrite: true);
         }
+
+        public RoomLayoutResult UpdateRoomImage(string? roomId, string? base64, string? mimeType)
+        {
+            lock (_lock)
+            {
+                var doc = Load();
+                var room = doc.Rooms.FirstOrDefault(r => r.Id == roomId);
+                if (room == null)
+                    return new RoomLayoutResult { Success = false, Error = "החדר לא נמצא" };
+
+                room.ImageBase64 = base64;
+                room.ImageMimeType = mimeType;
+                Save(doc);
+                return new RoomLayoutResult { Success = true, Room = room };
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Models
+    // ─────────────────────────────────────────────────────────────
+
+    public class UpdateRowRacksRequest
+    {
+        public string RowId { get; set; } = "";
+        public int RacksPerRow { get; set; }
     }
 }

@@ -14,6 +14,8 @@ public class ActivitiesController : Controller
     private readonly string _activityTasksFilePath = PortalPaths.UnderFiles(@"activity_tasks.txt");
     private readonly string _activityPermissionsFilePath = 
         PortalPaths.UnderFiles(@"activity_permissions.json");
+    private readonly string _phoneBookPath = 
+        PortalPaths.UnderFiles(@"phone_directory.csv");
     private readonly NocPortal.Services.EmailService _emailService;
 
     public ActivitiesController(NocPortal.Services.EmailService emailService)
@@ -60,6 +62,28 @@ public class ActivitiesController : Controller
         System.IO.File.WriteAllText(_activityPermissionsFilePath, json);
     }
 
+    [HttpGet]
+    public IActionResult GetCurrentUserInfo()
+    {
+        try
+        {
+            var username = HttpContext.User?.Identity?.Name ?? "";
+            
+            if (string.IsNullOrEmpty(username))
+                return Json(new { success = true, username = "", isAuthenticated = false });
+            
+            return Json(new { 
+                success         = true, 
+                username        = username,
+                isAuthenticated = true
+            });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
     // ─── GET: קבל הרשאות לפעילות ───
     [HttpGet]
     public IActionResult GetActivityPermissions(string activityId)
@@ -87,16 +111,83 @@ public class ActivitiesController : Controller
         {
             var username = HttpContext.User?.Identity?.Name ?? "";
             if (string.IsNullOrEmpty(username))
-                return Json(new { success = true, hasPermission = false });
+                return Json(new { 
+                    success = true, 
+                    hasPermission = false,
+                    canView = false
+                });
 
             var all = ReadPermissionsFromFile();
+            
+            var actPerms = all.Where(p => p.ActivityId == activityId).ToList();
+            
+            bool canView = !actPerms.Any() || actPerms.Any(p =>
+                string.Equals(p.Username, username,
+                    StringComparison.OrdinalIgnoreCase) &&
+                p.CanView);
+
             var hasPerm = all.Any(p =>
                 p.ActivityId == activityId &&
                 string.Equals(p.Username, username,
                     StringComparison.OrdinalIgnoreCase) &&
                 p.CanToggle);
 
-            return Json(new { success = true, hasPermission = hasPerm, username });
+            // ── בדוק אם המשתמש אחראי על משימה ──
+            bool isResponsibleInTask = false;
+            bool hasPartialPerm      = false;
+            
+            if (!hasPerm && System.IO.File.Exists(_activityTasksFilePath))
+            {
+                var allTasks = ReadActivityTasksFromFile();
+                
+                isResponsibleInTask = allTasks.Any(t =>
+                {
+                    try
+                    {
+                        var taskJson = JsonSerializer.Serialize(t);
+                        var taskObj  = JsonSerializer.Deserialize<JsonElement>(taskJson);
+                        
+                        if (!taskObj.TryGetProperty("activityId", out var aid))
+                            return false;
+                        if (aid.GetString() != activityId) return false;
+                        
+                        string resp = taskObj
+                            .TryGetProperty("responsiblePerson", out var rp)
+                            ? rp.GetString() ?? "" : "";
+                        
+                        string sec = taskObj
+                            .TryGetProperty("secondaryResponsible", out var sr)
+                            ? sr.GetString() ?? "" : "";
+                        
+                        bool matchResp = resp.Split('/')
+                            .Any(n => string.Equals(n.Trim(), username,
+                                StringComparison.OrdinalIgnoreCase));
+                        
+                        bool matchSec = sec.Split('/')
+                            .Any(n => string.Equals(n.Trim(), username,
+                                StringComparison.OrdinalIgnoreCase));
+                        
+                        return matchResp || matchSec;
+                    }
+                    catch { return false; }
+                });
+                
+                if (isResponsibleInTask)
+                {
+                    // הרשאת צפייה אוטומטית לאחראי
+                    canView      = true;
+                    hasPartialPerm = true;
+                }
+            }
+
+            return Json(new { 
+                success          = true, 
+                hasPermission    = hasPerm, 
+                canView          = canView,
+                hasPartialPermission = hasPartialPerm,
+                isResponsibleInTask  = isResponsibleInTask,
+                username 
+            });
         }
         catch (Exception ex)
         {
@@ -122,19 +213,15 @@ public class ActivitiesController : Controller
                 string.Equals(p.Username, request.Username,
                     StringComparison.OrdinalIgnoreCase));
 
-            // *** הוסף: קבע grantedBy לפי מי נתן את ההרשאה ***
-            // אם זה בא מ-grantManagerPermissionAuto - ה-caller שולח "מערכת"
             var grantedBy = HttpContext.User?.Identity?.Name ?? "admin";
             bool isAutoGrant = !string.IsNullOrEmpty(request.GrantedBy) && 
                             request.GrantedBy == "מערכת";
-            if (isAutoGrant) 
-            {
-                grantedBy = "מערכת";
-            }
+            if (isAutoGrant) grantedBy = "מערכת";
 
             if (existing != null)
             {
                 existing.CanToggle   = request.CanToggle;
+                existing.CanView     = request.CanView;
                 existing.GrantedBy   = grantedBy;
                 existing.GrantedAt   = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 existing.AutoGranted = isAutoGrant;
@@ -146,6 +233,7 @@ public class ActivitiesController : Controller
                     ActivityId   = request.ActivityId,
                     Username     = request.Username,
                     CanToggle    = request.CanToggle,
+                    CanView      = request.CanView,
                     GrantedBy    = grantedBy,
                     GrantedAt    = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                     AutoGranted  = isAutoGrant
@@ -189,46 +277,362 @@ public class ActivitiesController : Controller
         }
     }
 
+    private string NormalizeUsername(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return "";
+
+        value = value.Trim()
+            .Trim('"', '\uFEFF', '\u200B', '\u200E', '\u200F', '\u00A0');
+
+        if (value.Contains('\\'))
+            value = value.Split('\\').Last();
+
+        if (value.Contains('@'))
+            value = value.Split('@')[0];
+
+        return value.Trim()
+            .Trim('\uFEFF', '\u200B', '\u200E', '\u200F', '\u00A0')
+            .ToLowerInvariant();
+    }
+
+
+    // ─── קבל שם עברי לפי username מה-CSV ───────────────────────────
+    private string GetHebrewNameFromCsv(string username)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(username)) return username;
+
+            var normalizedUsername = NormalizeUsername(username);
+            
+            // הסר @ אם הועבר מייל שלם
+            if (normalizedUsername.Contains('@'))
+                normalizedUsername = normalizedUsername.Split('@')[0].Trim();
+
+            Console.WriteLine(
+                $"[GetHebrewNameFromCsv] looking for: '{normalizedUsername}'");
+
+            if (!System.IO.File.Exists(_phoneBookPath))
+            {
+                Console.WriteLine(
+                    $"[GetHebrewNameFromCsv] file not found: {_phoneBookPath}");
+                return username;
+            }
+
+            var lines = System.IO.File.ReadAllLines(
+                _phoneBookPath, System.Text.Encoding.UTF8);
+
+            // ── מצא את אינדקס עמודת יוזר מהכותרת ──
+            // row[0]: 'שם מלא,תפקיד,תחום,מחלקה,צוות,טלפון,שלוחה,מייל,מזהה עובד,אגף,יוזר'
+            int userColIndex  = 10; // ברירת מחדל - עמודה 11 (index 10)
+            int nameColIndex  = 0;  // שם מלא תמיד בעמודה 0
+
+            if (lines.Length > 0)
+            {
+                var headers = SplitCsvLineForPhoneBook(lines[0]);
+                for (int h = 0; h < headers.Length; h++)
+                {
+                    string header = headers[h]?.Trim() ?? "";
+                    if (string.Equals(header, "יוזר", 
+                            StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(header, "username", 
+                            StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(header, "user", 
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        userColIndex = h;
+                        Console.WriteLine(
+                            $"[GetHebrewNameFromCsv] " +
+                            $"found 'יוזר' column at index {h}");
+                    }
+                }
+            }
+
+            for (int i = 1; i < lines.Length; i++)
+            {
+                var line = lines[i].Trim();
+                Console.WriteLine(
+                    $"[GetHebrewNameFromCsv] line: {line}");
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                var cols = SplitCsvLineForPhoneBook(lines[i]);
+                if (cols.Length <= userColIndex) continue;
+
+                var fullName = cols[nameColIndex]?.Trim() ?? "";
+            
+                if (string.IsNullOrWhiteSpace(fullName)) continue;
+
+                // ── השווה לפי עמודת יוזר ──
+                var userColValue = cols[userColIndex]?.Trim() ?? "";
+
+                if (NormalizeUsername(userColValue) == normalizedUsername)
+                {
+                    Console.WriteLine(
+                        $"[GetHebrewNameFromCsv] MATCH: {username} -> {fullName}");
+
+                    return fullName;
+                }
+
+                if (string.Equals(userColValue, normalizedUsername,
+                        StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(userColValue, username,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine(
+                        $"[GetHebrewNameFromCsv] " +
+                        $"'{username}' → '{fullName}' " +
+                        $"(matched by יוזר='{userColValue}')");
+                    return fullName;
+                }
+
+                // ── fallback: חלץ מהמייל ──
+                var email = cols.Length > 7 ? cols[7]?.Trim() ?? "" : "";
+                if (!string.IsNullOrWhiteSpace(email))
+                {
+                    var atIndex = email.IndexOf('@');
+                    if (atIndex > 0)
+                    {
+                        var emailUsername = email[..atIndex]
+                            .Trim()
+                            .ToLowerInvariant();
+
+                        if (string.Equals(emailUsername, normalizedUsername,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.WriteLine(
+                                $"[GetHebrewNameFromCsv] " +
+                                $"'{username}' → '{fullName}' " +
+                                $"(matched by email='{email}')");
+                            return fullName;
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine(
+                $"[GetHebrewNameFromCsv] no match for '{username}'");
+            return username;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(
+                $"[GetHebrewNameFromCsv] error: {ex.Message}");
+            return username;
+        }
+    }
+
+    private string[] SplitCsvLineForPhoneBook(string line)
+    {
+        var result = new List<string>();
+
+        if (string.IsNullOrEmpty(line))
+            return new[] { "" };
+
+        var current = new System.Text.StringBuilder();
+
+        bool inQuotes = false;
+        bool atFieldStart = true;
+
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+
+            // פסיק מחוץ למרכאות מסיים עמודה
+            if (c == ',' && !inQuotes)
+            {
+                result.Add(current.ToString().Trim());
+                current.Clear();
+
+                atFieldStart = true;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                // מרכאות פותחות שדה מצוטט
+                // רק אם הן מופיעות בתחילת השדה
+                if (!inQuotes && atFieldStart)
+                {
+                    inQuotes = true;
+                    atFieldStart = false;
+                    continue;
+                }
+
+                if (inQuotes)
+                {
+                    // מרכאות כפולות בתוך שדה מצוטט
+                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                        continue;
+                    }
+
+                    // סיום שדה מצוטט
+                    if (i + 1 == line.Length || line[i + 1] == ',')
+                    {
+                        inQuotes = false;
+                        continue;
+                    }
+                }
+
+                // מרכאות בתוך טקסט רגיל
+                // למשל: שו"ב
+                current.Append(c);
+                atFieldStart = false;
+                continue;
+            }
+
+            current.Append(c);
+
+            if (!char.IsWhiteSpace(c))
+                atFieldStart = false;
+        }
+
+        // הוספת העמודה האחרונה
+        result.Add(current.ToString().Trim());
+
+        return result.ToArray();
+    }
+
     // Get all activities
     [HttpGet]
-    public IActionResult GetActivities(bool includeArchived = false)
+    public async Task<IActionResult> GetActivities(bool includeArchived = false)
     {
         try
         {
             if (!System.IO.File.Exists(_activitiesFilePath))
-            {
                 return Json(new List<object>());
-            }
 
             var activities = ReadActivitiesFromFile();
+            var username = HttpContext.User?.Identity?.Name ?? "";
+            bool isAuthenticated = !string.IsNullOrEmpty(username);
+
+            // ── קבל הרשאות ──
+            var allPerms = ReadPermissionsFromFile();
             
-            // Filter and sort
-            var filteredActivities = activities;
-            
-            // Filter archived only if not requested
+            // ── קבל את כל המשימות פעם אחת (לא בלולאה) ──
+            var allTasks = System.IO.File.Exists(_activityTasksFilePath)
+                ? ReadActivityTasksFromFile()
+                : new List<object>();
+
+            string hebrewName = isAuthenticated
+                ? GetHebrewNameFromCsv(username)
+                : "";
+
+            // ── סנן לפי הרשאות צפייה ──
+            var filteredByView = activities.Where(a =>
+            {
+                var json = JsonSerializer.Serialize(a);
+                var obj  = JsonSerializer.Deserialize<JsonElement>(json);
+                if (!obj.TryGetProperty("id", out var idProp)) return true;
+                var actId = idProp.GetString();
+
+                // Admin/NOC תמיד רואים
+                var userClaims = HttpContext.User?.Claims;
+                var userRole = userClaims?
+                    .FirstOrDefault(c => c.Type == 
+                        System.Security.Claims.ClaimTypes.Role)
+                    ?.Value ?? "";
+                
+                if (userRole == "Admin" || userRole == "NOC") return true;
+
+                // אם אין משתמש מחובר
+                if (!isAuthenticated) 
+                {
+                    // בדוק אם יש הרשאות מוגדרות - אם אין, כולם רואים
+                    var actPermsGuest = allPerms
+                        .Where(p => p.ActivityId == actId)
+                        .ToList();
+                    return !actPermsGuest.Any();
+                }
+
+                // ── בדוק הרשאות מפורשות ──
+                var actPerms = allPerms
+                    .Where(p => p.ActivityId == actId)
+                    .ToList();
+                
+                // ── בדוק אם המשתמש רשום כאחראי במשימה ──
+                bool isResponsibleInTask = allTasks.Any(t =>
+                {
+                    try
+                    {
+                        var taskJson = JsonSerializer.Serialize(t);
+                        var taskObj  = JsonSerializer.Deserialize<JsonElement>(taskJson);
+                        
+                        if (!taskObj.TryGetProperty("activityId", out var taskActId))
+                            return false;
+                        if (taskActId.GetString() != actId) return false;
+                        
+                        string responsible = taskObj
+                            .TryGetProperty("responsiblePerson", out var rp)
+                            ? rp.GetString() ?? "" : "";
+                        
+                        string secondary = taskObj
+                            .TryGetProperty("secondaryResponsible", out var sr)
+                            ? sr.GetString() ?? "" : "";
+                        
+                        // בדוק כל שם (תמיכה בפורמט "שם1 / שם2")
+                        bool matchResp = responsible
+                            .Split('/')
+                            .Any(n => 
+                                string.Equals(n.Trim(), username,   StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(n.Trim(), hebrewName, StringComparison.OrdinalIgnoreCase)
+                            );
+
+                        bool matchSec = secondary
+                            .Split('/')
+                            .Any(n => 
+                                string.Equals(n.Trim(), username,   StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(n.Trim(), hebrewName, StringComparison.OrdinalIgnoreCase)
+                            );
+                        
+                        return matchResp || matchSec;
+                    }
+                    catch { return false; }
+                });
+
+                // אם אין הרשאות מוגדרות - כולם רואים
+                if (!actPerms.Any()) return true;
+                
+                // ── אם המשתמש הוא אחראי במשימה - יש לו הרשאת צפייה ──
+                if (isResponsibleInTask) return true;
+                
+                // בדוק הרשאה מפורשת
+                return actPerms.Any(p =>
+                    string.Equals(p.Username, username,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    p.CanView);
+                    
+            }).ToList();
+
+            // Filter archived
             if (!includeArchived)
             {
-                filteredActivities = filteredActivities
-                    .Where(a => 
+                filteredByView = filteredByView
+                    .Where(a =>
                     {
                         var json = JsonSerializer.Serialize(a);
-                        var obj = JsonSerializer.Deserialize<JsonElement>(json);
-                        return !obj.TryGetProperty("archived", out var archived) || !archived.GetBoolean();
+                        var obj  = JsonSerializer.Deserialize<JsonElement>(json);
+                        return !obj.TryGetProperty("archived", out var archived) 
+                            || !archived.GetBoolean();
                     })
                     .ToList();
             }
-            
+
             // Sort by order
-            filteredActivities = filteredActivities
-                .OrderBy(a => 
+            filteredByView = filteredByView
+                .OrderBy(a =>
                 {
                     var json = JsonSerializer.Serialize(a);
-                    var obj = JsonSerializer.Deserialize<JsonElement>(json);
-                    return obj.TryGetProperty("order", out var order) ? order.GetInt32() : 999999;
+                    var obj  = JsonSerializer.Deserialize<JsonElement>(json);
+                    return obj.TryGetProperty("order", out var order) 
+                        ? order.GetInt32() : 999999;
                 })
                 .ToList();
-            
-            return Json(filteredActivities);
+
+            return Json(filteredByView);
         }
         catch (Exception ex)
         {
@@ -520,7 +924,7 @@ public class ActivitiesController : Controller
                 {
                     action    = "created",
                     timestamp = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
-                    userName  = "מערכת",
+                    userName  = request.ExecutorName ?? "מערכת",
                     changes   = new Dictionary<string, object>(),
                     note      = ""
                 }
@@ -561,6 +965,7 @@ public class ActivitiesController : Controller
                 dependency        = request.Dependency        ?? "",
                 disruptionDuration = request.DisruptionDuration ?? "",
                 impact            = request.Impact            ?? "",
+                team = request.Team ?? "", 
                 history              = initialHistory
             };
 
@@ -757,7 +1162,7 @@ public class ActivitiesController : Controller
                         {
                             action    = action,
                             timestamp = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
-                            userName  = request.NoteUserName ?? request.CompletedByEmployee ?? "מערכת",
+                            userName  = request.NoteUserName ?? request.CompletedByEmployee ?? request.ExecutorName ?? "מערכת",
                             changes   = changes,
                             note      = request.NoteText ?? ""
                         };
@@ -801,7 +1206,9 @@ public class ActivitiesController : Controller
                         dependency        = request.Dependency        ?? (obj.TryGetProperty("dependency",        out var dep) ? dep.GetString() : ""),
                         disruptionDuration = request.DisruptionDuration ?? (obj.TryGetProperty("disruptionDuration", out var dd) ? dd.GetString() : ""),
                         impact            = request.Impact            ?? (obj.TryGetProperty("impact",            out var imp) ? imp.GetString() : ""),
-                        history      = existingHistory
+                        history      = existingHistory,
+                        team = request.Team ?? (obj.TryGetProperty("team", out var teamProp) 
+                            ? teamProp.GetString() : ""), 
                     };
 
                     allTasks[i] = updatedTask;
@@ -851,6 +1258,47 @@ public class ActivitiesController : Controller
             }
 
             return Json(new { success = true, history = history });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    [HttpPut]
+    public IActionResult SetActivityFlexMode([FromBody] ActivityFlexModeRequest request)
+    {
+        if (!IsUserAuthenticated()) return RequireAuth();
+        try
+        {
+            var activities = ReadActivitiesFromFile();
+            
+            for (int i = 0; i < activities.Count; i++)
+            {
+                var json = JsonSerializer.Serialize(activities[i]);
+                var obj  = JsonSerializer.Deserialize<JsonElement>(json);
+                
+                if (obj.GetProperty("id").GetString() == request.ActivityId)
+                {
+                    var updated = new
+                    {
+                        id              = obj.GetProperty("id").GetString(),
+                        name            = obj.GetProperty("name").GetString(),
+                        description     = obj.TryGetProperty("description",     out var d)  ? d.GetString()  : "",
+                        activityDate    = obj.GetProperty("activityDate").GetString(),
+                        activityManager = obj.TryGetProperty("activityManager", out var am) ? am.GetString() : "",
+                        createdAt       = obj.TryGetProperty("createdAt",       out var cr) ? cr.GetString() : DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        archived        = obj.TryGetProperty("archived",        out var ar) && ar.GetBoolean(),
+                        order           = obj.TryGetProperty("order",           out var or) ? or.GetInt32()  : 999999,
+                        flexMode        = request.FlexMode   // ← שדה חדש
+                    };
+                    
+                    activities[i] = updated;
+                    WriteActivitiesToFile(activities);
+                    return Json(new { success = true });
+                }
+            }
+            return Json(new { success = false, error = "פעילות לא נמצאה" });
         }
         catch (Exception ex)
         {
@@ -1028,10 +1476,10 @@ public class ActivitiesController : Controller
                     {
                         action    = isCompleted ? "uncompleted" : "completed",
                         timestamp = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
-                        userName  = request.CompletedByEmployee ?? "מערכת",
+                                                userName  = request.CompletedByEmployee ?? request.ExecutorName ?? "מערכת",
                         changes   = new Dictionary<string, object>(),
                         note      = isCompleted
-                                        ? "ביצוע בוטל"
+                                        ? $"ביצוע בוטל על ידי: {request.ExecutorName}"
                                         : $"בוצע על ידי: {request.CompletedByEmployee ?? "לא ידוע"}"
                     };
 
@@ -1073,6 +1521,7 @@ public class ActivitiesController : Controller
                         dependency        = obj.TryGetProperty("dependency",         out var dep) ? dep.GetString() : "",
                         disruptionDuration = obj.TryGetProperty("disruptionDuration", out var dd)  ? dd.GetString()  : "",
                         impact            = obj.TryGetProperty("impact",             out var imp) ? imp.GetString() : "",
+                        team = obj.TryGetProperty("team", out var teamTog) ? teamTog.GetString() : "",
                         history              = toggleHistory   // ← חדש
                     };
 
@@ -1303,7 +1752,7 @@ public class ActivitiesController : Controller
                     {
                         action    = "skipped",
                         timestamp = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
-                        userName  = request.SkipUserName ?? "מערכת",
+                                                userName  = request.SkipUserName ?? "מערכת",
                         changes   = new Dictionary<string, object>(),
                         note      = request.SkipReason ?? ""
                     });
@@ -1338,6 +1787,7 @@ public class ActivitiesController : Controller
                         dependency        = obj.TryGetProperty("dependency",         out var dep) ? dep.GetString() : "",
                         disruptionDuration = obj.TryGetProperty("disruptionDuration", out var dd)  ? dd.GetString()  : "",
                         impact            = obj.TryGetProperty("impact",             out var imp) ? imp.GetString() : "",
+                        team = obj.TryGetProperty("team", out var teamTog) ? teamTog.GetString() : "",
                         history              = skipHistory   // ← חדש
                     };
                     allTasks[i] = updatedTask;
@@ -1494,6 +1944,7 @@ public class ActivitiesController : Controller
                             dependency        = obj.TryGetProperty("dependency",         out var dep) ? dep.GetString() : "",
                             disruptionDuration = obj.TryGetProperty("disruptionDuration", out var dd)  ? dd.GetString()  : "",
                             impact            = obj.TryGetProperty("impact",             out var imp) ? imp.GetString() : "",
+                            team = obj.TryGetProperty("team", out var teamTog) ? teamTog.GetString() : "",
                             alertsToCheck        = obj.TryGetProperty("alertsToCheck",    out var atcOrd) ? atcOrd.GetString() : "",
                             order = orderItem.Order
                         };
@@ -1559,9 +2010,60 @@ public class ActivitiesController : Controller
                 var worksheet = helper.GetWorksheet(1);
 
                 // ── קריאת שם הפעילות מתא D1 ──────────────────────────────────
-                string activityNameFromExcel = 
-                    worksheet.Cells[1, 4].Value?.ToString();
-                if (!string.IsNullOrEmpty(activityNameFromExcel) && activityNameFromExcel.Length > 8)
+                // ── קריאת שם הפעילות: קודם C1-I1, אחר כך כל השורה הראשונה ──
+                string activityNameFromExcel = null;
+
+                // שלב 1: חפש ב-C1 עד I1 (עמודות 3-9)
+                for (int col = 3; col <= 9; col++)
+                {
+                    string cellVal = worksheet.Cells[1, col].Value?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(cellVal) && cellVal.Length > 2)
+                    {
+                        // וודא שזה לא תווית כמו "מנהל" / "תאריך" וכד'
+                        bool isLabel =
+                            cellVal.IndexOf("מנהל",    StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cellVal.IndexOf("תאריך",   StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cellVal.IndexOf("manager", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cellVal.IndexOf("date",    StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (!isLabel)
+                        {
+                            activityNameFromExcel = cellVal;
+                            System.Diagnostics.Debug.WriteLine(
+                                $"Activity name found at column {col}: {activityNameFromExcel}");
+                            break;
+                        }
+                    }
+                }
+
+                // שלב 2: אם לא נמצא ב-C1-I1, חפש בכל השורה הראשונה
+                if (string.IsNullOrEmpty(activityNameFromExcel))
+                {
+                    for (int col = 1; col <= 20; col++)
+                    {
+                        string cellVal = worksheet.Cells[1, col].Value?.ToString()?.Trim();
+                        if (!string.IsNullOrEmpty(cellVal) && cellVal.Length > 3)
+                        {
+                            bool isLabel =
+                                cellVal.IndexOf("מנהל",    StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cellVal.IndexOf("תאריך",   StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cellVal.IndexOf("manager", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cellVal.IndexOf("date",    StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cellVal.IndexOf("שם",      StringComparison.OrdinalIgnoreCase) >= 0;
+
+                            if (!isLabel)
+                            {
+                                activityNameFromExcel = cellVal;
+                                System.Diagnostics.Debug.WriteLine(
+                                    $"Activity name found (full row scan) at column {col}: {activityNameFromExcel}");
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // שלב 3: השתמש בשם שנמצא
+                if (!string.IsNullOrEmpty(activityNameFromExcel))
                     importedActivityName = activityNameFromExcel;
 
                 for (int searchRow = 1; searchRow <= 3; searchRow++)
@@ -1569,15 +2071,40 @@ public class ActivitiesController : Controller
                     for (int searchCol = 1; searchCol <= 10; searchCol++)
                     {
                         string cellVal = worksheet.Cells[searchRow, searchCol]
-                                                .Value?.ToString()?.Trim() ?? "";
+                                                        .Value?.ToString()?.Trim() ?? "";
+                        if (string.IsNullOrEmpty(cellVal)) continue;
 
-                        // בדוק אם התא מכיל מילת "מנהל" - הערך בתא הבא
-                        if (cellVal.IndexOf("מנהל", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            cellVal.IndexOf("manager", StringComparison.OrdinalIgnoreCase) >= 0)
+                        // ── פורמט 1: "מנהל פעילות: XX" או "מנהל: XX" בתא אחד ──
+                        if (cellVal.Contains(":"))
                         {
-                            // נסה לקרוא מהתא הסמוך (ימין או שמאל)
+                            var parts = cellVal.Split(':', 2);
+                            string label = parts[0].Trim();
+                            string value = parts[1].Trim();
+
+                            bool labelMatch =
+                                label.IndexOf("מנהל", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                label.IndexOf("manager", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                            if (labelMatch && !string.IsNullOrEmpty(value))
+                            {
+                                activityManagerFromHeader = value;
+                                break;
+                            }
+                        }
+
+                        // ── פורמט 2: תא נפרד עם "מנהל" + תא סמוך עם הערך ──
+                        bool isTitleCell =
+                            cellVal.IndexOf("מנהל", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cellVal.IndexOf("manager", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        // וודא שהתא הוא תווית בלבד (לא ערך)
+                        // אם יש ":" בתא - כבר טופל למעלה, אם אין ":" - זו תווית
+                        if (isTitleCell && !cellVal.Contains(":"))
+                        {
+                            // נסה תא ימין
                             string nextVal = worksheet.Cells[searchRow, searchCol + 1]
                                                     .Value?.ToString()?.Trim() ?? "";
+                            // נסה תא שמאל
                             string prevVal = searchCol > 1
                                 ? worksheet.Cells[searchRow, searchCol - 1]
                                             .Value?.ToString()?.Trim() ?? ""
@@ -1591,19 +2118,6 @@ public class ActivitiesController : Controller
                             else if (!string.IsNullOrEmpty(prevVal))
                             {
                                 activityManagerFromHeader = prevVal;
-                                break;
-                            }
-                        }
-
-                        // או - אם התא עצמו מכיל "מנהל: שם" בפורמט
-                        if (cellVal.Contains(":"))
-                        {
-                            var parts = cellVal.Split(':', 2);
-                            if (parts[0].IndexOf("מנהל", 
-                                    StringComparison.OrdinalIgnoreCase) >= 0 &&
-                                !string.IsNullOrEmpty(parts[1].Trim()))
-                            {
-                                activityManagerFromHeader = parts[1].Trim();
                                 break;
                             }
                         }
@@ -1785,77 +2299,14 @@ public class ActivitiesController : Controller
                     else if (header.IndexOf("השפעה",   StringComparison.OrdinalIgnoreCase) >= 0)
                         fieldName = "impact";
                     else if (header.IndexOf("impact",  StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "impact";
+                        fieldName = "impact";                        
+                    else if (header.IndexOf("צוות", StringComparison.OrdinalIgnoreCase) >= 0)
+                        fieldName = "team";
+                    else if (header.IndexOf("team", StringComparison.OrdinalIgnoreCase) >= 0)
+                        fieldName = "team";
+                    else if (header.IndexOf("קבוצה", StringComparison.OrdinalIgnoreCase) >= 0)
+                        fieldName = "team";
                     // שמור רק את ההתאמה הראשונה לכל שדה
-                    if (fieldName != null && !columnMap.ContainsKey(fieldName))
-                    {
-                        columnMap[fieldName] = col;
-                    }
-                }
-
-                System.Diagnostics.Debug.WriteLine(
-                    $"Column map: {string.Join(", ", columnMap.Select(kv => $"{kv.Key}={kv.Value}"))}");
-
-                // סרוק את שורת הכותרות ובנה את המיפוי
-                // סרוק את שורת הכותרות ובנה את המיפוי
-                // הסדר חשוב: "אחראי משנה" חייב להיבדק לפני "אחראי"
-                for (int col = 1; col <= 20; col++)
-                {
-                    string header = worksheet.Cells[headerRow, col]
-                                            .Value?.ToString()?.Trim() ?? "";
-                    if (string.IsNullOrEmpty(header)) continue;
-
-                    string fieldName = null;
-
-                    if (header.IndexOf("אחראי משנה", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "secondaryResponsible";
-                    else if (header.IndexOf("secondary",   StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "secondaryResponsible";
-                    else if (header.IndexOf("אחראי", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "responsible";
-                    else if (header.IndexOf("אחריות", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "responsible";
-                    else if (header.IndexOf("responsible", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "responsible";
-                    else if (header.IndexOf("responsible", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "responsible";
-                    else if (header.IndexOf("כותרת",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "title";
-                    else if (header.IndexOf("משימה",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "title";
-                    else if (header.IndexOf("title",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "title";
-                    else if (header.IndexOf("task",        StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "title";
-                    else if (header.IndexOf("תאריך",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "date";
-                    else if (header.IndexOf("date",        StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "date";
-                    else if (header.IndexOf("שעה",         StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "time";
-                    else if (header.IndexOf("time",        StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "time";
-                    else if (header.IndexOf("יום",         StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "day";
-                    else if (header.IndexOf("day",         StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "day";
-                    else if (header.IndexOf("סטטוס",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "status";
-                    else if (header.IndexOf("status",      StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "status";
-                    else if (header.IndexOf("הערות",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "notes";
-                    else if (header.IndexOf("notes",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "notes";
-                    else if (header.IndexOf("עדיפות",      StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "priority";
-                    else if (header.IndexOf("priority",    StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "priority";
-                    else if (header.IndexOf("תיאור",       StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "description";
-                    else if (header.IndexOf("description", StringComparison.OrdinalIgnoreCase) >= 0)
-                        fieldName = "description";
-
                     if (fieldName != null && !columnMap.ContainsKey(fieldName))
                     {
                         columnMap[fieldName] = col;
@@ -1898,7 +2349,7 @@ public class ActivitiesController : Controller
                 // ── קריאת משימות מהאקסל ──────────────────────────────────────
                 var allTasks  = ReadActivityTasksFromFile();
                 var usedRange = worksheet.UsedRange;
-                int rowCount  = usedRange.Rows.Count;
+                int rowCount  = usedRange.Rows.Count + 5;
                 int taskOrder = 1;
                 string lastKnownDate = "";   // זוכר את התאריך האחרון שנראה
                 string lastKnownDay  = "";   // זוכר את היום האחרון שנראה
@@ -1981,7 +2432,7 @@ public class ActivitiesController : Controller
                     // ── קריאת ערכי עמודות לפי המיפוי הדינמי ─────────────────
                     string day, date, time, title, responsible, 
                         secondaryResponsible, status, notes, 
-                        priorityText, description,activityManagerName,alertsToCheck,emailTo,emailCc,emailSubject,emailBody,systemName,environment,dependency,disruptionDuration,impact;
+                        priorityText, description,activityManagerName,alertsToCheck,emailTo,emailCc,emailSubject,emailBody,systemName,environment,dependency,disruptionDuration,impact,team;
 
                     if (columnMap.Count > 0)
                     {
@@ -2006,6 +2457,7 @@ public class ActivitiesController : Controller
                         int colEmailCc      = columnMap.ContainsKey("emailCc")      ? columnMap["emailCc"]      : 0;
                         int colEmailSubject = columnMap.ContainsKey("emailSubject") ? columnMap["emailSubject"] : 0;
                         int colEmailBody    = columnMap.ContainsKey("emailBody")    ? columnMap["emailBody"]    : 0;
+                        int colTeam = columnMap.ContainsKey("team") ? columnMap["team"] : 0;
 
                         systemName         = colSystem   > 0 ? worksheet.Cells[row, colSystem  ].Value?.ToString()?.Trim() ?? "" : "";
                         environment        = colEnv      > 0 ? worksheet.Cells[row, colEnv     ].Value?.ToString()?.Trim() ?? "" : "";
@@ -2033,6 +2485,9 @@ public class ActivitiesController : Controller
                         emailCc      = colEmailCc      > 0 ? worksheet.Cells[row, colEmailCc     ].Value?.ToString()?.Trim() ?? "" : "";
                         emailSubject = colEmailSubject > 0 ? worksheet.Cells[row, colEmailSubject].Value?.ToString()?.Trim() ?? "" : "";
                         emailBody    = colEmailBody    > 0 ? worksheet.Cells[row, colEmailBody   ].Value?.ToString()?.Trim() ?? "" : "";
+                        team = colTeam > 0 
+                            ? worksheet.Cells[row, colTeam].Value?.ToString()?.Trim() ?? "" 
+                            : "";
                     }
                     else
                     {
@@ -2058,6 +2513,7 @@ public class ActivitiesController : Controller
                         dependency        = "";
                         disruptionDuration = "";
                         impact            = "";
+                        team = "";
                     }
 
                     // אם אין כותרת - דלג על השורה
@@ -2251,6 +2707,7 @@ public class ActivitiesController : Controller
                         dependency        = dependency,
                         disruptionDuration = disruptionDuration,
                         impact            = impact,
+                        team = team,
                         order            = taskOrder++
                     };
 
@@ -2637,6 +3094,7 @@ public class ActivitiesController : Controller
                         fieldName = "alertsToCheck";
                     else if (header.IndexOf("alert",         StringComparison.OrdinalIgnoreCase) >= 0)
                         fieldName = "alertsToCheck";
+                        
 
                     if (fieldName != null && !columnMap.ContainsKey(fieldName))
                     {
@@ -3379,6 +3837,7 @@ public class ActivitiesController : Controller
                     dependency        = obj.TryGetProperty("dependency",         out var dep) ? dep.GetString() : "",
                     disruptionDuration = obj.TryGetProperty("disruptionDuration", out var dd)  ? dd.GetString()  : "",
                     impact            = obj.TryGetProperty("impact",             out var imp) ? imp.GetString() : "",
+                    team = obj.TryGetProperty("team", out var teamTog) ? teamTog.GetString() : "",
                     hasAlarm         = false
                 };
 
@@ -3446,6 +3905,9 @@ public class ActivityTaskRequest
     public string EmailBody { get; set; }        // גוף המייל
     public bool EmailSent { get; set; }          // האם נשלח מייל
     public string EmailSentAt { get; set; }      // מתי נשלח
+    public string ExecutorName { get; set; }
+    public string Team { get; set; }
+
 }
 
 public class ActivityTaskUpdateRequest
@@ -3481,6 +3943,8 @@ public class ActivityTaskUpdateRequest
     public string EmailBody { get; set; }
     // *** חדש ***
     public string AlertsToCheck { get; set; }          // התראות לבדיקה
+    public string Team { get; set; }
+
 }
 
 public class ToggleTaskRequest
@@ -3538,6 +4002,7 @@ public class ActivityPermission
     public string ActivityId { get; set; }
     public string Username { get; set; }
     public bool CanToggle { get; set; }
+    public bool CanView { get; set; } = true;
     public string GrantedBy { get; set; }
     public string GrantedAt { get; set; }
     public bool   AutoGranted { get; set; } 
@@ -3548,6 +4013,7 @@ public class ActivityPermissionRequest
     public string ActivityId { get; set; }
     public string Username { get; set; }
     public bool CanToggle { get; set; }
+    public bool CanView { get; set; } = true; 
     public string GrantedBy  { get; set; } 
 }
 
@@ -3555,4 +4021,10 @@ public class SendTaskEmailRequest
 {
     public string TaskId      { get; set; }
     public string CompletedBy { get; set; }
+}
+
+public class ActivityFlexModeRequest
+{
+    public string ActivityId  { get; set; }
+    public bool   FlexMode    { get; set; }  // true = ניתן לסמן לפני הזמן
 }

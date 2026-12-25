@@ -1891,14 +1891,35 @@ class MessagesManager {
             toAddresses.map(e => e.toLowerCase())
         );
 
-        const addEmailToList = (emailList, email, skipIfExists = true) => {
+        const addEmailToList = async (emailList, email, skipIfExists = true) => {
             if (!email) return;
-            const emailParts = email.split(';');
+            var splitBy = ";";
+            if(!email.includes(splitBy)){
+                splitBy = ",";
+            }
+            const emailParts = email.split(splitBy);
+            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
             for (let part of emailParts) {
                 part = part.trim();
+
                 if (!part) continue;
+
+                if (!emailRegex.test(part)) {
+                    const resolvedEmail = await this.getEmailByNameWithFallback(part);
+
+                    if (!resolvedEmail || !emailRegex.test(resolvedEmail)) {
+                        console.warn(`Could not resolve email for: ${part}`);
+                        continue;
+                    }
+
+                    part = resolvedEmail;
+                }
+
                 const emailLower = part.toLowerCase();
+
                 if (skipIfExists && addedEmails.has(emailLower)) continue;
+
                 emailList.push(part);
                 addedEmails.add(emailLower);
             }
@@ -1927,7 +1948,11 @@ class MessagesManager {
 
         const addToCC = (email) => {
             if (!email) return;
-            const emailParts = email.split(';');
+            var splitBy = ";";
+            if(!email.includes(splitBy)){
+                splitBy = ",";
+            }
+            const emailParts = email.split(splitBy);
             for (let part of emailParts) {
                 part = part.trim();
                 if (!part) continue;
@@ -20365,7 +20390,8 @@ ${data.base64Data}`;
             const response = await fetch('/Messages/SavePermanentAccessList', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ sorted })
+                // ← תיקון: עטוף במבנה { sorted: [...] } שתואם ל-C#
+                body: JSON.stringify({ persons: sorted })
             });
 
             return await response.json();

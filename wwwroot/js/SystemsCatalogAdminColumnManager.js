@@ -155,6 +155,8 @@ class SystemsCatalogAdminColumnManager {
                     <option value="number">מספר</option>
                     <option value="date">תאריך</option>
                     <option value="textarea">טקסט ארוך</option>
+                    <option value="people">אנשים (ספר טלפונים)</option>
+                    <option value="multipeople">אנשים מרובים (ספר טלפונים)</option>
                 </select>
                 
                 <label class="sc-admin-col-checkbox-label">
@@ -712,8 +714,11 @@ class SystemsCatalogAdminColumnManager {
                         <option value="number"    ${col.fieldType === 'number'             ? 'selected':''}>מספר</option>
                         <option value="date"      ${col.fieldType === 'date'               ? 'selected':''}>תאריך</option>
                         <option value="textarea"  ${col.fieldType === 'textarea'           ? 'selected':''}>טקסט ארוך</option>
+                        <option value="people"       ${col.fieldType === 'people'       ? 'selected':''}>אנשים (ספר טלפונים)</option>
+                        <option value="multipeople"  ${col.fieldType === 'multipeople'  ? 'selected':''}>אנשים מרובים</option>
                     </select>
-                    ${col.fieldType === 'select' && col.allowedValues?.length > 0
+                    ${(col.fieldType === 'select' || col.fieldType === 'multiselect') 
+                        && col.allowedValues?.length > 0
                         ? `<button class="sc-admin-col-values-btn"
                                     data-key="${col.key}"
                                     title="ערוך ערכי רשימה (${col.allowedValues.length} ערכים)"
@@ -722,7 +727,7 @@ class SystemsCatalogAdminColumnManager {
                                 <i class="fas fa-list"></i>
                                 <span style="font-size:0.65rem">${col.allowedValues.length}</span>
                             </button>`
-                        : col.fieldType === 'select'
+                        : (col.fieldType === 'select' || col.fieldType === 'multiselect')
                             ? `<button class="sc-admin-col-values-btn sc-admin-col-values-btn-empty"
                                         data-key="${col.key}"
                                         title="הוסף ערכי רשימה"
@@ -730,7 +735,13 @@ class SystemsCatalogAdminColumnManager {
                                                 window._adminColMgr._editAllowedValues('${col.key}')">
                                     <i class="fas fa-plus"></i>
                                 </button>`
-                            : ''
+                            : (col.fieldType === 'people' || col.fieldType === 'multipeople')
+                                ? `<span class="sc-admin-col-people-badge"
+                                        title="רשימה דינמית מספר הטלפונים - אין צורך להגדיר ערכים">
+                                        <i class="fas fa-users" style="font-size:0.6rem"></i>
+                                        <span>דינמי</span>
+                                </span>`
+                                : ''
                     }`
                 }
             </div>
@@ -756,21 +767,23 @@ class SystemsCatalogAdminColumnManager {
 
     // ── שנה סוג שדה של עמודה קיימת ──────────────────────────
     _onExistingFieldTypeChange(key, newType) {
-        if (newType === 'select' || newType === 'multiselect') {  // ← שנה
+        if (newType === 'select' || newType === 'multiselect') {
             setTimeout(() => this._editAllowedValues(key), 100);
         }
-        
-        // ─── עדכן תצוגת הכפתור בשורה ───
+
         const row = document.querySelector(`.sc-admin-col-row[data-key="${key}"]`);
         if (!row) return;
-        
+
         const ftWrap = row.querySelector('.sc-admin-col-field-type-wrap');
         if (!ftWrap) return;
-        
-        // ─── הסר כפתורי ערכים קיימים ───
-        ftWrap.querySelectorAll('.sc-admin-col-values-btn').forEach(b => b.remove());
-        
+
+        // ─── הסר כפתורים/הערות קיימות ───
+        ftWrap.querySelectorAll(
+            '.sc-admin-col-values-btn, .sc-admin-col-people-badge'
+        ).forEach(b => b.remove());
+
         if (newType === 'select' || newType === 'multiselect') {
+            // ─── כפתור לעריכת ערכי רשימה ───
             const btn = document.createElement('button');
             btn.className = 'sc-admin-col-values-btn sc-admin-col-values-btn-empty';
             btn.dataset.key = key;
@@ -781,6 +794,16 @@ class SystemsCatalogAdminColumnManager {
                 this._editAllowedValues(key);
             });
             ftWrap.appendChild(btn);
+
+        } else if (newType === 'people' || newType === 'multipeople') {
+            // ─── badge לסוג "אנשים" ───
+            const badge = document.createElement('span');
+            badge.className = 'sc-admin-col-people-badge';
+            badge.title = 'רשימה דינמית מספר הטלפונים';
+            badge.innerHTML = `
+                <i class="fas fa-users" style="font-size:0.6rem"></i>
+                <span>דינמי</span>`;
+            ftWrap.appendChild(badge);
         }
     }
 
@@ -1527,6 +1550,45 @@ class SystemsCatalogAdminColumnManager {
             }
         } else {
             wrap.style.display = 'none';
+        }
+
+        // ─── הצג/הסתר הודעת מידע לסוג "people" ───
+        const existingPeopleNote = document.getElementById('scNewColPeopleNote');
+        if (existingPeopleNote) existingPeopleNote.remove();
+
+        if (fieldType === 'people' || fieldType === 'multipeople') {
+            const addForm = document.querySelector('.sc-admin-col-add-form');
+            if (addForm) {
+                const note = document.createElement('div');
+                note.id = 'scNewColPeopleNote';
+                note.style.cssText = `
+                    width:100%;
+                    margin-top:8px;
+                    padding:8px 12px;
+                    background:rgba(99,102,241,0.08);
+                    border:1px solid rgba(99,102,241,0.25);
+                    border-radius:7px;
+                    font-size:0.75rem;
+                    color:#a5b4fc;
+                    display:flex;
+                    align-items:flex-start;
+                    gap:7px;
+                    line-height:1.5;
+                `;
+                note.innerHTML = `
+                    <i class="fas fa-users" 
+                    style="color:#6366f1;flex-shrink:0;margin-top:2px"></i>
+                    <span>
+                        שדה מסוג <strong>"אנשים"</strong> מציג רשימה דינמית 
+                        של כל העובדים מ<strong>ספר הטלפונים</strong>.
+                        הרשימה מתעדכנת אוטומטית — אין צורך להגדיר ערכים ידנית.
+                        ${fieldType === 'multipeople' 
+                            ? '<br><strong>בחירה מרובה:</strong> ניתן לבחור מספר אנשים.'
+                            : '<br><strong>בחירה יחידה:</strong> ניתן לבחור אדם אחד.'}
+                    </span>`;
+                // ─── הוסף אחרי ה-form ───
+                addForm.parentNode.insertBefore(note, addForm.nextSibling);
+            }
         }
     }
 
@@ -2636,6 +2698,27 @@ class SystemsCatalogAdminColumnManager {
         /* Footer - לא גולל */
         #scAdminColModal .sc-modal-footer {
             flex-shrink: 0;
+        }
+
+        /* ══ People Badge ══ */
+        .sc-admin-col-people-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 7px;
+            background: rgba(99,102,241,0.12);
+            border: 1px solid rgba(99,102,241,0.3);
+            border-radius: 6px;
+            font-size: 0.68rem;
+            color: #a5b4fc;
+            white-space: nowrap;
+            cursor: help;
+        }
+
+        [data-theme="light"] .sc-admin-col-people-badge {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
         }
         `;
         document.head.appendChild(style);

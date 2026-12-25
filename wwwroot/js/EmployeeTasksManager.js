@@ -1551,9 +1551,11 @@ class EmployeeTasksManager {
                     const workbook = XLSX.read(data, { type: 'array' });
 
                     const tasks = [];
-
+                    const sheetNames = workbook.SheetNames.includes('כל המשימות')
+                        ? ['כל המשימות']
+                        : workbook.SheetNames.filter(name => name !== 'סיכום');
                     // עבור על כל הגיליונות
-                    workbook.SheetNames.forEach(sheetName => {
+                    sheetNames.forEach(sheetName => {
                         const worksheet = workbook.Sheets[sheetName];
                         const jsonData = XLSX.utils.sheet_to_json(worksheet, {
                             header: 1,
@@ -1570,7 +1572,9 @@ class EmployeeTasksManager {
                         // מיפוי עמודות
                         const colMap = {
                             title: this.findColumnIndex(headers,
-                                ['תיאור משימה', 'משימה', 'title', 'task']),
+                                ['כותרת', 'תיאור משימה', 'משימה', 'title', 'task']),
+                            description: this.findColumnIndex(headers,
+                                ['תיאור', 'description']),
                             status: this.findColumnIndex(headers,
                                 ['סטאטוס', 'סטטוס', 'status']),
                             progress: this.findColumnIndex(headers,
@@ -1580,7 +1584,7 @@ class EmployeeTasksManager {
                             priority: this.findColumnIndex(headers,
                                 ['עדיפות', 'priority']),
                             completedDate: this.findColumnIndex(headers,
-                                ['תאריך ביצוע', 'completed date', 'date']),
+                                ['תאריך ביצוע', 'completed date','תאריך יעד', 'due date', 'date']),
                             project: this.findColumnIndex(headers,
                                 ['פרוייקט עבור', 'project', 'פרויקט'])
                         };
@@ -1597,11 +1601,16 @@ class EmployeeTasksManager {
                             if (!title || title === 'NaN') continue;
 
                             // בנה תיאור מ-project אם קיים
-                            let description = '';
+                            let description = colMap.description !== -1
+                                ? String(row[colMap.description] || '').trim()
+                                : '';
+
                             if (colMap.project !== -1) {
-                                const proj = String(row[colMap.project] || '').trim();
-                                if (proj && proj !== 'NaN') {
-                                    description = `פרויקט: ${proj}`;
+                                const project = String(row[colMap.project] || '').trim();
+
+                                if (project && project !== 'NaN') {
+                                    description += (description ? '\n' : '') +
+                                        `פרויקט: ${project}`;
                                 }
                             }
 
@@ -1658,12 +1667,22 @@ class EmployeeTasksManager {
 
     // מצא אינדקס עמודה לפי שמות אפשריים
     findColumnIndex(headers, possibleNames) {
+        const normalized = headers.map(h =>
+            String(h || '').trim().toLowerCase()
+        );
+
         for (const name of possibleNames) {
-            const idx = headers.findIndex(h =>
+            const idx = normalized.indexOf(name.toLowerCase());
+            if (idx !== -1) return idx;
+        }
+
+        for (const name of possibleNames) {
+            const idx = normalized.findIndex(h =>
                 h.includes(name.toLowerCase())
             );
             if (idx !== -1) return idx;
         }
+
         return -1;
     }
 

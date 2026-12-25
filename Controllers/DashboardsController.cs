@@ -9,6 +9,10 @@ using System.Threading;
 using System.Net.Http;
 using System.Text;
 using Microsoft.AspNetCore.Authorization;
+using System.Security.Claims; 
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using NocPortal.Services;
 
 public class DashboardsController : Controller
 {
@@ -20,31 +24,88 @@ public class DashboardsController : Controller
 
     private static readonly object _fileLock = new object();
 
-    // ─── דשבורדים ציבוריים - ללא Login ───────────────────────
-    private static readonly HashSet<string> _publicDashboards =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "systems-catalog",
-            "activities" ,
-            "changes"
-        };
+    private readonly PublicDashboardService _publicDashboardService;
+
+    public DashboardsController(
+        PublicDashboardService publicDashboardService)
+    {
+        _publicDashboardService = publicDashboardService;
+    }
+
+    [HttpGet]
+    [AllowAnonymous]
+    public IActionResult GetPublicDashboards()
+    {
+        return Json(_publicDashboardService.GetPublicDashboards());
+    }
+
+    [HttpPost]
+    [Authorize(Roles = "Admin")]
+    [ValidateAntiForgeryToken]
+    public IActionResult UpdatePublicDashboards(
+        [FromForm] List<string> dashboardIds)
+    {
+        var validIds = NocPortal.Models.AvailableDashboards.All
+            .Select(d => d.DashboardId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        dashboardIds ??= new List<string>();
+
+        if (dashboardIds.Any(id => !validIds.Contains(id)))
+            return BadRequest(new { success = false, message = "דשבורד לא מוכר" });
+
+        _publicDashboardService.Save(dashboardIds);
+
+        return Json(new { success = true });
+    }
 
     // ─────────────────────────────────────────────
     // Views
     // ─────────────────────────────────────────────
 
     // ─── Index: ציבורי לדף הראשי ולדשבורדים ציבוריים ────────────────────
-    public IActionResult Index(string dashboard)
+    public async Task<IActionResult> Index(string dashboard)
     {
+        // ─── בדוק SSO Headers גם כאן ───
+        var ssoUsername =
+            (!string.IsNullOrWhiteSpace(Request.Headers["X-Remote-User"]))
+                ? Request.Headers["X-Remote-User"].ToString().Trim()
+            : (!string.IsNullOrWhiteSpace(Request.Headers["REMOTE_USER"]))
+                ? Request.Headers["REMOTE_USER"].ToString().Trim()
+            : (!string.IsNullOrWhiteSpace(Request.Headers["X-Forwarded-User"]))
+                ? Request.Headers["X-Forwarded-User"].ToString().Trim()
+            : (!string.IsNullOrWhiteSpace(Request.Headers["uid"]))
+                ? Request.Headers["uid"].ToString().Trim()
+            : (!string.IsNullOrWhiteSpace(Request.Headers["X-Auth-User"]))
+                ? Request.Headers["X-Auth-User"].ToString().Trim()
+            : null;
+
+        // ─── יש SSO Header - בדוק אם צריך לבצע SSO ───
+        if (!string.IsNullOrWhiteSpace(ssoUsername))
+        {
+            // אם המשתמש כבר מחובר עם אותו username - לא צריך לעשות שוב SSO
+            var currentUsername = User.FindFirstValue(ClaimTypes.Name);
+            if (!string.Equals(currentUsername, ssoUsername,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                // הפנה ל-Login שיטפל ב-SSO ויחזיר לכאן
+                return RedirectToAction("Login", "Auth",
+                    new
+                    {
+                        returnUrl = Request.Path.Value +
+                                    Request.QueryString.Value
+                    });
+            }
+        }
+
         // ─── דף ראשי ללא פרמטר - תמיד ציבורי ───
-        // (הדשבורדים שיוצגו יסוננו בצד הלקוח לפי הרשאות)
         if (string.IsNullOrEmpty(dashboard))
         {
             return View();
         }
 
         // ─── אם הדשבורד ציבורי - אפשר גישה ───
-        if (_publicDashboards.Contains(dashboard))
+        if (_publicDashboardService.IsPublic(dashboard))
         {
             return View();
         }
@@ -53,9 +114,9 @@ public class DashboardsController : Controller
         if (!User.Identity.IsAuthenticated)
         {
             return RedirectToAction("Login", "Auth",
-                new
+            new
                 {
-                    ReturnUrl = Request.Path.Value +
+                    returnUrl = Request.Path.Value +  // ← lowercase!
                                 Request.QueryString.Value
                 });
         }

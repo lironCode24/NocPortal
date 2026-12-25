@@ -23,6 +23,7 @@ class ChangesDashboard {
         this.cabCurrentIndex = 0;
         this.cabDateRange = null;
         this.cabNavDirection = 'next'; // 'next' | 'prev'
+        this.cabSelectedPresenter = null; // ← לסינון לפי אדם
 
         // סינונים
         this.filters = {
@@ -62,6 +63,7 @@ class ChangesDashboard {
     // אתחול
     // -------------------------------------------------------
     async initialize() {
+        window.changesDashboard = this;   // ← חשוף גלובלית
         this.container = document.getElementById(this.containerId);
         if (!this.container) {
             console.error(`Container ${this.containerId} not found`);
@@ -757,10 +759,6 @@ class ChangesDashboard {
             const el = document.getElementById(id);
             if (el) el.style.display = isLoggedIn ? '' : 'none';
         });
-
-        // ── back-to-main-btn - מוסתר כשאין משתמש ──
-        const backBtn = document.querySelector('.back-to-main-btn');
-        if (backBtn) backBtn.style.display = isLoggedIn ? '' : 'none';
 
         // ── user-info בתוך user-menu-section ──
         // מוסתר כשאין משתמש (הכפתור לוגין יחליף אותו)
@@ -1554,7 +1552,7 @@ class ChangesDashboard {
         // *** סנן שינויים מבוטלים תמיד ***
         result = result.filter(c => {
             const s = (c.status || '').toLowerCase().trim();
-            return !['cancelled', 'canceled', 'pending', 'ממתין'].includes(s);
+            return !['cancelled', 'canceled', 'pending', 'ממתין','rejected'].includes(s);
         });
         // חיפוש חופשי
         if (this.filters.search) {
@@ -1601,7 +1599,7 @@ class ChangesDashboard {
             if (to) to.setDate(to.getDate() + 1);
             result = result.filter(c => {
                 const s = (c.status || '').toLowerCase().trim();
-                return !['cancelled', 'canceled', 'pending', 'ממתין'].includes(s);
+                return !['cancelled', 'canceled', 'pending', 'ממתין','rejected'].includes(s);
             });
             result = result.filter(c => {
                 const needCabVal = (c.needCab || '').toLowerCase().trim();
@@ -2024,9 +2022,7 @@ class ChangesDashboard {
         // 2 ימי עסקים ראשונים
         let d = new Date(year, month, 1);
         while (firstBusinessDays.length < 2) {
-            if (isBusinessDay(d)) {
-                firstBusinessDays.push(d.getDate());
-            }
+            if (isBusinessDay(d)) firstBusinessDays.push(d.getDate());
             d.setDate(d.getDate() + 1);
         }
 
@@ -2034,13 +2030,49 @@ class ChangesDashboard {
         const lastDay = new Date(year, month + 1, 0).getDate();
         d = new Date(year, month, lastDay);
         while (lastBusinessDays.length < 2) {
-            if (isBusinessDay(d)) {
-                lastBusinessDays.push(d.getDate());
-            }
+            if (isBusinessDay(d)) lastBusinessDays.push(d.getDate());
             d.setDate(d.getDate() - 1);
         }
+        
+        // *** שבועיים אחרונים של השנה (דצמבר) ***
+        const endOfYearDays = new Set();
+        if (month === 11) { // דצמבר
+            const dec31 = new Date(year, 11, 31);
 
-        return new Set([...firstBusinessDays, ...lastBusinessDays]);
+            // תחילת השבוע של 31/12
+            const startOfLastWeek = new Date(dec31);
+            startOfLastWeek.setDate(dec31.getDate() - dec31.getDay());
+
+            // תחילת השבוע הקודם
+            const startOfPreviousWeek = new Date(startOfLastWeek);
+            startOfPreviousWeek.setDate(startOfPreviousWeek.getDate() - 7);
+
+            let curr = new Date(startOfPreviousWeek);
+            while (curr <= dec31) {
+                if (isBusinessDay(curr)) {
+                    endOfYearDays.add(curr.getDate());
+                }
+                curr.setDate(curr.getDate() + 1);
+            }
+        }
+
+        // *** שבוע ראשון של ינואר - כל ימי עסקים עד ה-7.1 ***
+        const newYearDays = new Set();
+        if (month === 0) { // ינואר
+            for (let day = 1; day <= 7; day++) {
+                const curr = new Date(year, 0, day);
+                if (isBusinessDay(curr)) {
+                    newYearDays.add(day);
+                }
+            }
+        }
+
+        return new Set([
+            ...firstBusinessDays,
+            ...lastBusinessDays,
+            ...endOfYearDays,
+            ...newYearDays
+        ]);
     }
 
     _isFreezDay(year, month, day) {
@@ -2076,6 +2108,13 @@ class ChangesDashboard {
 
         if (firstBD.includes(day)) return '❄️ הקפאה';
         if (lastBD.includes(day))  return '❄️ הקפאה';
+        
+        // *** ימי הקפאה של שנה חדשה: 1.1 עד 7.1 ***
+        if (month === 0 && day >= 1 && day <= 7) {
+            const curr = new Date(year, 0, day);
+            if (isBusinessDay(curr)) return '❄️ הקפאה';
+        }
+
         return null;
     }
 
@@ -2220,16 +2259,93 @@ class ChangesDashboard {
             </div>
             <div class="cd-day-changes ${changesClass}">`;
 
+            // בתוך לולאת ימי הלוח - בניית HTML לשינוי
             visible.forEach(c => {
                 const rc = this.isHighRisk(c) ? ' cd-chg-risk' : '';
                 const cc = conflicts.has(c.number) ? ' cd-chg-conflict' : '';
+                
+                // בדוק אם פעילות רב-יומית
+                const startDate = this.parseDate(this._getEffectiveStartTime(c));
+                const endDate = this.parseDate(this._getEffectiveEndTime(c));
+
+                const currentDay = new Date(year, month, day);
+                currentDay.setHours(12, 0, 0, 0);
+
+                const monthStartDay = new Date(
+                    currentDay.getFullYear(),
+                    currentDay.getMonth(),
+                    1
+                );
+
+                const monthEndDay = new Date(
+                    currentDay.getFullYear(),
+                    currentDay.getMonth() + 1,
+                    0
+                );
+                monthStartDay.setHours(12, 0, 0, 0);
+                monthEndDay.setHours(12, 0, 0, 0);
+
+                // רב יומי לפי יום קלנדרי ולא לפי מספר שעות
+                const isMultiDay =
+                    startDate &&
+                    endDate &&
+                    startDate.toDateString() !== endDate.toDateString();
+
+                let multiDayClass = '';
+
+                if (isMultiDay) {
+
+                    const isFirstDay =
+                        startDate.toDateString() === currentDay.toDateString();
+
+                    const isLastDay =
+                        endDate.toDateString() === currentDay.toDateString();
+
+                    const startedBeforeMonth =
+                        startDate < monthStartDay;
+
+                    const endsAfterMonth =
+                        endDate > monthEndDay;
+
+                    // התחיל לפני החודש וממשיך לתוך החודש
+                    if (
+                        startedBeforeMonth &&
+                        currentDay.toDateString() === monthStartDay.toDateString()
+                    ) {
+                        multiDayClass = ' cd-chg-multiday-continued-from-prev';
+                    }
+
+                    // מסתיים אחרי החודש הנוכחי
+                    else if (
+                        endsAfterMonth &&
+                        currentDay.toDateString() === monthEndDay.toDateString()
+                    ) {
+                        multiDayClass = ' cd-chg-multiday-continues-next';
+                    }
+
+                    // יום ראשון של הפעילות
+                    else if (isFirstDay) {
+                        multiDayClass = ' cd-chg-multiday-start';
+                    }
+
+                    // יום אחרון של הפעילות
+                    else if (isLastDay) {
+                        multiDayClass = ' cd-chg-multiday-end';
+                    }
+
+                    // יום אמצעי
+                    else {
+                        multiDayClass = ' cd-chg-multiday-middle';
+                    }
+                }
+                
                 html += `
-            <div class="cd-day-change${rc}${cc}"
-                data-number="${this.escHtml(c.number)}"
-                title="${this.escHtml(c.name || '')}">
-                <span class="cd-chg-num">${this.escHtml(c.number)}</span>
-                <span class="cd-chg-name">${this.escHtml(c.name || '')}</span>
-            </div>`;
+                <div class="cd-day-change${rc}${cc}${multiDayClass}"
+                    data-number="${this.escHtml(c.number)}"
+                    title="${this.escHtml(c.name || '')}">
+                    <span class="cd-chg-num">${this.escHtml(c.number)}</span>
+                    <span class="cd-chg-name">${this.escHtml(c.name || '')}</span>
+                </div>`;
             });
 
             if (extra > 0) {
@@ -2496,10 +2612,82 @@ class ChangesDashboard {
             dc.forEach(c => {
                 const rc = this.isHighRisk(c) ? ' cd-chg-risk' : '';
                 const cc = conflicts.has(c.number) ? ' cd-chg-conflict' : '';
+
+                // ===== Multi Day Detection =====
+
+            const startDate = this.parseDate(this._getEffectiveStartTime(c));
+            const endDate = this.parseDate(this._getEffectiveEndTime(c));
+
+                const currentDay = new Date(
+                    d.getFullYear(),
+                    d.getMonth(),
+                    d.getDate()
+                );
+                currentDay.setHours(12, 0, 0, 0);
+
+                const weekStartDay = new Date(days[0]);
+                weekStartDay.setHours(12, 0, 0, 0);
+
+                const weekEndDay = new Date(days[6]);
+                weekEndDay.setHours(12, 0, 0, 0);
+
+                // רב יומי לפי יום קלנדרי ולא לפי מספר שעות
+                const isMultiDay =
+                    startDate &&
+                    endDate &&
+                    startDate.toDateString() !== endDate.toDateString();
+
+                let multiDayClass = '';
+
+                if (isMultiDay) {
+
+                    const isFirstDay =
+                        startDate.toDateString() === currentDay.toDateString();
+
+                    const isLastDay =
+                        endDate.toDateString() === currentDay.toDateString();
+
+                    const startedBeforeWeek =
+                        startDate < weekStartDay;
+
+                    const endsAfterWeek =
+                        endDate > weekEndDay;
+
+                    // התחיל לפני השבוע וממשיך לתוך השבוע
+                    if (
+                        startedBeforeWeek &&
+                        currentDay.toDateString() === weekStartDay.toDateString()
+                    ) {
+                        multiDayClass = ' cd-chg-multiday-continued-from-prev';
+                    }
+
+                    // מסתיים אחרי השבוע הנוכחי
+                    else if (
+                        endsAfterWeek &&
+                        currentDay.toDateString() === weekEndDay.toDateString()
+                    ) {
+                        multiDayClass = ' cd-chg-multiday-continues-next';
+                    }
+
+                    // יום ראשון של הפעילות
+                    else if (isFirstDay) {
+                        multiDayClass = ' cd-chg-multiday-start';
+                    }
+
+                    // יום אחרון של הפעילות
+                    else if (isLastDay) {
+                        multiDayClass = ' cd-chg-multiday-end';
+                    }
+
+                    // יום אמצעי
+                    else {
+                        multiDayClass = ' cd-chg-multiday-middle';
+                    }
+                }
                 html += `
-            <div class="cd-week-change${rc}${cc}"
-                 data-number="${this.escHtml(c.number)}"
-                 title="${this.escHtml(c.name || '')}">
+            <div class="cd-week-change${rc}${cc}${multiDayClass}"
+                data-number="${this.escHtml(c.number)}"
+                title="${this.escHtml(c.name || '')}">
                 <span class="cd-chg-num">${this.escHtml(c.number)}</span>
                 <span class="cd-chg-name">
                     ${this.escHtml(this.truncate(c.name, 130))}
@@ -3328,12 +3516,6 @@ class ChangesDashboard {
                     .forEach(a => a.classList.remove('cd-multi-select-arrow--open'));
             }
         });
-
-        // סגור dropdowns בלחיצה מחוץ
-        document.addEventListener('click', () => {
-            content.querySelectorAll('.cd-multi-select-dropdown')
-                .forEach(d => d.style.display = 'none');
-        }, { once: false });
     }
 
     _refreshColumnFilterRow(content, changedCol) {
@@ -3353,10 +3535,11 @@ class ChangesDashboard {
 
         // פתח מחדש את ה-dropdown שהיה פתוח
         setTimeout(() => {
-            openDropdowns.forEach(col => {
-                const wrap = content.querySelector(
-                    `.cd-multi-select-wrap[data-filter-col="${col}"]`
-                );
+                const newContent = document.getElementById('cdContent'); // ← קבל reference חדש
+                openDropdowns.forEach(col => {
+                    const wrap = newContent.querySelector(
+                        `.cd-multi-select-wrap[data-filter-col="${col}"]`
+                    );
                 const dropdown = wrap?.querySelector('.cd-multi-select-dropdown');
                 const arrow = wrap?.querySelector('.cd-multi-select-arrow');
                 if (dropdown) {
@@ -3407,8 +3590,10 @@ class ChangesDashboard {
                     va = a.name || ''; vb = b.name || '';
                     return va.localeCompare(vb, 'he') * dir;
                 case 'date':
-                    va = this.parseDate(this._getEffectiveStartTime(a));
-                    vb = this.parseDate(this._getEffectiveStartTime(b));
+                    va = this.parseDateWithTime(this._getEffectiveStartTime(a))
+                        || this.parseDate(this._getEffectiveStartTime(a));
+                    vb = this.parseDateWithTime(this._getEffectiveStartTime(b))
+                        || this.parseDate(this._getEffectiveStartTime(b));
                     if (!va && !vb) return 0;
                     if (!va) return 1 * dir;
                     if (!vb) return -1 * dir;
@@ -3988,8 +4173,11 @@ class ChangesDashboard {
 
             Object.entries(decisions).forEach(([key, val]) => {
                 const status = val.status || val.Status || '';
-                // *** דלג על החלטות שאופסו ***
-                if (status === 'reset' || status === '') return;
+                const presenterOverride = val.presenterOverride || val.PresenterOverride || '';
+
+                // דלג רק אם reset, או אם אין status ואין presenterOverride
+                if (status === 'reset') return;
+                if (status === '' && !presenterOverride) return;
 
                 normalized[key] = {
                     changeNumber: val.changeNumber || val.ChangeNumber || '',
@@ -3998,7 +4186,8 @@ class ChangesDashboard {
                     weekKey: val.weekKey || val.WeekKey || '',
                     timestamp: val.decisionDate || val.DecisionDate ||
                         val.timestamp || '',
-                    decidedBy: val.decidedBy || val.DecidedBy || ''
+                    decidedBy: val.decidedBy || val.DecidedBy || '',
+                    presenterOverride: presenterOverride   // ← הוסף
                 };
             });
 
@@ -4085,8 +4274,9 @@ class ChangesDashboard {
             ChangeNumber: decision.changeNumber,
             Status: decision.status,
             Notes: decision.notes || '',
+            PresenterOverride: decision.presenterOverride || '',
             WeekKey: decision.weekKey || '',
-            DecidedBy: decidedByStr,  // *** תמיד string ***
+            DecidedBy: decidedByStr,
             DecisionDate: decision.timestamp || new Date().toISOString()
         };
 
@@ -4171,7 +4361,7 @@ class ChangesDashboard {
     }
 
     // שמירת החלטה
-    setCabDecision(changeNumber, status, notes) {
+    setCabDecision(changeNumber, status, notes, presenterOverride = '') {
         const weekKey = this._getCabWeekKey();
         const key = `${weekKey}_${changeNumber}`;
 
@@ -4185,6 +4375,7 @@ class ChangesDashboard {
             changeNumber,
             status,
             notes: notes || '',
+            presenterOverride: presenterOverride || '', 
             weekKey,
             timestamp: new Date().toISOString(),
             decidedBy: this.currentUser || 'unknown'
@@ -4256,7 +4447,7 @@ class ChangesDashboard {
         return this.allChanges.filter(c => {
             // *** סנן מבוטלים ***
             const s = (c.status || '').toLowerCase().trim();
-            if (['cancelled', 'canceled', 'pending', 'ממתין'].includes(s))
+            if (['cancelled', 'canceled', 'pending', 'ממתין','rejected'].includes(s))
                 return false;
 
             // *** בדוק ManualCabDate ***
@@ -4339,11 +4530,8 @@ class ChangesDashboard {
 
         // מיין לפי תאריך אם אין סדר שמור
         const savedOrder = this.loadCabOrder();
-        console.log(savedOrder)
         if (!savedOrder) {
             cabList = cabList.sort((a, b) => {
-                console.log(this._getEffectiveStartTime(a))
-                console.log(this._getEffectiveStartTime(a))
                 const da = this.parseDateWithTime(this._getEffectiveStartTime(a));
                 const db = this.parseDateWithTime(this._getEffectiveStartTime(b));
                 if (!da && !db) return 0;
@@ -4433,11 +4621,27 @@ class ChangesDashboard {
         const startCabBtn = document.getElementById('cdStartCabBtn');
         if (startCabBtn) startCabBtn.style.display = 'none';
 
+        this.clearPresenterFilter();
+        document.getElementById('cabPresenterBadge')?.remove();
         this.closePopup();
     }
 
     cabNavigate(dir) {
         if (this.cabChanges.length === 0) return;
+
+        // *** נקה הדגשה קודמת (אם אין סינון פעיל) ***
+        if (!this._originalCabChanges) {
+            document.querySelectorAll(
+                '.cab2-thumb--presenter-match, .cab2-thumb--presenter-dim'
+            ).forEach(el => {
+                el.classList.remove(
+                    'cab2-thumb--presenter-match',
+                    'cab2-thumb--presenter-dim'
+                );
+            });
+            document.getElementById('cabPresenterBadge')?.remove();
+            this.cabSelectedPresenter = null;
+        }
 
         const total = this.cabChanges.length;
         this.cabNavDirection = dir > 0 ? 'next' : 'prev';
@@ -4783,26 +4987,29 @@ class ChangesDashboard {
         const decisionHtml = this._buildCabDecisionBtnHtml(c.number, decision);
 
 
-        const conflicts = this.detectConflicts(this.cabChanges);
-        const isRisk = this.isHighRisk(c);
+        const allChangesForConflict = this._originalCabChanges || this.cabChanges;
+        const conflicts = this.detectConflictMap(allChangesForConflict);
         const isConflict = conflicts.has(c.number);
 
+        // *** תיקון: קבל רק את השינויים שמתנגשים ספציפית עם השינוי הנוכחי ***
+        const currentChangeConflicts = conflicts.get(c.number) || new Set();
         // thumbnails
         let thumbsHtml = '';
+        const isRisk = this.isHighRisk(c);
+        const currentChangeHasConflict = conflicts.has(c.number);
+        
         this.cabChanges.forEach((ch, i) => {
             const isActive = i === idx;
             const chDecision = this.getCabDecision(ch.number);
             const chDecided = this.isDecided(ch.number);
             thumbsHtml += `
-    <div class="cab2-thumb
-                ${isActive ? 'cab2-thumb--active' : ''}
-                ${chDecided
-                    ? 'cab2-thumb--decided cab2-thumb--decided-' +
-                    chDecision.status
-                    : ''}
-            ${this.isHighRisk(ch) ? 'cab2-thumb--risk' : ''}
-            ${conflicts.has(ch.number) ? 'cab2-thumb--conflict' : ''}"
-             data-index="${i}"
+            <div class="cab2-thumb
+                        ${isActive ? 'cab2-thumb--active' : ''}
+                        ${chDecided ? 'cab2-thumb--decided cab2-thumb--decided-' + chDecision.status : ''}
+                        ${this.isHighRisk(ch) ? 'cab2-thumb--risk' : ''}
+                        ${currentChangeHasConflict && currentChangeConflicts.has(ch.number) 
+                            ? 'cab2-thumb--conflict-active' : ''}"
+                    data-index="${i}"
              title="${this.escHtml(ch.name || ch.number)}">
             <span class="cab2-thumb-num">${this.escHtml(ch.number)}</span>
             <span class="cab2-thumb-name">
@@ -4814,7 +5021,8 @@ class ChangesDashboard {
             <span class="cd-cab-thumb-date">
                 ${this.escHtml(this.formatDateDisplay(this._getEffectiveStartTime(ch)))}
             </span>
-        </div>`;
+        </div>
+            `;
         });
 
         // risk items
@@ -4904,16 +5112,35 @@ class ChangesDashboard {
 
         const teamHtml = team
             .filter(([v]) => v && String(v).trim())
-            .map(([val, role, color, icon]) => `
-        <div class="cab2-team-row">
-                <div class="cab2-avatar cab2-avatar--${color}">
-                    <i class="fas ${icon}"></i>
-                </div>
-            <div class="cab2-team-info">
-                <div class="cab2-team-role">${this.escHtml(role)}</div>
-                <div class="cab2-team-name">${this.escHtml(String(val))}</div>
-            </div>
-        </div>`).join('');
+            .map(([val, role, color, icon]) => {
+                const safeVal = String(val)
+                    .replace(/\\/g, '\\\\')
+                    .replace(/'/g, "\\'");
+
+                // *** כפתור סינון רק לשדה "אחראי" ***
+                const isPresenter = role === 'אחראי';
+                const filterBtn = isPresenter ? `
+                    <button 
+                        class="filter-presenter-btn"
+                        title="הצג רק שינויים של ${this.escHtml(String(val))}"
+                        onclick="event.stopPropagation();
+                                window.changesDashboard
+                                    .filterCabByPresenter('${safeVal}')">
+                        <i class="fas fa-filter"></i>
+                    </button>` : '';
+
+                return `
+                <div class="cab2-team-row">
+                    ${filterBtn}
+                    <div class="cab2-avatar cab2-avatar--${color}">
+                        <i class="fas ${icon}"></i>
+                    </div>
+                    <div class="cab2-team-info">
+                        <div class="cab2-team-role">${this.escHtml(role)}</div>
+                        <div class="cab2-team-name">${this.escHtml(String(val))}</div>
+                    </div>
+                </div>`;
+            }).join('');
 
         // meta pills
         const pills = [
@@ -4941,10 +5168,10 @@ class ChangesDashboard {
         const _isDecidedNow = this.isDecided(c.number);
 
         content.innerHTML = `
-    <div class="cab2-root ${_isDecidedNow
+        <div class="cab2-root ${_isDecidedNow
                 ? 'cab2-root--decided cab2-root--decided-' +
                 _currentDecision.status
-                : ''}">
+                : ''} ${isConflict ? 'cab2-root--conflict' : ''}">
 
         <!-- TOP BAR -->
         <div class="cab2-topbar">
@@ -4986,7 +5213,24 @@ class ChangesDashboard {
             )}
         </div>
     </div>
-
+        ${isConflict ? `
+        <div class="cab2-conflict-banner">
+            <i class="fas fa-bolt"></i>
+            <div class="cab2-conflict-banner-text">
+                <div class="cab2-conflict-banner-numbers">
+                    שינויים שמתנגשים:
+                    ${Array.from(conflicts.get(c.number) || [])
+                        .map(num => {
+                            const conflictChange = this.cabChanges.find(x => x.number === num);
+                            return conflictChange
+                                ? `<strong>${num}</strong> (${this.escHtml(this.truncate(conflictChange.name || '', 30))})`
+                                : `<strong>${num}</strong>`;
+                        })
+                        .join(' | ')
+                    }
+                </div>
+            </div>
+        </div>` : ''}
         <!-- BODY: 3 COLUMNS -->
         <div class="cab2-body">
 
@@ -5114,6 +5358,14 @@ class ChangesDashboard {
         // *** טען קבצים מצורפים באופן אסינכרוני ***
         this._loadAndRenderAttachments(c.number, content);
 
+        
+        const presenterName = this.cleanPresenters(c.presenters || '');
+        if (presenterName) {
+            // delay קטן כדי שה-popup ייפתח קודם
+            setTimeout(() => {
+                this.highlightSamePresenterInCab(presenterName, false);
+            }, 100);
+        }
         // events
         document.getElementById('cdCabViewPrev')
             ?.addEventListener('click', () => {
@@ -5138,10 +5390,25 @@ class ChangesDashboard {
         document.querySelectorAll('.cab2-thumb').forEach(el => {
             el.addEventListener('click', () => {
                 const i = parseInt(el.getAttribute('data-index'));
-                if (!isNaN(i) && i !== this.cabCurrentIndex) {
+                if (isNaN(i)) return;
+
+                if (i !== this.cabCurrentIndex) {
                     this.cabNavDirection = i > this.cabCurrentIndex ? 'next' : 'prev';
                     this.cabCurrentIndex = i;
                     this.renderCabViewAnimated();
+                }
+
+                // *** הדגש אוטומטית את שאר השינויים של אותו אחראי ***
+                const change = this.cabChanges[i];
+                if (change) {
+                    const presenterName = this.cleanPresenters(change.presenters || '');
+                    if (presenterName && !this._originalCabChanges) {
+                        // רק אם לא במצב סינון פעיל
+                        setTimeout(() => {
+                            this.highlightSamePresenterInCab(presenterName, false);
+                        }, i !== this.cabCurrentIndex ? 350 : 0);
+                        // delay אם יש אנימציה, מיידי אם כבר על אותו שינוי
+                    }
                 }
             });
         });
@@ -5198,6 +5465,102 @@ class ChangesDashboard {
             });
         this.initCabThumbDragSort();
     }
+
+    detectConflictMap(changes) {
+        const conflictMap = new Map();
+
+        const addConflict = (a, b) => {
+            if (!conflictMap.has(a)) {
+                conflictMap.set(a, new Set());
+            }
+
+            conflictMap.get(a).add(b);
+        };
+
+        for (let i = 0; i < changes.length; i++) {
+            for (let j = i + 1; j < changes.length; j++) {
+
+                const a = changes[i];
+                const b = changes[j];
+
+                const aStart = this.parseDateWithTime(
+                    this._getEffectiveStartTime(a)
+                );
+
+                const aEnd = this.parseDateWithTime(
+                    this._getEffectiveEndTime(a)
+                ) || new Date(aStart.getTime() + 3600000);
+
+                const bStart = this.parseDateWithTime(
+                    this._getEffectiveStartTime(b)
+                );
+
+                const bEnd = this.parseDateWithTime(
+                    this._getEffectiveEndTime(b)
+                ) || new Date(bStart.getTime() + 3600000);
+
+                if (!aStart || !aEnd || !bStart || !bEnd) {
+                    continue;
+                }
+
+                const overlap =
+                    aStart < bEnd &&
+                    bStart < aEnd;
+
+                if (overlap) {
+                    addConflict(a.number, b.number);
+                    addConflict(b.number, a.number);
+                }
+            }
+        }
+
+        return conflictMap;
+    }
+
+    _buildCabPresenterFilterToggle(presenterName) {
+    return `
+        <div class="cab-filter-toggle" id="cabFilterToggle">
+            <span style="color:#9ca3af; font-size:0.82rem;">
+                מציג: <strong style="color:#a78bfa">${presenterName}</strong>
+            </span>
+
+            <div class="toggle-buttons">
+
+                <button 
+                    id="btnHighlightOnly"
+                    class="toggle-btn active"
+                    onclick="window.changesDashboard
+                                .highlightSamePresenterInCab(
+                                    '${presenterName}', 
+                                    false
+                                )">
+                    <i class="fas fa-highlighter"></i>
+                    הדגש
+                </button>
+
+                <button 
+                    id="btnFilterOnly"
+                    class="toggle-btn"
+                    onclick="window.changesDashboard
+                                .highlightSamePresenterInCab(
+                                    '${presenterName}', 
+                                    true
+                                )">
+                    <i class="fas fa-filter"></i>
+                    סנן בלבד
+                </button>
+
+                <button 
+                    class="toggle-btn clear-btn"
+                    onclick="window.changesDashboard.clearPresenterFilter()">
+                    <i class="fas fa-times"></i>
+                    נקה
+                </button>
+
+            </div>
+        </div>
+    `;
+}
 
     showAddToCabModal(change) {
         document.getElementById('cdAddToCabModal')?.remove();
@@ -5519,7 +5882,7 @@ class ChangesDashboard {
             const sortedChanges = [...this.cabChanges]
                 .filter(c => {
                     const s = (c.status || '').toLowerCase().trim();
-                    return !['cancelled', 'canceled', 'pending', 'ממתין'].includes(s);
+                    return !['cancelled', 'canceled', 'pending', 'ממתין','rejected'].includes(s);
                 })
                 .sort((a, b) => {
                     const da = this.parseDateWithTime(this._getEffectiveStartTime(a));
@@ -5862,6 +6225,15 @@ class ChangesDashboard {
         const history = this.getAllCabDecisions(changeNumber);
         const currentStatus = existingDecision?.status || '';
         const currentNotes = existingDecision?.notes || '';
+        const currentPresenter = (() => {
+            // *** בדוק קודם presenterOverride מהחלטה קיימת ***
+            if (existingDecision?.presenterOverride?.trim()) {
+                return existingDecision.presenterOverride.trim();
+            }
+            // fallback לאחראי המקורי
+            const change = this.cabChanges.find(c => c.number === changeNumber);
+            return this.cleanPresenters(change?.presenters || '');
+        })();
 
         const statuses = [
             { value: 'approved', label: '✅ אושר' },
@@ -5910,7 +6282,19 @@ class ChangesDashboard {
 
                 <!-- גוף -->
                 <div class="cab2-decision-modal-body">
-
+                    <div>
+                        <div class="cab2-decision-section-label">
+                            אחראי (לסיכום ולמייל):
+                        </div>
+                        <input 
+                            type="text"
+                            id="cdCabDecisionPresenter"
+                            class="cab2-decision-notes-textarea"
+                            style="min-height:unset; padding:10px 13px;"
+                            value="${this.escHtml(currentPresenter)}"
+                            placeholder="שם האחראי..."
+                        />
+                    </div>
                     <!-- כפתורי סטטוס -->
                     <div>
                         <div class="cab2-decision-section-label">
@@ -5937,15 +6321,38 @@ class ChangesDashboard {
                             החלטות CAB קודמות
                         </div>
 
-                        ${history.map(h => `
-                            <div class="cab2-decision-history-row">
-                                <span>${this._getDecisionLabel(h.status)}</span>
-                                <span title="${h.weekKey}">
-                                    ${this._weekKeyToDateRange(h.weekKey)}
-                                </span>
-                                <span>${h.notes || ''}</span>
-                            </div>
-                        `).join('')}
+                    ${history.map(h => {
+                        // *** קבל תאריך ההחלטה האמיתי ***
+                        const decisionDate = h.timestamp
+                            ? (() => {
+                                try {
+                                    // אם הגיע ללא Z (ללא timezone) - הוסף Z כדי לפרש כ-UTC
+                                    let ts = h.timestamp;
+                                    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(ts) &&
+                                        !ts.endsWith('Z') && !ts.includes('+')) {
+                                        ts = ts + 'Z';
+                                    }
+                                    return new Date(ts);
+                                } catch { return null; }
+                            })()
+                            : null;
+
+                        const dateDisplay = decisionDate && !isNaN(decisionDate)
+                            ? decisionDate.toLocaleString('he-IL', {
+                                day: '2-digit', month: '2-digit', year: 'numeric',
+                                hour: '2-digit', minute: '2-digit'
+                            })
+                            : this._weekKeyToDateRange(h.weekKey); // fallback אם אין timestamp
+
+                        return `
+                        <div class="cab2-decision-history-row">
+                            <span>${this._getDecisionLabel(h.status)}</span>
+                            <span title="${h.weekKey}">
+                                ${dateDisplay}
+                            </span>
+                            <span>${h.notes || ''}</span>
+                        </div>`;
+                    }).join('')}
                     </div>
                     <!-- כפתורי פעולה -->
                     <div class="cab2-decision-modal-footer">
@@ -5954,12 +6361,9 @@ class ChangesDashboard {
                             ביטול
                         </button>
                         <button class="cab2-decision-save-btn"
-                                id="cdCabDecisionSaveBtn"
-                                ${!currentStatus || currentStatus === 'pending'
-                ? 'disabled'
-                : ''}>
+                                id="cdCabDecisionSaveBtn"}>
                             <i class="fas fa-save"></i>
-                            שמור החלטה
+                            שמור
                         </button>
                     </div>
 
@@ -5982,12 +6386,12 @@ class ChangesDashboard {
 
         // ---- בחירת סטטוס ----
         let selectedStatus = currentStatus;
-
         const updateSaveBtn = () => {
-            const btn = document.getElementById('cdCabDecisionSaveBtn');
-            if (!btn) return;
-            const isValid = selectedStatus && selectedStatus !== 'pending';
-            btn.disabled = !isValid;
+            const textEl = document.getElementById('cdCabDecisionSaveBtnText');
+            if (!textEl) return;
+            textEl.textContent = selectedStatus && selectedStatus !== 'pending'
+                ? 'שמור החלטה'
+                : 'שמור אחראי';
         };
 
         document.querySelectorAll('.cab2-decision-status-btn')
@@ -6006,19 +6410,30 @@ class ChangesDashboard {
             });
 
         updateSaveBtn();
-
         // ---- שמירה ----
         document.getElementById('cdCabDecisionSaveBtn')
             ?.addEventListener('click', () => {
-                if (!selectedStatus) return;
-
                 const notes = document.getElementById('cdCabDecisionNotes')
                     ?.value?.trim() || '';
+                const presenterOverride = document.getElementById('cdCabDecisionPresenter')
+                    ?.value?.trim() || '';
 
-                this.setCabDecision(changeNumber, selectedStatus, notes);
+                // *** אם אין status - שמור רק presenter ***
+                if (!selectedStatus || selectedStatus === 'pending') {
+                    if (!presenterOverride) {
+                        this._showErrorIndicator('יש לבחור החלטה או להזין שם אחראי');
+                        return;
+                    }
+                    this._savePresenterOnly(changeNumber, presenterOverride, notes);
+                    document.getElementById('cdCabDecisionModal')?.remove();
+                    this._showPresenterSavedIndicator(presenterOverride);
+                    this.renderCabView();
+                    return;
+                }
 
+                // *** יש status - שמור הכל כרגיל ***
+                this.setCabDecision(changeNumber, selectedStatus, notes, presenterOverride);
                 document.getElementById('cdCabDecisionModal')?.remove();
-
                 this._showDecisionSavedIndicator(selectedStatus);
 
                 if (selectedStatus === 'no_cab') {
@@ -6027,6 +6442,71 @@ class ChangesDashboard {
                     this.renderCabView();
                 }
             });
+    }
+
+    _savePresenterOnly(changeNumber, presenterOverride, notes = '') {
+        const weekKey = this._getCabWeekKey();
+        const key = `${weekKey}_${changeNumber}`;
+
+        // טען החלטה קיימת או צור חדשה
+        const existing = this.cabDecisions[key] || {
+            changeNumber,
+            status: 'pending',
+            notes: '',
+            weekKey,
+            timestamp: new Date().toISOString(),
+            decidedBy: this.currentUser || 'unknown'
+        };
+
+        // עדכן רק presenter ו-notes, אל תשנה status
+        existing.presenterOverride = presenterOverride;
+        if (notes) existing.notes = notes;
+        existing.timestamp = new Date().toISOString();
+
+        this.cabDecisions[key] = existing;
+
+        // שלח לשרת
+        this._saveDecisionToServer(existing);
+    }
+
+    _showPresenterSavedIndicator(presenterName) {
+        document.getElementById('cdDecisionIndicator')?.remove();
+
+        const el = document.createElement('div');
+        el.id = 'cdDecisionIndicator';
+        el.innerHTML = `
+            <i class="fas fa-user-check"></i>
+            <span>אחראי נשמר: <strong>${this.escHtml(presenterName)}</strong></span>
+        `;
+        el.style.cssText = `
+            position: fixed;
+            bottom: 90px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: #1f2937;
+            border: 1px solid #374151;
+            border-right: 3px solid #3b82f6;
+            border-radius: 8px;
+            padding: 10px 18px;
+            color: #60a5fa;
+            font-size: 13px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            z-index: 99999;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+            white-space: nowrap;
+            direction: rtl;
+            animation: cdFadeIn 0.2s ease;
+        `;
+        document.body.appendChild(el);
+
+        setTimeout(() => {
+            el.style.transition = 'opacity 0.3s';
+            el.style.opacity = '0';
+            setTimeout(() => el.remove(), 300);
+        }, 2000);
     }
 
     _weekKeyToDateRange(weekKey) {
@@ -6191,6 +6671,8 @@ class ChangesDashboard {
     // סיכום CAB
     // -------------------------------------------------------
     showCabSummary() {
+        this.clearPresenterFilter();
+        document.getElementById('cabPresenterBadge')?.remove();
         const content = document.getElementById('cdContent');
         if (!content) return;
 
@@ -8106,8 +8588,31 @@ ${hasMultiple
         </div>
     </div>`;
 
+    // *** הדגש שינויים של אותו אחראי ב-CAB ***
+    if (this.cabMode) {
+        const presenterName = this.cleanPresenters(c.presenters || '');
+        if (presenterName) {
+            // delay קטן כדי שה-popup ייפתח קודם
+            setTimeout(() => {
+                this.highlightSamePresenterInCab(presenterName, false);
+            }, 100);
+        }
+    }
+
+    overlay.style.display = 'block';
+    popup.style.display = 'flex';
+
         overlay.style.display = 'block';
         popup.style.display = 'flex';
+
+        // *** חדש: אם אנחנו ב-CAB mode - הדגש את שאר השינויים של אותו מציג ***
+        if (this.cabMode) {
+            const presenterName = this.cleanPresenters(change.presenters || '');
+            if (presenterName) {
+                this.highlightSamePresenterInCab(presenterName, false);
+                // false = הדגש בלבד (לא סנן)
+            }
+        }
 
         document.getElementById('cdPopupClose')
             ?.addEventListener('click', () => this.closePopup());
@@ -8294,36 +8799,73 @@ ${hasMultiple
     // -------------------------------------------------------
     organizeByDate(changes) {
         const byDate = {};
+        
+        // בדיקה אם יום עסקים (לא שישי/שבת)
+        const isBusinessDay = (date) => {
+            const dow = date.getDay();
+            return dow !== 5 && dow !== 6; // 5=שישי, 6=שבת
+        };
+        const isWeekendActivity = (startDate, endDate) => {
+            const startDow = startDate.getDay();
+
+            // רביעי, חמישי או שבת
+            const validStartDay = [3, 4, 5, 6].includes(startDow);
+
+            // משך בימים
+            const durationDays = (endDate - startDate) / (1000 * 60 * 60 * 24);
+
+            return validStartDay && durationDays < 4;
+        };
+
         changes.forEach(c => {
-            const datesToAdd = new Set();
+            const startStr = this._getEffectiveStartTime(c);
+            const startDate = this.parseDate(startStr);
+            if (!startDate) return;
 
-            // תאריך ראשי (actualStart / plannedStart / date)
-            var actualStartTime = (c.actualStartTime || '').trim();
-            if (actualStartTime && 
-                actualStartTime.toLowerCase() !== 'none' && 
-                actualStartTime !== '') {
-                actualStartTime = this._normalizeActualDate(c.actualStartTime);
-            } else {
-                actualStartTime = c.plannedStartTime || c.date;
-            }
+            const endStr = this._getEffectiveEndTime(c);
+            const endDate = this.parseDate(endStr) || startDate;
 
-            const mainDate = this.parseDate(actualStartTime);
-            if (mainDate) {
-                datesToAdd.add(this.formatDateKey(
-                    mainDate.getDate(), 
-                    mainDate.getMonth() + 1, 
-                    mainDate.getFullYear()
-                ));
-            }
+            const startDay = new Date(
+                startDate.getFullYear(),
+                startDate.getMonth(),
+                startDate.getDate()
+            );
+            const endDay = new Date(
+                endDate.getFullYear(),
+                endDate.getMonth(),
+                endDate.getDate()
+            );
 
-            // הוסף את השינוי לכל התאריכים הרלוונטיים
-            datesToAdd.forEach(key => {
-                if (!byDate[key]) byDate[key] = [];
-                if (!byDate[key].find(x => x.number === c.number)) {
-                    byDate[key].push(c);
+            const current = new Date(startDay);
+            while (current <= endDay) {
+                // *** דלג על שישי ושבת ***
+                if (isBusinessDay(current) || isWeekendActivity(startDay,endDay)) {
+                    const key = this.formatDateKey(
+                        current.getDate(),
+                        current.getMonth() + 1,
+                        current.getFullYear()
+                    );
+                    if (!byDate[key]) byDate[key] = [];
+                    if (!byDate[key].find(x => x.number === c.number)) {
+                        byDate[key].push(c);
+                    }
                 }
+                current.setDate(current.getDate() + 1);
+            }
+        });
+
+        // מיון כל יום לפי שעת התחלה
+        Object.keys(byDate).forEach(key => {
+            byDate[key].sort((a, b) => {
+                const da = this.parseDateWithTime(this._getEffectiveStartTime(a));
+                const db = this.parseDateWithTime(this._getEffectiveStartTime(b));
+                if (!da && !db) return 0;
+                if (!da) return 1;
+                if (!db) return -1;
+                return da - db;
             });
         });
+
         return byDate;
     }
 
@@ -8573,12 +9115,215 @@ ${hasMultiple
                 this.renderCabView();
             }
         }, this.REFRESH_MS);
+
+        // *** חדש: טיימר נפרד לבדיקת תזכורות כל 5 דקות ***
+        if (!this._reminderInterval) {
+            this._reminderInterval = setInterval(() => {
+                this._checkAndSendPreActivityReminders();
+            }, 5 * 60 * 1000);
+
+            // בדיקה ראשונה אחרי 30 שניות (לא מיד - לאפשר טעינת נתונים)
+            setTimeout(() => {
+                this._checkAndSendPreActivityReminders();
+            }, 30 * 1000);
+        }
     }
 
     stopAutoRefresh() {
         if (this.refreshInterval) {
             clearInterval(this.refreshInterval);
             this.refreshInterval = null;
+        }
+        // *** חדש: נקה גם טיימר תזכורות ***
+        if (this._reminderInterval) {
+            clearInterval(this._reminderInterval);
+            this._reminderInterval = null;
+        }
+    }
+
+    // -------------------------------------------------------
+    // בדיקת שינויים שמתחילים בעוד ~30 דקות ושליחת תזכורות
+    // -------------------------------------------------------
+    async _checkAndSendPreActivityReminders() {
+        if (!this.allChanges || this.allChanges.length === 0) return;
+
+        const now = new Date();
+        const WINDOW_MIN = 28; // חלון: 28-32 דקות לפני
+        const WINDOW_MAX = 32;
+
+        const nowMs = now.getTime();
+        const minMs = nowMs + WINDOW_MIN * 60 * 1000;
+        const maxMs = nowMs + WINDOW_MAX * 60 * 1000;
+
+        const candidates = this.allChanges.filter(c => {
+            // סנן מבוטלים
+            const s = (c.status || '').toLowerCase().trim();
+            if (['cancelled', 'canceled', 'pending', 'ממתין', 'rejected',
+                'completed', 'closed', 'בוצע'].includes(s)) return false;
+
+            const startStr = this._getEffectiveStartTime(c);
+            if (!startStr) return false;
+
+            const startDate = this.parseDateWithTime(startStr);
+            if (!startDate) return false;
+
+            const ms = startDate.getTime();
+            return ms >= minMs && ms <= maxMs;
+        });
+
+        if (candidates.length === 0) return;
+
+        console.log(
+            `[Dashboard Reminder] נמצאו ${candidates.length} ` +
+            `פעילויות שמתחילות בעוד ~30 דקות`
+        );
+
+        // שלח תזכורות עם delay בין כל אחת
+        candidates.forEach((change, idx) => {
+            setTimeout(() => {
+                this._sendPreActivityReminderFromDashboard(change)
+                    .catch(err => console.warn(
+                        `[Dashboard Reminder] שגיאה עבור ${change.number}:`, err
+                    ));
+            }, idx * 2000); // 2 שניות בין כל מייל
+        });
+    }
+
+    // -------------------------------------------------------
+    // שליחת תזכורת 30 דקות לפני תחילת פעילות
+    // -------------------------------------------------------
+    async _sendPreActivityReminderFromDashboard(change) {
+        if (!change || !change.number) return;
+
+        // חלץ שם המציג
+        const presenter = this.cleanPresenters(change.presenters || '');
+        if (!presenter) {
+            console.log(
+                `[Dashboard Reminder] ${change.number}: אין מציג - לא שולח`
+            );
+            return;
+        }
+
+        // בנה email key ייחודי
+        const startStr = this._getEffectiveStartTime(change);
+        const startDate = this.parseDateWithTime(startStr);
+        if (!startDate) return;
+
+        const pad = n => String(n).padStart(2, '0');
+        const dateKey =
+            `${startDate.getFullYear()}${pad(startDate.getMonth() + 1)}` +
+            `${pad(startDate.getDate())}${pad(startDate.getHours())}` +
+            `${pad(startDate.getMinutes())}`;
+
+        const emailKey = `REMINDER_${change.number}_pre30_${dateKey}`;
+
+        // בדוק אם כבר נשלח (מניעת כפילויות בצד לקוח)
+        if (!this._sentReminderKeys) this._sentReminderKeys = new Set();
+        if (this._sentReminderKeys.has(emailKey)) return;
+        this._sentReminderKeys.add(emailKey);
+
+        // בדוק בשרת אם כבר נשלח
+        try {
+            const checkRes = await fetch('/Changes/CheckAndMarkAlarmEmail', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ emailKey })
+            });
+            const checkData = await checkRes.json();
+            if (!checkData.shouldSend) {
+                console.log(
+                    `[Dashboard Reminder] ${change.number}: כבר נשלח - מדלג`
+                );
+                return;
+            }
+        } catch (err) {
+            console.warn('[Dashboard Reminder] שגיאה בבדיקת כפילות:', err);
+        }
+
+        // שלוף מייל של המציג מספר הטלפונים
+        let presenterEmail = null;
+        try {
+            const hebrewName = presenter.includes(' - ')
+                ? presenter.split(' - ')[0].trim()
+                : presenter.trim();
+
+            const dirRes = await fetch(
+                `/PhoneDirectory/GetEmployeeOrgInfo?name=` +
+                encodeURIComponent(hebrewName),
+                { credentials: 'include' }
+            );
+            const dirData = await dirRes.json();
+
+            if (dirData.success && dirData.employee) {
+                presenterEmail = dirData.employee.email ||
+                                dirData.employee.Email || null;
+            }
+        } catch (err) {
+            console.warn('[Dashboard Reminder] שגיאה בשליפת מייל:', err);
+        }
+
+        if (!presenterEmail) {
+            console.log(
+                `[Dashboard Reminder] ${change.number}: ` +
+                `לא נמצא מייל עבור "${presenter}"`
+            );
+            return;
+        }
+
+        // פורמט שעה ותאריך
+        const timeStr = startDate.toLocaleTimeString('he-IL', {
+            hour: '2-digit', minute: '2-digit'
+        });
+        const dateStr = startDate.toLocaleDateString('he-IL', {
+            day: '2-digit', month: '2-digit', year: 'numeric'
+        });
+
+        const endStr = this._getEffectiveEndTime(change);
+        const endDate = endStr ? this.parseDateWithTime(endStr) : null;
+        const endTimeStr = endDate
+            ? endDate.toLocaleTimeString('he-IL', {
+                hour: '2-digit', minute: '2-digit'
+            })
+            : '';
+
+        // שלח לשרת
+        try {
+            const res = await fetch('/Changes/SendPreActivityReminder', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    toEmail:       presenterEmail,
+                    toName:        presenter,
+                    changeNumber:  change.number,
+                    changeName:    change.name || '',
+                    startTime:     timeStr,
+                    startDate:     dateStr,
+                    endTime:       endTimeStr,
+                    presenters:    presenter,
+                    system:        this._extractSystemName(change.system || ''),
+                    executingTeam: change.executingTeam || '',
+                    link:          change.link || ''
+                })
+            });
+
+            const data = await res.json();
+
+            if (data.success && !data.skipped) {
+                console.log(
+                    `[Dashboard Reminder] ✅ תזכורת נשלחה ל-${presenterEmail} ` +
+                    `עבור ${change.number}`
+                );
+            } else if (data.skipped) {
+                console.log(
+                    `[Dashboard Reminder] ⏭ דולג - ${data.message}`
+                );
+            } else {
+                console.warn(
+                    `[Dashboard Reminder] ❌ שגיאה: ${data.message}`
+                );
+            }
+        } catch (err) {
+            console.warn('[Dashboard Reminder] שגיאת תקשורת:', err);
         }
     }
 
@@ -8827,15 +9572,23 @@ ${hasMultiple
         // *** בנה רשימת מציגים ייחודיים ***
         const presentersMap = new Map();
         this.cabChanges.forEach(c => {
-            if (!c.presenters) return;
-            const name = this.cleanPresenters(c.presenters);
-            if (name && !presentersMap.has(name)) {
+            const decision = this.getCabDecision(c.number);
+            
+            // *** עדיפות ל-presenterOverride מהחלטת ה-CAB ***
+            const name = decision?.presenterOverride?.trim() 
+                || this.cleanPresenters(c.presenters || '');
+            
+            if (!name) return;
+            
+            if (!presentersMap.has(name)) {
                 presentersMap.set(name, {
                     name,
                     changeNumber: c.number,
                     changeName: c.name,
-                    email: null,        // יתמלא מהספר טלפונים
-                    loading: true
+                    email: null,
+                    loading: true,
+                    // *** סמן אם זה override ***
+                    isOverride: !!(decision?.presenterOverride?.trim())
                 });
             }
         });
@@ -8923,24 +9676,39 @@ ${hasMultiple
 
         const listItems = items.map(item => {
             if (item.type === 'link') {
-                return `
-                    <li style="margin:0 0 6px 0;">
-                        <a href="${this.escHtml(item.linkUrl)}"
-                        target="_blank"
-                        style="color:#0078d4; font-weight:bold;">
-                            ${this.escHtml(item.linkText)}
-                        </a>
-                        ${item.afterText 
-                            ? `<span>&nbsp;-&nbsp;${this.escHtml(item.afterText)}</span>` 
-                            : ''}
-                    </li>`;
+                // *** תיקון: אין רווח בין </a> לטקסט שאחריו ***
+                const linkHtml = `<a href="${this.escHtml(item.linkUrl)}" target="_blank" style="color:#0078d4; font-weight:bold;">${this.escHtml(item.linkText)}</a>`;
+                const afterHtml = item.afterText 
+                    ? `<span>&nbsp;-&nbsp;${this.escHtml(item.afterText)}</span>` 
+                    : '';
+                return `<li style="margin:0 0 6px 0;">${linkHtml}${afterHtml}</li>`;
             }
             if (item.type === 'bold') {
+                // *** בנה style לצבע מודגש ***
+                const boldStyle = item.boldColor && item.boldColor !== '#000000'
+                    ? `color:${item.boldColor};`
+                    : '';
+                
+                // *** בנה style לצבע המשך ***
+                const afterStyle = item.afterColor && item.afterColor !== '#000000'
+                    ? `color:${item.afterColor};`
+                    : '';
+
+                const titleHtml = item.boldEnabled
+                    ? `<strong style="${boldStyle}">
+                        ${this.escHtml(item.boldText)}
+                    </strong>`
+                    : `<span style="${boldStyle}">
+                        ${this.escHtml(item.boldText)}
+                    </span>`;
+
                 return `
-                    <li style="margin:0;">
-                        <strong>${this.escHtml(item.boldText)}</strong>
-                        ${item.afterText 
-                            ? ` - ${this.escHtml(item.afterText)}` 
+                    <li style="margin:0 0 6px 0;">
+                        ${titleHtml}
+                        ${item.afterText
+                            ? `<span style="${afterStyle}${item.afterBold ? 'font-weight:bold;' : ''}">
+                                - ${this.escHtml(item.afterText)}
+                            </span>`
                             : ''}
                     </li>`;
             }
@@ -9135,39 +9903,122 @@ ${hasMultiple
             } else if (item.type === 'bold') {
                 typeLabel  = 'סעיף עם טקסט מודגש';
                 fieldsHtml = `
-                    <div>
-                        <label style="font-size:10px; color:#6b7280;
-                                      font-weight:700; display:block;
-                                      margin-bottom:4px;">
-                            טקסט מודגש:
-                        </label>
-                        <input type="text"
-                               class="cd-notice-bold-text"
-                               data-item-id="${itemId}"
-                               value="${this.escHtml(item.boldText || '')}"
-                               style="width:100%; background:#111827;
-                                      border:1px solid #374151; border-radius:6px;
-                                      color:#e0e0e0; padding:7px 10px;
-                                      font-size:12px; direction:rtl;
-                                      box-sizing:border-box;
-                                      font-weight:700;" />
+                    <div style="display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                        <div style="position:relative; display:flex; align-items:center; gap:5px;">
+                            <input type="text"
+                                class="cd-notice-bold-text"
+                                data-item-id="${itemId}"
+                                value="${this.escHtml(item.boldText || '')}"
+                                style="width:100%; background:#111827;
+                                    border:1px solid #374151; border-radius:6px;
+                                    color:#e0e0e0; padding:7px 10px;
+                                    font-size:12px; direction:rtl;
+                                    box-sizing:border-box;
+                                    font-weight:700;" />
+                        </div>
+                        <div>
+                            <label style="font-size:10px; color:#6b7280;
+                                        font-weight:700; display:block;
+                                        margin-bottom:4px;">
+                                צבע מודגש:
+                            </label>
+                            <div style="display:flex; align-items:center; gap:5px;">
+                                <input type="color"
+                                    class="cd-notice-bold-color"
+                                    data-item-id="${itemId}"
+                                    value="${item.boldColor || '#000000'}"
+                                    style="width:36px; height:34px;
+                                            border:1px solid #374151;
+                                            border-radius:6px;
+                                            background:#111827;
+                                            cursor:pointer; padding:2px;" />
+                            <label style="font-size:10px; color:#6b7280; font-weight:700;
+                                display:block; margin-bottom:4px;">
+                                    מודגש:
+                                </label>
+                                <input type="checkbox"
+                                    class="cd-notice-bold-bold"
+                                    data-item-id="${itemId}"
+                                    ${item.boldEnabled !== false ? 'checked' : ''}
+                                />
+                                <button class="cd-notice-color-reset"
+                                        data-item-id="${itemId}"
+                                        data-target="bold"
+                                        title="איפוס לצבע ברירת מחדל"
+                                        style="width:28px; height:34px;
+                                            background:#1f2937;
+                                            border:1px solid #374151;
+                                            border-radius:5px;
+                                            color:#9ca3af;
+                                            cursor:pointer;
+                                            font-size:10px;
+                                            display:flex; align-items:center;
+                                            justify-content:center;">
+                                    ↺
+                                </button>
+                            </div>
+                        </div>
                     </div>
-                    <div style="margin-top:8px;">
-                        <label style="font-size:10px; color:#6b7280;
-                                      font-weight:700; display:block;
-                                      margin-bottom:4px;">
-                            המשך הטקסט:
-                        </label>
-                        <textarea class="cd-notice-after-text"
-                                  data-item-id="${itemId}"
-                                  style="width:100%; min-height:60px;
-                                         background:#111827;
-                                         border:1px solid #374151; border-radius:6px;
-                                         color:#e0e0e0; padding:7px 10px;
-                                         font-size:12px; direction:rtl;
-                                         resize:vertical; font-family:inherit;
-                                         box-sizing:border-box;"
-                        >${this.escHtml(item.afterText || '')}</textarea>
+                    <div style="margin-top:8px; display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                        <div>
+                            <label style="font-size:10px; color:#6b7280;
+                                        font-weight:700; display:block;
+                                        margin-bottom:4px;">
+                                המשך הטקסט:
+                            </label>
+                            <textarea class="cd-notice-after-text"
+                                    data-item-id="${itemId}"
+                                    style="width:100%; min-height:60px;
+                                            background:#111827;
+                                            border:1px solid #374151; border-radius:6px;
+                                            color:#e0e0e0; padding:7px 10px;
+                                            font-size:12px; direction:rtl;
+                                            resize:vertical; font-family:inherit;
+                                            box-sizing:border-box;"
+                            >${this.escHtml(item.afterText || '')}</textarea>
+                        </div>
+                        <div>
+                            <label style="font-size:10px; color:#6b7280;
+                                        font-weight:700; display:block;
+                                        margin-bottom:4px;">
+                                צבע המשך:
+                            </label>
+                            <div style="display:flex; align-items:center; gap:5px;">
+                                <input type="color"
+                                    class="cd-notice-after-color"
+                                    data-item-id="${itemId}"
+                                    value="${item.afterColor || '#000000'}"
+                                    style="width:36px; height:34px;
+                                            border:1px solid #374151;
+                                            border-radius:6px;
+                                            background:#111827;
+                                            cursor:pointer; padding:2px;" />
+                                <label style="font-size:10px; color:#6b7280; font-weight:700;
+                                display:block; margin-bottom:4px;">
+                                    מודגש:
+                                </label>
+                                <input type="checkbox"
+                                    class="cd-notice-after-bold"
+                                    data-item-id="${itemId}"
+                                    ${item.afterBold ? 'checked' : ''}
+                                />
+                                <button class="cd-notice-color-reset"
+                                        data-item-id="${itemId}"
+                                        data-target="after"
+                                        title="איפוס לצבע ברירת מחדל"
+                                        style="width:28px; height:34px;
+                                            background:#1f2937;
+                                            border:1px solid #374151;
+                                            border-radius:5px;
+                                            color:#9ca3af;
+                                            cursor:pointer;
+                                            font-size:10px;
+                                            display:flex; align-items:center;
+                                            justify-content:center;">
+                                    ↺
+                                </button>
+                            </div>
+                        </div>
                     </div>`;
 
             } else {
@@ -9336,9 +10187,31 @@ ${hasMultiple
                 <!-- ===== עורך "לתשומת ליבכם" ===== -->
                 <div>
                     <!-- תיבת הסעיפים - דינמי לפי תבנית שמורה -->
-                    <div id="cdNoticeItemsList" style="...">
+                    <div id="cdNoticeItemsList" style="display:flex; flex-direction:column; gap:8px;">
                         ${initialItemsHtml}
                     </div>
+                    <!-- *** כפתור הוספת סעיף *** -->
+                    <button id="cdAddNoticeItem" style="
+                        margin-top: 8px;
+                        width: 100%;
+                        padding: 8px;
+                        background: rgba(124,58,237,0.1);
+                        border: 1.5px dashed rgba(124,58,237,0.4);
+                        border-radius: 8px;
+                        color: #a78bfa;
+                        font-size: 12px;
+                        font-weight: 700;
+                        cursor: pointer;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 6px;
+                        transition: all 0.2s;
+                    " 
+                    onmouseover="this.style.background='rgba(124,58,237,0.2)';this.style.borderColor='rgba(124,58,237,0.7)'"
+                    onmouseout="this.style.background='rgba(124,58,237,0.1)';this.style.borderColor='rgba(124,58,237,0.4)'">
+                        <i class="fas fa-plus"></i> הוסף סעיף
+                    </button>
                     <!-- תצוגה מקדימה של התיבה -->
                     <div style="margin-top:10px;">
                         <div style="
@@ -9551,36 +10424,109 @@ ${hasMultiple
     // *** כפתורי הסרת סעיף ***
     document.getElementById('cdNoticeItemsList')
         ?.addEventListener('click', (e) => {
-            const removeBtn = e.target.closest('.cd-notice-remove-btn');
-            if (removeBtn) {
-                const itemId = removeBtn.getAttribute('data-item-id');
-                document.querySelector(
-                    `.cd-notice-item[data-item-id="${itemId}"]`
-                )?.remove();
-                this._updateNoticePreview();
-                this._renumberNoticeItems();
-            }
+        const resetBtn = e.target.closest('.cd-notice-color-reset');
+        if (resetBtn) {
+            const itemId = resetBtn.getAttribute('data-item-id');
+            const target = resetBtn.getAttribute('data-target'); // 'bold' | 'after'
+            
+            // *** איפוס צבע ***
+            const colorSelector = target === 'bold'
+                ? `.cd-notice-bold-color[data-item-id="${itemId}"]`
+                : `.cd-notice-after-color[data-item-id="${itemId}"]`;
+            const colorInput = document.querySelector(colorSelector);
+            if (colorInput) colorInput.value = '#000000';
+            
+            // *** איפוס checkbox bold ***
+            const boldSelector = target === 'bold'
+                ? `.cd-notice-bold-bold[data-item-id="${itemId}"]`
+                : `.cd-notice-after-bold[data-item-id="${itemId}"]`;
+            const boldCheckbox = document.querySelector(boldSelector);
+            if (boldCheckbox) boldCheckbox.checked = false;
+            
+            this._updateNoticePreview();
+        }
         });
 
-        document.getElementById('cdCabEmailSaveTemplate')
-            ?.addEventListener('click', async () => {
-                const items = this._collectNoticeItems();
-                if (items.length === 0) {
-                    this._showErrorIndicator('אין סעיפים לשמירה');
-                    return;
-                }
-                
-                // המר לפורמט שמתאים לשרת
-                const serverItems = items.map(item => ({
-                    type:      item.type,
-                    linkText:  item.linkText  || '',
-                    linkUrl:   item.linkUrl   || '',
-                    boldText:  item.boldText  || '',
-                    afterText: item.afterText || ''
-                }));
-                
-                await this.saveCabNoticeTemplate(serverItems);
-            });
+    document.getElementById('cdNoticeItemsList')
+    ?.addEventListener('click', (e) => {
+
+        const resetBtn = e.target.closest('.cd-notice-color-reset');
+        if (resetBtn) {
+            const itemId = resetBtn.getAttribute('data-item-id');
+            const target = resetBtn.getAttribute('data-target'); // 'bold' | 'after'
+            
+            // *** איפוס צבע ***
+            const colorSelector = target === 'bold'
+                ? `.cd-notice-bold-color[data-item-id="${itemId}"]`
+                : `.cd-notice-after-color[data-item-id="${itemId}"]`;
+            const colorInput = document.querySelector(colorSelector);
+            if (colorInput) colorInput.value = '#000000';
+            
+            // *** איפוס checkbox bold ***
+            const boldSelector = target === 'bold'
+                ? `.cd-notice-bold-bold[data-item-id="${itemId}"]`
+                : `.cd-notice-after-bold[data-item-id="${itemId}"]`;
+            const boldCheckbox = document.querySelector(boldSelector);
+            if (boldCheckbox) boldCheckbox.checked = false;
+            
+            this._updateAttEmlNoticePreview();
+            return;
+        }
+        const clearBoldBtn = e.target.closest('.cd-notice-bold-text-clear');
+
+        if (clearBoldBtn) {
+            const itemId = clearBoldBtn.dataset.itemId;
+
+            const itemEl = document.querySelector(
+                `.cd-notice-item[data-item-id="${itemId}"]`
+            );
+
+            if (itemEl) {
+                itemEl.dataset.boldDisabled =
+                    itemEl.dataset.boldDisabled === 'true'
+                        ? 'false'
+                        : 'true';
+            }
+
+            this._updateNoticePreview();
+            return;
+        }
+
+        const removeBtn = e.target.closest('.cd-notice-remove-btn');
+        if (removeBtn) {
+            const itemId = removeBtn.getAttribute('data-item-id');
+            document.querySelector(
+                `.cd-notice-item[data-item-id="${itemId}"]`
+            )?.remove();
+
+            this._updateNoticePreview();
+            this._renumberNoticeItems();
+        }
+    });
+
+    document.getElementById('cdCabEmailSaveTemplate')
+        ?.addEventListener('click', async () => {
+            const items = this._collectNoticeItems();
+            if (items.length === 0) {
+                this._showErrorIndicator('אין סעיפים לשמירה');
+                return;
+            }
+            
+            // המר לפורמט שמתאים לשרת
+            const serverItems = items.map(item => ({
+                type:        item.type,
+                linkText:    item.linkText    || '',
+                linkUrl:     item.linkUrl     || '',
+                boldText:    item.boldText    || '',
+                boldColor:   item.boldColor   || '',
+                boldEnabled: item.boldEnabled !== false, // ← הוסף
+                afterText:   item.afterText   || '',
+                afterColor:  item.afterColor  || '',
+                afterBold:   item.afterBold   || false   // ← הוסף
+            }));
+            
+            await this.saveCabNoticeTemplate(serverItems);
+        });
 
     // *** אירוע שליחה ***
     document.getElementById('cdCabEmailSendBtn')
@@ -9706,11 +10652,31 @@ ${hasMultiple
                         afterText
                     });
                 } else if (boldText) {
-                    // סעיף עם טקסט מודגש
+                    const boldColor = itemEl.querySelector(
+                        `.cd-notice-bold-color[data-item-id="${itemId}"]`
+                    )?.value?.trim() || '';
+
+                    const afterColor = itemEl.querySelector(
+                        `.cd-notice-after-color[data-item-id="${itemId}"]`
+                    )?.value?.trim() || '';
+
+                    // *** הוסף: קריאת checkbox afterBold ***
+                    const afterBold = itemEl.querySelector(
+                        `.cd-notice-after-bold[data-item-id="${itemId}"]`
+                    )?.checked || false;
+
+                    const boldEnabled = itemEl.querySelector(
+                        `.cd-notice-bold-bold[data-item-id="${itemId}"]`
+                    )?.checked ?? true;
+
                     items.push({
                         type: 'bold',
                         boldText,
-                        afterText
+                        boldColor: boldColor !== '#000000' ? boldColor : '',
+                        afterText,
+                        afterColor: afterColor !== '#000000' ? afterColor : '',
+                        afterBold,
+                        boldEnabled
                     });
                 } else if (afterText) {
                     // סעיף טקסט רגיל בלבד
@@ -9754,11 +10720,28 @@ ${hasMultiple
                     </li>`;
             }
             if (item.type === 'bold') {
+                const boldStyle = item.boldColor
+                    ? `color:${this.escHtml(item.boldColor)};`
+                    : 'color:#333;';
+                const afterStyle = item.afterColor
+                    ? `color:${this.escHtml(item.afterColor)};`
+                    : 'color:#333;';
+                const afterWeight = item.afterBold ? 'font-weight:bold;' : '';
+
                 return `
-                    <li style="margin-bottom:6px; font-size:11px; color:#333;">
-                        <strong>${this.escHtml(item.boldText)}</strong>
-                        ${item.afterText 
-                            ? `<span> - ${this.escHtml(item.afterText)}</span>` 
+                    <li style="margin-bottom:6px; font-size:11px;">
+                        <${item.boldEnabled
+                            ? `<strong style="${boldStyle}">
+                                ${this.escHtml(item.boldText)}
+                            </strong>`
+                            : `<span style="${boldStyle}">
+                                ${this.escHtml(item.boldText)}
+                            </span>`
+                        }
+                        ${item.afterText
+                            ? `<span style="${afterStyle}${afterWeight}">
+                                - ${this.escHtml(item.afterText)}
+                            </span>`
                             : ''}
                     </li>`;
             }
@@ -9987,40 +10970,113 @@ ${hasMultiple
 
         } else if (type === 'bold') {
             fieldsHtml = `
-                <div>
-                    <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                display:block; margin-bottom:4px;">
-                        טקסט מודגש:
-                    </label>
-                    <input type="text"
-                        class="cd-notice-bold-text"
-                        data-item-id="${itemId}"
-                        placeholder="כותרת מודגשת..."
-                        style="
-                            width:100%; background:#111827;
-                            border:1px solid #374151; border-radius:6px;
-                            color:#e0e0e0; padding:7px 10px;
-                            font-size:12px; direction:rtl;
-                            box-sizing:border-box; font-weight:700;
-                        " />
-                </div>
-                <div style="margin-top:8px;">
-                    <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                display:block; margin-bottom:4px;">
-                        המשך הטקסט:
-                    </label>
-                    <textarea class="cd-notice-after-text"
+                <div style="display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                    <div>
+                        <label style="font-size:10px; color:#6b7280;
+                                    font-weight:700; display:block;
+                                    margin-bottom:4px;">
+                            טקסט מודגש:
+                        </label>
+                        <input type="text"
+                            class="cd-notice-bold-text"
                             data-item-id="${itemId}"
-                            placeholder="תיאור נוסף..."
+                            placeholder="כותרת מודגשת..."
                             style="
-                                width:100%; min-height:60px;
-                                background:#111827;
+                                width:100%; background:#111827;
                                 border:1px solid #374151; border-radius:6px;
                                 color:#e0e0e0; padding:7px 10px;
                                 font-size:12px; direction:rtl;
-                                resize:vertical; font-family:inherit;
-                                box-sizing:border-box;
-                            "></textarea>
+                                box-sizing:border-box; font-weight:700;
+                            " />
+                    </div>
+                    <div>
+                        <label style="font-size:10px; color:#6b7280;
+                                    font-weight:700; display:block;
+                                    margin-bottom:4px;">
+                            צבע מודגש:
+                        </label>
+                        <div style="display:flex; align-items:center; gap:5px;">
+                            <input type="color"
+                                class="cd-notice-bold-color"
+                                data-item-id="${itemId}"
+                                value="#000000"
+                                style="width:36px; height:34px;
+                                        border:1px solid #374151;
+                                        border-radius:6px;
+                                        background:#111827;
+                                        cursor:pointer; padding:2px;" />
+                            <button class="cd-notice-color-reset"
+                                    data-item-id="${itemId}"
+                                    data-target="bold"
+                                    title="איפוס"
+                                    style="width:28px; height:34px;
+                                        background:#1f2937;
+                                        border:1px solid #374151;
+                                        border-radius:5px; color:#9ca3af;
+                                        cursor:pointer; font-size:10px;
+                                        display:flex; align-items:center;
+                                        justify-content:center;">↺</button>
+                        </div>
+                    </div>
+                </div>
+                <div style="margin-top:8px; display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                    <div>
+                        <label style="font-size:10px; color:#6b7280;
+                                    font-weight:700; display:block;
+                                    margin-bottom:4px;">
+                            המשך הטקסט:
+                        </label>
+                        <textarea class="cd-notice-after-text"
+                                data-item-id="${itemId}"
+                                placeholder="תיאור נוסף..."
+                                style="
+                                    width:100%; min-height:60px;
+                                    background:#111827;
+                                    border:1px solid #374151; border-radius:6px;
+                                    color:#e0e0e0; padding:7px 10px;
+                                    font-size:12px; direction:rtl;
+                                    resize:vertical; font-family:inherit;
+                                    box-sizing:border-box;
+                                "></textarea>
+                    </div>
+                    <div>
+                        <label style="font-size:10px; color:#6b7280;
+                                    font-weight:700; display:block;
+                                    margin-bottom:4px;">
+                            צבע המשך:
+                        </label>
+                        <div style="display:flex; align-items:center; gap:5px;">
+                            <input type="color"
+                                class="cd-notice-after-color"
+                                data-item-id="${itemId}"
+                                value="#000000"
+                                style="width:36px; height:34px;
+                                        border:1px solid #374151;
+                                        border-radius:6px;
+                                        background:#111827;
+                                        cursor:pointer; padding:2px;" />
+                            <label style="font-size:10px; color:#6b7280; font-weight:700;
+                                display:block; margin-bottom:4px;">
+                                מודגש:
+                            </label>
+                            <input type="checkbox"
+                                class="cd-notice-after-bold"
+                                data-item-id="${itemId}"
+                                ${item.afterBold ? 'checked' : ''}
+                            />
+                            <button class="cd-notice-color-reset"
+                                    data-item-id="${itemId}"
+                                    data-target="after"
+                                    title="איפוס"
+                                    style="width:28px; height:34px;
+                                        background:#1f2937;
+                                        border:1px solid #374151;
+                                        border-radius:5px; color:#9ca3af;
+                                        cursor:pointer; font-size:10px;
+                                        display:flex; align-items:center;
+                                        justify-content:center;">↺</button>
+                        </div>
+                    </div>
                 </div>`;
 
         } else {
@@ -10128,7 +11184,10 @@ ${hasMultiple
             const bg = i % 2 === 0 ? '#ffffff' : '#f5f8ff';
             const startStr = this._getEffectiveStartTime(c);
             const dateDisplay = this.formatDateDisplay(startStr);
-            const presenter = this.cleanPresenters(c.presenters || '');
+            const presenter = (() => {
+                const d = this.getCabDecision(c.number);
+                return d?.presenterOverride || this.cleanPresenters(c.presenters || '');
+            })();
 
             tableRows += `
     <tr style="background:${bg};">
@@ -10325,6 +11384,48 @@ ${hasMultiple
         setTimeout(() => URL.revokeObjectURL(url), 1000);
 
         this._showColOrderSaveIndicator('קובץ מייל הורד - פתח ב-Outlook ושלח ✓');
+    }
+
+    // -------------------------------------------------------
+    // שליפת אימייל לפי שם מציג - עם cache
+    // -------------------------------------------------------
+    async _fetchPresenterEmailByName(presenterName) {
+        if (!presenterName) return null;
+        
+        // בדוק cache
+        if (!this._presenterEmailCache) {
+            this._presenterEmailCache = new Map();
+        }
+        
+        const key = presenterName.trim().toLowerCase();
+        if (this._presenterEmailCache.has(key)) {
+            return this._presenterEmailCache.get(key);
+        }
+        
+        // חלץ שם עברי אם יש " - "
+        const hebrewName = presenterName.includes(' - ')
+            ? presenterName.split(' - ')[0].trim()
+            : presenterName.trim();
+        
+        try {
+            const res = await fetch(
+                `/PhoneDirectory/GetEmployeeOrgInfo?name=` +
+                encodeURIComponent(hebrewName),
+                { credentials: 'include' }
+            );
+            const data = await res.json();
+            
+            const email = data.success && data.employee
+                ? (data.employee.email || data.employee.Email || null)
+                : null;
+            
+            this._presenterEmailCache.set(key, email);
+            return email;
+            
+        } catch {
+            this._presenterEmailCache.set(key, null);
+            return null;
+        }
     }
 
     // -------------------------------------------------------
@@ -10558,16 +11659,17 @@ ${hasMultiple
 
         // כפתורי ייצוא
         document.getElementById('cdAttendanceExportWord')
-            ?.addEventListener('click', () => {
+            ?.addEventListener('click', async () => {
                 if (this._lastAttendanceData) {
-                    this.exportAttendanceToWord(this._lastAttendanceData);
+                    await this.exportAttendanceToWord(this._lastAttendanceData);
                 }
             });
 
+        // *** אחרי התיקון - פתח editor בלבד, שלח לשרת רק אחרי הורדה ***
         document.getElementById('cdAttendanceExportEml')
             ?.addEventListener('click', () => {
                 if (this._lastAttendanceData) {
-                    this.sendCabChangesJsonInMail(this._lastAttendanceData)
+                    // *** רק פותח את ה-editor, לא שולח לשרת ***
                     this.exportAttendanceToEml(this._lastAttendanceData);
                 }
             });
@@ -10779,7 +11881,10 @@ ${hasMultiple
             const statusLabel = lastDecision
                 ? this._getDecisionLabelPlain(lastDecision.status)
                 : 'לא טופל';
-
+            const presenter = (() => {
+                const d = this.getCabDecision(c.number);
+                return d?.presenterOverride || this.cleanPresenters(c.presenters || '');
+            })();
             const notes = history.length
                 ? history.map(h =>
                     (h.notes ? `${h.notes}` : '')
@@ -10841,7 +11946,7 @@ ${hasMultiple
                    vertical-align:middle;">
             <strong style="color:#4274d6;">
                 ${this.escHtml(
-                c.presenters ? this.cleanPresenters(c.presenters) : ''
+                presenter
             )}
             </strong>
         </td>
@@ -10928,7 +12033,10 @@ ${hasMultiple
             const statusLabel = lastDecision
                 ? this._getDecisionLabelPlain(lastDecision.status)
                 : 'לא טופל';
-
+            const presenter = (() => {
+                const d = this.getCabDecision(c.number);
+                return d?.presenterOverride || this.cleanPresenters(c.presenters || '');
+            })();
             const notes = history.length
                 ? history.map(h =>
                     (h.notes ? `${h.notes}` : '')
@@ -10983,7 +12091,7 @@ ${hasMultiple
            border:1px solid #aaa; vertical-align:middle;text-align:center;
            font-family:Arial,sans-serif; font-size:10pt;">
             <strong style="color:#4274d6;">
-                ${this.escHtml(c.presenters ? this.cleanPresenters(c.presenters) : '')}
+                ${presenter}
             </strong>
         </td>
         <td style="padding:6px 8px; border:1px solid #aaa; vertical-align:top;
@@ -11001,9 +12109,42 @@ ${hasMultiple
     }
 
     // -------------------------------------------------------
+    // שמירה אוטומטית של קובץ Word לנתיב הרשת
+    // -------------------------------------------------------
+    async _saveWordToNetwork(blob, meetingDate) {
+        try {
+            const formData = new FormData();
+            formData.append(
+                'file',
+                blob,
+                `CAB_Summary_${(meetingDate || '').replace(/\//g, '-')}.doc`
+            );
+            formData.append('meetingDate', meetingDate || '');
+
+            const res = await fetch('/Changes/SaveWordSummaryToNetwork', {
+                method: 'POST',
+                body: formData
+            });
+
+            const data = await res.json();
+
+            if (data.success) {
+                this._showColOrderSaveIndicator(
+                    `קובץ Word נשמר ברשת ✓ | ${data.fileName}`
+                );
+            } else {
+                console.warn('[Word Network Save] שגיאה:', data.message);
+                // *** לא מציגים שגיאה - לא קריטי ***
+            }
+        } catch (err) {
+            console.warn('[Word Network Save] שגיאת תקשורת:', err.message);
+        }
+    }
+
+    // -------------------------------------------------------
     // ייצוא Word (DOC) - דוח נוכחות - טבלאות רחבות
     // -------------------------------------------------------
-    async exportAttendanceToWord(data) {
+    async exportAttendanceToWord(data, saveToNetworkOnly = false) {
         const { participants, domainResult, fileName } = data;
         const { ordered, unknown } = domainResult;
 
@@ -11243,6 +12384,14 @@ ${domainTableHtml}
         const blob = new Blob(['\ufeff' + htmlContent], {
             type: 'application/msword;charset=utf-8'
         });
+
+        // *** שמור לרשת בלבד - ללא הורדה לדפדפן ***
+        if (saveToNetworkOnly) {
+            await this._saveWordToNetwork(blob, meetingDate);
+            return;
+        }
+
+        // *** הורדה רגילה לדפדפן ***
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -11276,7 +12425,10 @@ ${domainTableHtml}
             const history = this.getAllCabDecisions(c.number);
             const lastDecision = history[0] || null;
             const startStr = this._getEffectiveStartTime(c);
-            
+            const presenter = (() => {
+                const d = this.getCabDecision(c.number);
+                return d?.presenterOverride || this.cleanPresenters(c.presenters || '');
+            })();
             return {
                 date: (() => {
                     const d = this.parseDateWithTime(startStr) || this.parseDate(startStr);
@@ -11288,7 +12440,7 @@ ${domainTableHtml}
                 })(),
                 type: lastDecision?.status === 'approved' ? 'maint-start' : 'inc-start',
                 sys: c.name || this._extractSystemName(c.system || '') || '',
-                owner: this.cleanPresenters(c.presenters || ''),
+                owner: presenter,
                 time1: (() => {
                     const d = this.parseDateWithTime(startStr);
                     if (!d) return '00:00';
@@ -11471,43 +12623,126 @@ ${domainTableHtml}
                         >${this.escHtml(item.afterText || '')}</textarea>
                     </div>`;
 
-            } else if (item.type === 'bold') {
-                typeLabel  = 'סעיף עם טקסט מודגש';
-                fieldsHtml = `
-                    <div>
-                        <label style="font-size:10px; color:#6b7280;
-                                      font-weight:700; display:block;
-                                      margin-bottom:4px;">
-                            טקסט מודגש:
-                        </label>
-                        <input type="text"
-                               class="cd-notice-bold-text"
-                               data-item-id="${itemId}"
-                               value="${this.escHtml(item.boldText || '')}"
-                               style="width:100%; background:#111827;
-                                      border:1px solid #374151; border-radius:6px;
-                                      color:#e0e0e0; padding:7px 10px;
-                                      font-size:12px; direction:rtl;
-                                      box-sizing:border-box;
-                                      font-weight:700;" />
-                    </div>
-                    <div style="margin-top:8px;">
-                        <label style="font-size:10px; color:#6b7280;
-                                      font-weight:700; display:block;
-                                      margin-bottom:4px;">
-                            המשך הטקסט:
-                        </label>
-                        <textarea class="cd-notice-after-text"
-                                  data-item-id="${itemId}"
-                                  style="width:100%; min-height:60px;
-                                         background:#111827;
-                                         border:1px solid #374151; border-radius:6px;
-                                         color:#e0e0e0; padding:7px 10px;
-                                         font-size:12px; direction:rtl;
-                                         resize:vertical; font-family:inherit;
-                                         box-sizing:border-box;"
-                        >${this.escHtml(item.afterText || '')}</textarea>
-                    </div>`;
+                } else if (item.type === 'bold') {
+                    typeLabel  = 'סעיף עם טקסט מודגש';
+                    fieldsHtml = `
+                        <div style="display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                            <div style="position:relative; display:flex; align-items:center; gap:5px;">
+                                <input type="text"
+                                    class="cd-notice-bold-text"
+                                    data-item-id="${itemId}"
+                                    value="${this.escHtml(item.boldText || '')}"
+                                    style="width:100%; background:#111827;
+                                        border:1px solid #374151; border-radius:6px;
+                                        color:#e0e0e0; padding:7px 10px;
+                                        font-size:12px; direction:rtl;
+                                        box-sizing:border-box;
+                                        font-weight:700;" />
+                            </div>
+                            <div>
+                                <label style="font-size:10px; color:#6b7280;
+                                            font-weight:700; display:block;
+                                            margin-bottom:4px;">
+                                    צבע מודגש:
+                                </label>
+                                <div style="display:flex; align-items:center; gap:5px;">
+                                    <input type="color"
+                                        class="cd-notice-bold-color"
+                                        data-item-id="${itemId}"
+                                        value="${item.boldColor || '#000000'}"
+                                        style="width:36px; height:34px;
+                                                border:1px solid #374151;
+                                                border-radius:6px;
+                                                background:#111827;
+                                                cursor:pointer; padding:2px;" />
+                                    <label style="font-size:10px; color:#6b7280; font-weight:700;
+                                    display:block; margin-bottom:4px;">
+                                        מודגש:
+                                    </label>
+                                    <input type="checkbox"
+                                        class="cd-notice-bold-bold"
+                                        data-item-id="${itemId}"
+                                        ${item.boldEnabled !== false ? 'checked' : ''}
+                                    />
+                                    <button class="cd-notice-color-reset"
+                                            data-item-id="${itemId}"
+                                            data-target="bold"
+                                            title="איפוס לצבע ברירת מחדל"
+                                            style="width:28px; height:34px;
+                                                background:#1f2937;
+                                                border:1px solid #374151;
+                                                border-radius:5px;
+                                                color:#9ca3af;
+                                                cursor:pointer;
+                                                font-size:10px;
+                                                display:flex; align-items:center;
+                                                justify-content:center;">
+                                        ↺
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <div style="margin-top:8px; display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end;">
+                            <div>
+                                <label style="font-size:10px; color:#6b7280;
+                                            font-weight:700; display:block;
+                                            margin-bottom:4px;">
+                                    המשך הטקסט:
+                                </label>
+                                <textarea class="cd-notice-after-text"
+                                        data-item-id="${itemId}"
+                                        style="width:100%; min-height:60px;
+                                                background:#111827;
+                                                border:1px solid #374151; border-radius:6px;
+                                                color:#e0e0e0; padding:7px 10px;
+                                                font-size:12px; direction:rtl;
+                                                resize:vertical; font-family:inherit;
+                                                box-sizing:border-box;"
+                                >${this.escHtml(item.afterText || '')}</textarea>
+                            </div>
+                            <div>
+                                <label style="font-size:10px; color:#6b7280;
+                                            font-weight:700; display:block;
+                                            margin-bottom:4px;">
+                                    צבע המשך:
+                                </label>
+                                <div style="display:flex; align-items:center; gap:5px;">
+                                    <input type="color"
+                                        class="cd-notice-after-color"
+                                        data-item-id="${itemId}"
+                                        value="${item.afterColor || '#000000'}"
+                                        style="width:36px; height:34px;
+                                                border:1px solid #374151;
+                                                border-radius:6px;
+                                                background:#111827;
+                                                cursor:pointer; padding:2px;" />
+                                    <label style="font-size:10px; color:#6b7280; font-weight:700;
+                                                display:block; margin-bottom:4px;">
+                                        מודגש:
+                                    </label>
+                                    <input type="checkbox"
+                                        class="cd-notice-after-bold"
+                                        data-item-id="${itemId}"
+                                        ${item.afterBold ? 'checked' : ''}
+                                    />
+                                    <button class="cd-notice-color-reset"
+                                            data-item-id="${itemId}"
+                                            data-target="after"
+                                            title="איפוס לצבע ברירת מחדל"
+                                            style="width:28px; height:34px;
+                                                background:#1f2937;
+                                                border:1px solid #374151;
+                                                border-radius:5px;
+                                                color:#9ca3af;
+                                                cursor:pointer;
+                                                font-size:10px;
+                                                display:flex; align-items:center;
+                                                justify-content:center;">
+                                        ↺
+                                    </button>
+                                </div>
+                            </div>
+                        </div>`;
 
             } else {
                 // type === 'text'
@@ -11637,166 +12872,33 @@ ${domainTableHtml}
                 <div>
                     
                     <!-- תיבת הסעיפים - דינמי לפי תבנית שמורה -->
-                    <div id="cdNoticeItemsList" style="...">
+                    <div id="cdNoticeItemsList" style="display:flex; flex-direction:column; gap:8px;">
                         ${initialItemsHtml}
                     </div>
+                    <!-- *** כפתור הוספת סעיף *** -->
+                    <button id="cdAddNoticeItem" style="
+                        margin-top: 8px;
+                        width: 100%;
+                        padding: 8px;
+                        background: rgba(124,58,237,0.1);
+                        border: 1.5px dashed rgba(124,58,237,0.4);
+                        border-radius: 8px;
+                        color: #a78bfa;
+                        font-size: 12px;
+                        font-weight: 700;
+                        cursor: pointer;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 6px;
+                        transition: all 0.2s;
+                    " 
+                    onmouseover="this.style.background='rgba(124,58,237,0.2)';this.style.borderColor='rgba(124,58,237,0.7)'"
+                    onmouseout="this.style.background='rgba(124,58,237,0.1)';this.style.borderColor='rgba(124,58,237,0.4)'">
+                        <i class="fas fa-plus"></i> הוסף סעיף
+                    </button>
 
-                    <!-- תיבת הסעיפים -->
-                    <div id="cdAttEmlNoticeItemsList" style="
-                        display:flex; flex-direction:column; gap:8px;
-                        background:#111827; border:1px solid #374151;
-                        border-radius:10px; padding:12px;
-                    ">
-                        <!-- סעיף 1: עם קישור -->
-                        <div class="cd-notice-item" data-item-id="att_notice_1" style="
-                            background:#1f2937; border:1px solid #374151;
-                            border-radius:8px; padding:12px;
-                        ">
-                            <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
-                                <div style="
-                                    width:22px; height:22px;
-                                    background:rgba(251,191,36,0.2);
-                                    border:1px solid rgba(251,191,36,0.4);
-                                    border-radius:50%;
-                                    display:flex; align-items:center; justify-content:center;
-                                    font-size:11px; font-weight:800; color:#fbbf24;
-                                ">1</div>
-                                <span style="font-size:12px; font-weight:700; color:#d1d5db;">
-                                    סעיף עם קישור
-                                </span>
-                                <button class="cd-notice-remove-btn"
-                                        data-item-id="att_notice_1"
-                                        style="
-                                            margin-right:auto;
-                                            background:rgba(239,68,68,0.1);
-                                            border:1px solid rgba(239,68,68,0.25);
-                                            border-radius:5px; color:#f87171;
-                                            padding:3px 8px; font-size:10px; cursor:pointer;
-                                        ">
-                                    <i class="fas fa-trash-alt"></i> הסר
-                                </button>
-                            </div>
-                            <div style="display:flex; flex-direction:column; gap:8px;">
-                                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                                    <div>
-                                        <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                                    display:block; margin-bottom:4px;">
-                                            טקסט הקישור:
-                                        </label>
-                                        <input type="text"
-                                            class="cd-notice-link-text"
-                                            data-item-id="att_notice_1"
-                                            value="לוח שנה"
-                                            style="
-                                                width:100%; background:#111827;
-                                                border:1px solid #374151; border-radius:6px;
-                                                color:#e0e0e0; padding:7px 10px;
-                                                font-size:12px; direction:rtl; box-sizing:border-box;
-                                            " />
-                                    </div>
-                                    <div>
-                                        <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                                    display:block; margin-bottom:4px;">
-                                            כתובת URL:
-                                        </label>
-                                        <input type="text"
-                                            class="cd-notice-link-url"
-                                            data-item-id="att_notice_1"
-                                            value="https://nocport-p1apw1/dashboards?dashboard=changes"
-                                            style="
-                                                width:100%; background:#111827;
-                                                border:1px solid #374151; border-radius:6px;
-                                                color:#60a5fa; padding:7px 10px;
-                                                font-size:11px; direction:ltr; box-sizing:border-box;
-                                                font-family:monospace;
-                                            " />
-                                    </div>
-                                </div>
-                                <div>
-                                    <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                                display:block; margin-bottom:4px;">
-                                        טקסט אחרי הקישור:
-                                    </label>
-                                    <textarea class="cd-notice-after-text"
-                                            data-item-id="att_notice_1"
-                                            style="
-                                                width:100%; min-height:60px; background:#111827;
-                                                border:1px solid #374151; border-radius:6px;
-                                                color:#e0e0e0; padding:7px 10px; font-size:12px;
-                                                direction:rtl; resize:vertical; font-family:inherit;
-                                                box-sizing:border-box;
-                                            "
-                                    >לפני קביעת שינוי, נא לבדוק בלוח השנה שלא קיים שינוי נוסף באותו תאריך שעלול להתנגש או להפריע.</textarea>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- סעיף 2: טקסט מודגש -->
-                        <div class="cd-notice-item" data-item-id="att_notice_2" style="
-                            background:#1f2937; border:1px solid #374151;
-                            border-radius:8px; padding:12px;
-                        ">
-                            <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
-                                <div style="
-                                    width:22px; height:22px;
-                                    background:rgba(251,191,36,0.2);
-                                    border:1px solid rgba(251,191,36,0.4);
-                                    border-radius:50%;
-                                    display:flex; align-items:center; justify-content:center;
-                                    font-size:11px; font-weight:800; color:#fbbf24;
-                                ">2</div>
-                                <span style="font-size:12px; font-weight:700; color:#d1d5db;">
-                                    סעיף עם טקסט מודגש
-                                </span>
-                                <button class="cd-notice-remove-btn"
-                                        data-item-id="att_notice_2"
-                                        style="
-                                            margin-right:auto;
-                                            background:rgba(239,68,68,0.1);
-                                            border:1px solid rgba(239,68,68,0.25);
-                                            border-radius:5px; color:#f87171;
-                                            padding:3px 8px; font-size:10px; cursor:pointer;
-                                        ">
-                                    <i class="fas fa-trash-alt"></i> הסר
-                                </button>
-                            </div>
-                            <div style="display:flex; flex-direction:column; gap:8px;">
-                                <div>
-                                    <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                                display:block; margin-bottom:4px;">
-                                        טקסט מודגש:
-                                    </label>
-                                    <input type="text"
-                                        class="cd-notice-bold-text"
-                                        data-item-id="att_notice_2"
-                                        value="עדכון NOC על התחלה, סיום או שינוי של כל פעילות"
-                                        style="
-                                            width:100%; background:#111827;
-                                            border:1px solid #374151; border-radius:6px;
-                                            color:#e0e0e0; padding:7px 10px; font-size:12px;
-                                            direction:rtl; box-sizing:border-box; font-weight:700;
-                                        " />
-                                </div>
-                                <div>
-                                    <label style="font-size:10px; color:#6b7280; font-weight:700;
-                                                display:block; margin-bottom:4px;">
-                                        המשך הטקסט:
-                                    </label>
-                                    <textarea class="cd-notice-after-text"
-                                            data-item-id="att_notice_2"
-                                            style="
-                                                width:100%; min-height:60px; background:#111827;
-                                                border:1px solid #374151; border-radius:6px;
-                                                color:#e0e0e0; padding:7px 10px; font-size:12px;
-                                                direction:rtl; resize:vertical; font-family:inherit;
-                                                box-sizing:border-box;
-                                            "
-                                    >נא לעדכן את חדר מחשב לפני ואחרי כל פעילות שמתבצעת.</textarea>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
+                    
                     <!-- תצוגה מקדימה -->
                     <div style="margin-top:10px;">
                         <div style="
@@ -11806,7 +12908,7 @@ ${domainTableHtml}
                             <i class="fas fa-eye" style="margin-left:4px;"></i>
                             תצוגה מקדימה:
                         </div>
-                        <div id="cdAttEmlNoticePreview" style="
+                        <div id="cdNoticePreview" style="
                             background:#fff8e1; border:2px solid #f5a623;
                             border-radius:6px; padding:12px 16px; direction:rtl;
                             font-family:Arial,sans-serif; font-size:12px;
@@ -11816,6 +12918,21 @@ ${domainTableHtml}
 
                 <!-- כפתורי פעולה -->
                 <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:4px;">
+                
+                    <button id="cdCabEmailSaveTemplate"
+                        style="
+                            padding:9px 18px;
+                            background:rgba(34,197,94,0.15);
+                            border:1px solid rgba(34,197,94,0.35);
+                            border-radius:8px; color:#4ade80;
+                            cursor:pointer; font-size:13px; font-weight:700;
+                            display:flex; align-items:center; gap:7px;
+                            transition:all 0.2s;
+                        "
+                        title="שמור את הסעיפים כתבנית ברירת מחדל">
+                        <i class="fas fa-save"></i>
+                        שמור תבנית
+                    </button>    
                     <button onclick="document.getElementById('cdAttendanceEmlEditorModal').remove()"
                         style="
                             padding:9px 18px; background:#374151; border:1px solid #4b5563;
@@ -11845,31 +12962,138 @@ ${domainTableHtml}
         this._updateAttEmlNoticePreview();
 
         // *** אירועי עדכון תצוגה מקדימה ***
-        document.getElementById('cdAttEmlNoticeItemsList')
+        document.getElementById('cdNoticeItemsList')
             ?.addEventListener('input', () => {
                 this._updateAttEmlNoticePreview();
             });
 
         // *** כפתור הוספת סעיף ***
-        document.getElementById('cdAttEmlAddNoticeItem')
+        document.getElementById('cdAddNoticeItem')
             ?.addEventListener('click', () => {
-                this._addAttEmlNoticeItem();
+                this._addNoticeItem(); // ← השתמש בפונקציה הקיימת
             });
 
         // *** כפתורי הסרת סעיף ***
-        document.getElementById('cdAttEmlNoticeItemsList')
+        document.getElementById('cdNoticeItemsList')
             ?.addEventListener('click', (e) => {
                 const removeBtn = e.target.closest('.cd-notice-remove-btn');
                 if (removeBtn) {
                     const itemId = removeBtn.getAttribute('data-item-id');
                     document.querySelector(
-                        `#cdAttEmlNoticeItemsList .cd-notice-item[data-item-id="${itemId}"]`
+                        `#cdNoticeItemsList .cd-notice-item[data-item-id="${itemId}"]`
                     )?.remove();
                     this._updateAttEmlNoticePreview();
-                    this._renumberAttEmlNoticeItems();
+                    this._renumberNoticeItems(); // ← השתמש בפונקציה הקיימת
                 }
             });
 
+
+    document.getElementById('cdNoticeItemsList')
+    ?.addEventListener('click', (e) => {
+
+        const resetBtn = e.target.closest('.cd-notice-color-reset');
+        if (resetBtn) {
+            const itemId = resetBtn.getAttribute('data-item-id');
+            const target = resetBtn.getAttribute('data-target'); // 'bold' | 'after'
+            
+            // *** איפוס צבע ***
+            const colorSelector = target === 'bold'
+                ? `.cd-notice-bold-color[data-item-id="${itemId}"]`
+                : `.cd-notice-after-color[data-item-id="${itemId}"]`;
+            const colorInput = document.querySelector(colorSelector);
+            if (colorInput) colorInput.value = '#000000';
+            
+            // *** איפוס checkbox bold ***
+            const boldSelector = target === 'bold'
+                ? `.cd-notice-bold-bold[data-item-id="${itemId}"]`
+                : `.cd-notice-after-bold[data-item-id="${itemId}"]`;
+            const boldCheckbox = document.querySelector(boldSelector);
+            if (boldCheckbox) boldCheckbox.checked = false;
+            
+            this._updateAttEmlNoticePreview();
+            return;
+        }
+        const clearBoldBtn = e.target.closest('.cd-notice-bold-text-clear');
+
+        if (clearBoldBtn) {
+            const itemId = clearBoldBtn.dataset.itemId;
+
+            const itemEl = document.querySelector(
+                `.cd-notice-item[data-item-id="${itemId}"]`
+            );
+
+            if (itemEl) {
+                itemEl.dataset.boldDisabled =
+                    itemEl.dataset.boldDisabled === 'true'
+                        ? 'false'
+                        : 'true';
+            }
+
+            this._updateNoticePreview();
+            return;
+        }
+
+        const removeBtn = e.target.closest('.cd-notice-remove-btn');
+        if (removeBtn) {
+            const itemId = removeBtn.getAttribute('data-item-id');
+            document.querySelector(
+                `.cd-notice-item[data-item-id="${itemId}"]`
+            )?.remove();
+
+            this._updateNoticePreview();
+            this._renumberNoticeItems();
+        }
+    });
+
+    document.getElementById('cdCabEmailSaveTemplate')
+        ?.addEventListener('click', async () => {
+            const items = this._collectNoticeItems();
+            if (items.length === 0) {
+                this._showErrorIndicator('אין סעיפים לשמירה');
+                return;
+            }
+            
+            // המר לפורמט שמתאים לשרת
+            const serverItems = items.map(item => ({
+                type:        item.type,
+                linkText:    item.linkText    || '',
+                linkUrl:     item.linkUrl     || '',
+                boldText:    item.boldText    || '',
+                boldColor:   item.boldColor   || '',
+                boldEnabled: item.boldEnabled !== false,
+                afterText:   item.afterText   || '',
+                afterColor:  item.afterColor  || '',
+                afterBold:   item.afterBold   || false
+            }));
+            
+            await this.saveCabNoticeTemplate(serverItems);
+        });
+
+            
+
+        document.getElementById('cdCabEmailSaveTemplate')
+            ?.addEventListener('click', async () => {
+                const items = this._collectNoticeItems();
+                if (items.length === 0) {
+                    this._showErrorIndicator('אין סעיפים לשמירה');
+                    return;
+                }
+                
+                // המר לפורמט שמתאים לשרת
+                const serverItems = items.map(item => ({
+                    type:        item.type,
+                    linkText:    item.linkText    || '',
+                    linkUrl:     item.linkUrl     || '',
+                    boldText:    item.boldText    || '',
+                    boldColor:   item.boldColor   || '',
+                    boldEnabled: item.boldEnabled !== false,
+                    afterText:   item.afterText   || '',
+                    afterColor:  item.afterColor  || '',
+                    afterBold:   item.afterBold   || false
+                }));
+                
+                await this.saveCabNoticeTemplate(serverItems);
+            });
         // *** כפתור הורד ***
         document.getElementById('cdAttEmlDownloadBtn')
             ?.addEventListener('click', () => {
@@ -11890,7 +13114,7 @@ ${domainTableHtml}
 
     // *** עדכון תצוגה מקדימה ב-EML editor ***
     _updateAttEmlNoticePreview() {
-        const previewEl = document.getElementById('cdAttEmlNoticePreview');
+        const previewEl = document.getElementById('cdNoticePreview');
         if (!previewEl) return;
 
         const items = this._collectAttEmlNoticeItems();
@@ -11919,11 +13143,28 @@ ${domainTableHtml}
                     </li>`;
             }
             if (item.type === 'bold') {
+                const boldStyle = item.boldColor
+                    ? `color:${this.escHtml(item.boldColor)};`
+                    : 'color:#333;';
+                const afterStyle = item.afterColor
+                    ? `color:${this.escHtml(item.afterColor)};`
+                    : 'color:#333;';
+                const afterWeight = item.afterBold ? 'font-weight:bold;' : '';
+
                 return `
-                    <li style="margin-bottom:6px; font-size:11px; color:#333;">
-                        <strong>${this.escHtml(item.boldText)}</strong>
+                     <li style="margin-bottom:6px; font-size:11px;">
+                        <${item.boldEnabled
+                            ? `<strong style="${boldStyle}">
+                                ${this.escHtml(item.boldText)}
+                            </strong>`
+                            : `<span style="${boldStyle}">
+                                ${this.escHtml(item.boldText)}
+                            </span>`
+                        }
                         ${item.afterText
-                            ? `<span> - ${this.escHtml(item.afterText)}</span>`
+                            ? `<span style="${afterStyle}${afterWeight}">
+                                - ${this.escHtml(item.afterText)}
+                            </span>`
                             : ''}
                     </li>`;
             }
@@ -11946,8 +13187,7 @@ ${domainTableHtml}
     // *** איסוף סעיפים מה-EML editor ***
     _collectAttEmlNoticeItems() {
         const items = [];
-
-        document.querySelectorAll('#cdAttEmlNoticeItemsList .cd-notice-item')
+        document.querySelectorAll('#cdNoticeItemsList .cd-notice-item')
             .forEach(itemEl => {
                 const itemId = itemEl.getAttribute('data-item-id');
 
@@ -11975,10 +13215,30 @@ ${domainTableHtml}
                         afterText
                     });
                 } else if (boldText) {
+                    const boldColor = itemEl.querySelector(
+                        `.cd-notice-bold-color[data-item-id="${itemId}"]`
+                    )?.value?.trim() || '';
+
+                    const afterColor = itemEl.querySelector(
+                        `.cd-notice-after-color[data-item-id="${itemId}"]`
+                    )?.value?.trim() || '';
+
+                    const afterBoldChecked = itemEl.querySelector(
+                        `.cd-notice-after-bold[data-item-id="${itemId}"]`
+                    )?.checked || false;
+
+                    const boldEnabled = itemEl.querySelector(
+                        `.cd-notice-bold-bold[data-item-id="${itemId}"]`
+                    )?.checked ?? true;
+
                     items.push({
                         type: 'bold',
                         boldText,
-                        afterText
+                        boldColor: boldColor !== '#000000' ? boldColor : '',
+                        afterText,
+                        afterColor: afterColor !== '#000000' ? afterColor : '',
+                        afterBold: afterBoldChecked,
+                        boldEnabled: boldEnabled
                     });
                 } else if (afterText) {
                     items.push({ type: 'text', afterText });
@@ -12100,7 +13360,7 @@ ${domainTableHtml}
 
     // *** מספור מחדש בeml editor ***
     _renumberAttEmlNoticeItems() {
-        document.querySelectorAll('#cdAttEmlNoticeItemsList .cd-notice-item')
+        document.querySelectorAll('#cdNoticeItemsList .cd-notice-item')
             .forEach((item, index) => {
                 const numEl = item.querySelector('div[style*="border-radius:50%"]');
                 if (numEl) numEl.textContent = index + 1;
@@ -12108,7 +13368,7 @@ ${domainTableHtml}
     }
 
     // *** יצוא ה-EML עם הסעיפים שנערכו ***
-    _exportAttendanceToEmlWithNotice(data, noticeItems) {
+    async _exportAttendanceToEmlWithNotice(data, noticeItems) {
         const { participants, domainResult, fileName } = data;
         const { ordered, unknown } = domainResult;
 
@@ -12122,14 +13382,100 @@ ${domainTableHtml}
             return `=?UTF-8?B?${btoa(unescape(encodeURIComponent(str)))}?=`;
         };
 
-        const toAddresses = participants.map(p => {
-            if (p.email && p.email.includes('@')) {
-                const encodedName = encodeRfc2047(p.name);
-                return `${encodedName} <${p.email}>`;
-            } else {
-                return encodeRfc2047(p.name);
+        // *** בנה מפה: שם מציג → email (מהמשתתפים שנטענו מ-Teams) ***
+        const participantEmailMap = new Map();
+        participants.forEach(p => {
+            if (p.name && p.email && p.email.includes('@')) {
+                participantEmailMap.set(p.name.trim().toLowerCase(), p.email);
             }
         });
+
+        // *** אסוף את כל האחראים מהחלטות ה-CAB (כולל presenterOverride) ***
+        const cabPresenterNames = new Set();
+        this.cabChanges.forEach(c => {
+            const decision = this.getCabDecision(c.number);
+            const presenter = decision?.presenterOverride?.trim()
+                || this.cleanPresenters(c.presenters || '');
+            if (presenter) cabPresenterNames.add(presenter);
+        });
+
+        // *** שלוף מיילים לאחראים שאינם ברשימת המשתתפים ***
+        const participantNames = new Set(
+            participants.map(p => p.name.trim().toLowerCase())
+        );
+
+        for (const presenterName of cabPresenterNames) {
+            const key = presenterName.trim().toLowerCase();
+            if (!participantNames.has(key)) {
+                // *** קרא ל-_fetchPresenterEmailByName ***
+                const email = await this._fetchPresenterEmailByName(presenterName);
+                if (email) {
+                    // הוסף לרשימת המשתתפים עם האימייל שנשלף
+                    participants.push({
+                        name: presenterName,
+                        email: email,
+                        role: '',
+                        isOverride: true
+                    });
+                }
+            }
+        }
+
+        // *** Map עם מפתח מנורמל למניעת כפילויות ***
+        const toAddressSet = new Map(); // מפתח: שם מנורמל → ערך: כתובת מפורמטת
+
+        const normalizeKey = (name) => 
+            (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+        // ראשית - הוסף משתתפים שיש להם email
+        participants.forEach(p => {
+            const key = normalizeKey(p.name);
+            
+            // *** אם כבר קיים עם email - אל תדרוס ***
+            if (toAddressSet.has(key)) {
+                const existing = toAddressSet.get(key);
+                // רק אם הקיים אין לו email ולנוכחי יש - עדכן
+                if (!existing.includes('@') && p.email?.includes('@')) {
+                    const encodedName = encodeRfc2047(p.name);
+                    toAddressSet.set(key, `${encodedName} <${p.email}>`);
+                }
+                return; // דלג על כפילות
+            }
+
+            if (p.email && p.email.includes('@')) {
+                const encodedName = encodeRfc2047(p.name);
+                toAddressSet.set(key, `${encodedName} <${p.email}>`);
+            } else {
+                toAddressSet.set(key, encodeRfc2047(p.name));
+            }
+        });
+
+        // שנית - אם יש presenterOverride שאינו ברשימת המשתתפים,
+        // נסה לשלוף את האימייל שלו מה-PhoneDirectory
+        for (const presenterName of cabPresenterNames) {
+            if (!toAddressSet.has(presenterName)) {
+                // נסה למצוא ב-participantEmailMap (לפי שם)
+                const emailFromMap = participantEmailMap.get(
+                    presenterName.trim().toLowerCase()
+                );
+                if (emailFromMap) {
+                    const encodedName = encodeRfc2047(presenterName);
+                    toAddressSet.set(
+                        presenterName, 
+                        `${encodedName} <${emailFromMap}>`
+                    );
+                }
+                // אם לא נמצא - הוסף רק שם (ללא email)
+                else {
+                    toAddressSet.set(
+                        presenterName,
+                        encodeRfc2047(presenterName)
+                    );
+                }
+            }
+        }
+
+        const toAddresses = Array.from(toAddressSet.values());
 
         const ccAddresses = [
             'PDL-MANAGEMENTINFORMATIONCAB@menoramivt.net',
@@ -12174,6 +13520,10 @@ ${domainTableHtml}
             else if (lastDecision?.status === 'rejected' ||
                     lastDecision?.status === 'rescheduled') statusColor = '#ba0606';
 
+            const presenter = (() => {
+                const d = this.getCabDecision(c.number);
+                return d?.presenterOverride || this.cleanPresenters(c.presenters || '');
+            })();
             let notesHtml = '';
             if (notes && notes.trim()) {
                 const bullets = notes.split(/[\n;]/).map(b => b.trim()).filter(b => b.length > 0);
@@ -12203,7 +13553,7 @@ ${domainTableHtml}
                 <td style="padding:6px 8px; font-family:Arial,sans-serif;
                         font-size:10pt; border:1px solid #aaa; vertical-align:middle;">
                     <strong style="color:#4274d6;">
-                        ${this.escHtml(c.presenters ? this.cleanPresenters(c.presenters) : '')}
+                        ${presenter}
                     </strong>
                 </td>
                 <td style="padding:6px 8px; font-family:Arial,sans-serif;
@@ -12417,6 +13767,26 @@ ${domainTableHtml}
         setTimeout(() => URL.revokeObjectURL(url), 1000);
 
         this._showColOrderSaveIndicator('קובץ מייל הורד בהצלחה ✓');
+        
+        // *** שמירת Word אוטומטית לרשת (ללא הורדה) ***
+        if (this._lastAttendanceData) {
+            try {
+                await this.exportAttendanceToWord(
+                    this._lastAttendanceData,
+                    true   // saveToNetworkOnly = true
+                );
+            } catch (err) {
+                console.warn('[Word Auto-Save] שגיאה בשמירה לרשת:', err.message);
+            }
+        }
+
+        // *** תיקון: שלח לשרת רק אחרי שהקובץ ירד ***
+        if (this._lastAttendanceData) {
+            // המתן רגע קצר לוודא שהקובץ התחיל להוריד
+            setTimeout(() => {
+                this.sendCabChangesJsonInMail(this._lastAttendanceData);
+            }, 500);
+        }
     }
 
     // -------------------------------------------------------
@@ -13806,6 +15176,292 @@ ${domainTableHtml}
         const day = String(cabDate.getDate()).padStart(2, '0');
         const month = String(cabDate.getMonth() + 1).padStart(2, '0');
         return `CAB Date: ${day}/${month}`;
+    }
+
+    /**
+     * מסנן את רשימת ה-CAB להצגת שינויים של אחראי ספציפי בלבד
+     * @param {string} presenterName - שם האחראי
+     */
+    filterCabByPresenter(presenterName) {
+        if (!presenterName) return;
+
+        // אם כבר מסוננים לפי אותו אחראי - בטל סינון
+        if (this.cabSelectedPresenter === presenterName && document.getElementById('cabPresenterBadge')) {
+            this.clearPresenterFilter();
+            return;
+        }
+
+        this.cabSelectedPresenter = presenterName;
+
+        // שמור רשימה מקורית (רק פעם ראשונה)
+        if (!this._originalCabChanges) {
+            this._originalCabChanges = [...this.cabChanges];
+        }
+
+        // *** שמור את מספר השינוי הנוכחי ***
+        const currentChangeNumber = this.cabChanges[this.cabCurrentIndex]?.number;
+
+        // סנן
+        const filtered = this._originalCabChanges.filter(c => {
+            const cleaned = this.cleanPresenters(c.presenters || '');
+            return cleaned.includes(presenterName);
+        });
+
+        if (filtered.length === 0) {
+            this._showColOrderSaveIndicator(
+                `לא נמצאו שינויים עבור ${presenterName}`
+            );
+            return;
+        }
+
+        this.cabChanges = filtered;
+
+        // *** נסה להישאר על אותו שינוי אם הוא קיים ברשימה המסוננת ***
+        if (currentChangeNumber) {
+            const idxInFiltered = filtered.findIndex(
+                c => c.number === currentChangeNumber
+            );
+            // אם השינוי הנוכחי שייך לאחראי המסונן - הישאר עליו
+            // אחרת - עבור לראשון
+            this.cabCurrentIndex = idxInFiltered !== -1 ? idxInFiltered : 0;
+        } else {
+            this.cabCurrentIndex = 0;
+        }
+
+        // הצג תג
+        this._showPresenterFilterBadge(presenterName, filtered.length, 'filter');
+
+        // רנדר מחדש
+        this.renderCabView();
+    }
+
+    /**
+     * מסמן/מסנן שינויים של אותו אדם ב-CAB
+     * @param {string} presenterName - שם המציג הנבחר
+     * @param {boolean} filterOnly - true=סנן, false=הדגש בלבד
+     */
+    highlightSamePresenterInCab(presenterName, filterOnly = false) {
+        if (!presenterName) return;
+
+        if (filterOnly) {
+            this.filterCabByPresenter(presenterName);
+            return;
+        }
+
+        if (this._originalCabChanges) return;
+
+        this.cabSelectedPresenter = presenterName;
+
+        const matchingNumbers = new Set(
+            this.cabChanges
+                .filter(c => {
+                    const cleaned = this.cleanPresenters(c.presenters || '');
+                    return cleaned.includes(presenterName);
+                })
+                .map(c => c.number)
+        );
+
+        const count = matchingNumbers.size;
+
+        if (count <= 1) {
+            document.querySelectorAll(
+                '.cab2-thumb--presenter-match, .cab2-thumb--presenter-dim'
+            ).forEach(el => {
+                el.classList.remove(
+                    'cab2-thumb--presenter-match',
+                    'cab2-thumb--presenter-dim'
+                );
+            });
+            document.getElementById('cabPresenterBadge')?.remove();
+            this.cabSelectedPresenter = null;
+            return;
+        }
+
+        // *** תיקון: המתן עד שאנימציית הכניסה תסתיים לחלוטין ***
+        const ANIMATION_TOTAL_DURATION = 1500; // ms - יותר מספיק לאנימציה הארוכה ביותר
+
+        const applyHighlight = () => {
+            // הסר סימונים קודמים
+            document.querySelectorAll(
+                '.cab2-thumb--presenter-match, .cab2-thumb--presenter-dim'
+            ).forEach(el => {
+                el.classList.remove(
+                    'cab2-thumb--presenter-match',
+                    'cab2-thumb--presenter-dim'
+                );
+                // *** נקה inline styles שנשארו מהאנימציה ***
+                el.style.opacity = '';
+                el.style.transform = '';
+                el.style.transition = '';
+            });
+
+            // סמן thumbnails
+            document.querySelectorAll('.cab2-thumb').forEach(thumb => {
+                const idx = parseInt(thumb.getAttribute('data-index'));
+                if (isNaN(idx)) return;
+
+                const change = this.cabChanges[idx];
+                if (!change) return;
+
+                // *** נקה inline styles לפני הוספת קלאס ***
+                thumb.style.opacity = '';
+                thumb.style.transform = '';
+                thumb.style.transition = '';
+
+                if (matchingNumbers.has(change.number)) {
+                    thumb.classList.add('cab2-thumb--presenter-match');
+                } else {
+                    thumb.classList.add('cab2-thumb--presenter-dim');
+                }
+            });
+        };
+
+        // *** בדוק אם אנימציה פעילה ***
+        const thumbsEl = document.querySelector('.cab2-thumb');
+        const hasInlineOpacity = thumbsEl && thumbsEl.style.opacity !== '';
+        
+        if (hasInlineOpacity) {
+            // אם יש אנימציה פעילה - המתן לסיומה
+            setTimeout(applyHighlight, ANIMATION_TOTAL_DURATION);
+        } else {
+            // אין אנימציה - הפעל מיד
+            applyHighlight();
+        }
+    }
+
+    /**
+     * מציג רק שינויים של מציג ספציפי ב-CAB
+     */
+    _renderCabFilteredByPresenter(presenterName, matchingChanges) {
+        if (!matchingChanges || matchingChanges.length === 0) {
+            this._showColOrderSaveIndicator(
+                `לא נמצאו שינויים עבור ${presenterName}`
+            );
+            return;
+        }
+
+        // שמור את הרשימה המקורית
+        if (!this._originalCabChanges) {
+            this._originalCabChanges = [...this.cabChanges];
+        }
+
+        // סנן
+        this.cabChanges = matchingChanges;
+        this.cabCurrentIndex = 0;
+
+        // הצג תג עם אפשרות ביטול
+        this._showPresenterFilterBadge(presenterName, matchingChanges.length);
+
+        // רנדר מחדש
+        this.renderCabView();
+    }
+
+    /**
+     * מסמן thumbnails ב-CAB לפי מציג
+     */
+    _markCabRowsByPresenter(presenterName, matchingChanges) {
+        const matchingNumbers = new Set(
+            matchingChanges.map(c => c.number)
+        );
+
+        // הסר סימונים קודמים
+        document.querySelectorAll(
+            '.cab2-thumb--presenter-match, .cab2-thumb--presenter-dim'
+        ).forEach(el => {
+            el.classList.remove(
+                'cab2-thumb--presenter-match',
+                'cab2-thumb--presenter-dim'
+            );
+        });
+
+        // סמן thumbnails
+        document.querySelectorAll('.cab2-thumb').forEach(thumb => {
+            const idx = parseInt(thumb.getAttribute('data-index'));
+            if (isNaN(idx)) return;
+
+            const change = this.cabChanges[idx];
+            if (!change) return;
+
+            if (matchingNumbers.has(change.number)) {
+                thumb.classList.add('cab2-thumb--presenter-match');
+            } else {
+                thumb.classList.add('cab2-thumb--presenter-dim');
+            }
+        });
+
+        // הצג תג
+        this._showPresenterFilterBadge(presenterName, matchingChanges.length);
+    }
+
+    /**
+     * מציג תג סינון/הדגשה עם שם האחראי
+     * @param {string} presenterName
+     * @param {number} count
+     * @param {'filter'|'highlight'} mode
+     */
+    _showPresenterFilterBadge(presenterName, count, mode = 'highlight') {
+        document.getElementById('cabPresenterBadge')?.remove();
+
+        const isFilter = mode === 'filter';
+
+        const badge = document.createElement('div');
+        badge.id = 'cabPresenterBadge';
+
+        badge.innerHTML = `
+            <i class="fas fa-${isFilter ? 'filter' : 'highlighter'}"></i>
+            <span>
+                ${isFilter ? 'מסונן' : 'מודגש'}: 
+                <strong>${presenterName}</strong>
+            </span>
+            <span class="cab-badge-count">${count} שינויים</span>
+            <button 
+                onclick="window.changesDashboard.clearPresenterFilter()"
+                title="נקה ${isFilter ? 'סינון' : 'הדגשה'}">
+                ✕
+            </button>
+        `;
+        document.body.appendChild(badge);
+    }
+
+    /**
+     * מנקה סינון מציג
+     */
+    clearPresenterFilter() {
+        this.cabSelectedPresenter = null;
+
+        // הסר תג
+        document.getElementById('cabPresenterBadge')?.remove();
+
+        // הסר הדגשות מ-thumbnails
+        document.querySelectorAll(
+            '.cab2-thumb--presenter-match, .cab2-thumb--presenter-dim'
+        ).forEach(el => {
+            el.classList.remove(
+                'cab2-thumb--presenter-match',
+                'cab2-thumb--presenter-dim'
+            );
+        });
+
+        // שחזר רשימה מקורית אם הייתה סינון
+        if (this._originalCabChanges) {
+            // *** שמור את מספר השינוי הנוכחי לפני השחזור ***
+            const currentChangeNumber = this.cabChanges[this.cabCurrentIndex]?.number;
+
+            this.cabChanges = [...this._originalCabChanges];
+            this._originalCabChanges = null;
+
+            // *** מצא את האינדקס של השינוי הנוכחי ברשימה המשוחזרת ***
+            if (currentChangeNumber) {
+                const restoredIdx = this.cabChanges.findIndex(
+                    c => c.number === currentChangeNumber
+                );
+                this.cabCurrentIndex = restoredIdx !== -1 ? restoredIdx : 0;
+            } else {
+                this.cabCurrentIndex = 0;
+            }
+
+            this.renderCabView();
+        }
     }
 
     // -------------------------------------------------------
@@ -24035,6 +25691,462 @@ ${domainTableHtml}
         background: #fff5f5;
         border-color: #fca5a5;
         color: #dc2626;
+    }
+    
+    /* ===== MULTI-DAY EVENTS ===== */
+
+    /* יום ראשון של פעילות רב-יומית */
+    .cd-chg-multiday-start {
+        border-radius: 4px 0 0 4px !important;
+        border-left: none !important;
+        background: linear-gradient(90deg, #4c1d95, #6d28d9) !important;
+        position: relative;
+    }
+
+    .cd-chg-multiday-start::after {
+        content: '▶';
+        position: absolute;
+        left: -1px;
+        top: 50%;
+        transform: translateY(-50%);
+        font-size: 7px;
+        color: #a78bfa;
+        opacity: 0.7;
+    }
+
+    /* ימי אמצע */
+    .cd-chg-multiday-middle {
+        border-radius: 0 !important;
+        border-right: none !important;
+        border-left: none !important;
+        background: #5b21b6 !important;
+        opacity: 0.85;
+        margin-right: -1px;
+        margin-left: -1px;
+    }
+
+    /* יום אחרון */
+    .cd-chg-multiday-end {
+        border-radius: 0 4px 4px 0 !important;
+        border-right: none !important;
+        background: linear-gradient(90deg, #6d28d9, #4c1d95) !important;
+        position: relative;
+    }
+
+    .cd-chg-multiday-end::before {
+        content: '◀ מסתיים';
+        color: #a78bfa;
+        font-size: 9px;
+        font-weight: 700;
+        opacity: 0.8;
+        margin-left: 4px;
+    }
+
+    /* hover על פעילות רב-יומית */
+    .cd-chg-multiday-start:hover,
+    .cd-chg-multiday-middle:hover,
+    .cd-chg-multiday-end:hover {
+        background: #7c3aed !important;
+        opacity: 1;
+        filter: brightness(1.15);
+    }
+
+    /* טקסט בפעילות רב-יומית */
+    .cd-chg-multiday-start .cd-chg-num,
+    .cd-chg-multiday-middle .cd-chg-num,
+    .cd-chg-multiday-end .cd-chg-num {
+        color: #e9d5ff !important;
+        font-weight: 800;
+    }
+
+    .cd-chg-multiday-start .cd-chg-name,
+    .cd-chg-multiday-middle .cd-chg-name,
+    .cd-chg-multiday-end .cd-chg-name {
+        color: #ddd6fe !important;
+    }
+
+    /* הסתר מספר שינוי בימי אמצע וסוף - מבלבל */
+    .cd-chg-multiday-middle .cd-chg-num,
+    .cd-chg-multiday-end .cd-chg-num {
+        display: none;
+    }
+
+    .cd-chg-multiday-middle .cd-chg-name,
+    .cd-chg-multiday-end .cd-chg-name {
+        color: #c4b5fd !important;
+        font-style: italic;
+        font-size: 10px;
+    }
+
+    /* תג "ממשיך" לימי אמצע */
+    .cd-chg-multiday-middle::before {
+        content: '↔ המשך';
+        font-size: 9px;
+        color: #c4b5fd;
+        font-weight: 700;
+        opacity: 0.8;
+        margin-left: 4px;
+    }
+
+    /* גבול עליון צבעוני לתאים עם פעילות רב-יומית */
+    .cd-cal-day:has(.cd-chg-multiday-start),
+    .cd-cal-day:has(.cd-chg-multiday-middle),
+    .cd-cal-day:has(.cd-chg-multiday-end) {
+        border-top: 2px solid rgba(124, 58, 237, 0.4) !important;
+    }
+
+    /* ===== LIGHT MODE ===== */
+    [data-theme="light"] .cd-chg-multiday-start {
+        background: linear-gradient(90deg, #7c3aed, #8b5cf6) !important;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-middle {
+        background: #8b5cf6 !important;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-end {
+        background: linear-gradient(90deg, #8b5cf6, #7c3aed) !important;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-start .cd-chg-num,
+    [data-theme="light"] .cd-chg-multiday-middle .cd-chg-num,
+    [data-theme="light"] .cd-chg-multiday-end .cd-chg-num {
+        color: #ffffff !important;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-start .cd-chg-name,
+    [data-theme="light"] .cd-chg-multiday-middle .cd-chg-name,
+    [data-theme="light"] .cd-chg-multiday-end .cd-chg-name {
+        color: #f3e8ff !important;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-start::after,
+    [data-theme="light"] .cd-chg-multiday-end::before {
+        color: #fff;
+    }
+
+    [data-theme="light"] .cd-chg-multiday-middle::before {
+        color: #ede9fe;
+    }
+
+    [data-theme="light"] .cd-cal-day:has(.cd-chg-multiday-start),
+    [data-theme="light"] .cd-cal-day:has(.cd-chg-multiday-middle),
+    [data-theme="light"] .cd-cal-day:has(.cd-chg-multiday-end) {
+        border-top: 2px solid rgba(124, 58, 237, 0.35) !important;
+    }
+
+    /* ===== PRESENTER FILTER BADGE ===== */
+    #cabPresenterBadge {
+        position: fixed;
+        bottom: 95px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: linear-gradient(135deg, #320F5B, #7c3aed);
+        color: white;
+        padding: 8px 16px 8px 10px;
+        border-radius: 20px;
+        font-size: 0.85rem;
+        font-weight: 700;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        box-shadow:
+            0 4px 20px rgba(124, 58, 237, 0.5),
+            0 0 0 1px rgba(255,255,255,0.1);
+        direction: rtl;
+        animation: cabBadgeIn 0.3s cubic-bezier(0.34,1.56,0.64,1);
+        white-space: nowrap;
+        border: 1px solid rgba(255,255,255,0.15);
+    }
+
+    @keyframes cabBadgeIn {
+        from {
+            opacity: 0;
+            transform: translateX(-50%) translateY(-12px) scale(0.85);
+        }
+        to {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0) scale(1);
+        }
+    }
+
+    #cabPresenterBadge i {
+        font-size: 0.9rem;
+        opacity: 0.9;
+        flex-shrink: 0;
+    }
+
+    #cabPresenterBadge strong {
+        color: #e9d5ff;
+        font-weight: 800;
+    }
+
+    /* כפתור ✕ בתג */
+    #cabPresenterBadge button {
+        background: rgba(255,255,255,0.15);
+        border: 1px solid rgba(255,255,255,0.25);
+        color: white;
+        border-radius: 50%;
+        width: 22px;
+        height: 22px;
+        cursor: pointer;
+        font-size: 0.75rem;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: all 0.2s;
+        flex-shrink: 0;
+        padding: 0;
+        line-height: 1;
+    }
+
+    #cabPresenterBadge button:hover {
+        background: rgba(239, 68, 68, 0.5);
+        border-color: rgba(239, 68, 68, 0.7);
+        transform: scale(1.1);
+    }
+
+    /* ---- Light Mode ---- */
+    [data-theme="light"] #cabPresenterBadge {
+        background: linear-gradient(135deg, #5b21b6, #7c3aed);
+        box-shadow:
+            0 4px 16px rgba(124, 58, 237, 0.35),
+            0 0 0 1px rgba(255,255,255,0.2);
+    }
+
+    /* ===== FILTER PRESENTER BUTTON ===== */
+    .filter-presenter-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        background: rgba(124, 58, 237, 0.12);
+        border: 1px solid rgba(124, 58, 237, 0.3);
+        border-radius: 5px;
+        color: #a78bfa;
+        cursor: pointer;
+        font-size: 10px;
+        transition: all 0.2s;
+        flex-shrink: 0;
+    }
+
+    .filter-presenter-btn:hover {
+        background: rgba(124, 58, 237, 0.28);
+        border-color: rgba(124, 58, 237, 0.6);
+        color: #fff;
+        transform: scale(1.1);
+        box-shadow: 0 2px 8px rgba(124, 58, 237, 0.3);
+    }
+
+    /* ---- Light Mode ---- */
+    [data-theme="light"] .filter-presenter-btn {
+        background: rgba(124, 58, 237, 0.07);
+        border-color: rgba(124, 58, 237, 0.2);
+        color: #7c3aed;
+    }
+
+    [data-theme="light"] .filter-presenter-btn:hover {
+        background: rgba(124, 58, 237, 0.18);
+        border-color: rgba(124, 58, 237, 0.5);
+        color: #5b21b6;
+    }
+    /* ===== PRESENTER FILTER / HIGHLIGHT ===== */
+
+    @keyframes presenterDot {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50%       { opacity: 0.6; transform: scale(0.8); }
+    }
+
+    /* thumbnail מעומעם */
+    .cab2-thumb--presenter-dim {
+        opacity: 0.45 !important;
+        filter: grayscale(20%) !important;
+        transform: scale(0.97) !important;
+        transition: all 0.25s ease;
+    }
+
+    /* hover על מודגש */
+    .cab2-thumb--presenter-match:hover {
+        transform: translateY(-3px) scale(1.04) !important;
+        box-shadow:
+            0 0 0 3px rgba(124, 58, 237, 0.3),
+            0 8px 20px rgba(124, 58, 237, 0.5) !important;
+    }
+
+    [data-theme="light"] .cab2-thumb--presenter-dim {
+        opacity: 0.45 !important;
+    }
+
+    /* ===== PRESENTER BADGE ===== */
+    #cabPresenterBadge {
+        animation: cabBadgeIn 0.3s cubic-bezier(0.34,1.56,0.64,1);
+    }
+
+    @keyframes cabBadgeIn {
+        from {
+            opacity: 0;
+            transform: translateX(-50%) translateY(-10px) scale(0.88);
+        }
+        to {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0) scale(1);
+        }
+    }
+
+    #cabPresenterBadge strong {
+        color: #e9d5ff;
+        font-weight: 800;
+    }
+
+    .cab-badge-count {
+        background: rgba(255,255,255,0.18);
+        border: 1px solid rgba(255,255,255,0.25);
+        border-radius: 12px;
+        padding: 1px 9px;
+        font-size: 11px;
+        font-weight: 800;
+    }
+
+    #cabPresenterBadge button {
+        background: rgba(255,255,255,0.15);
+        border: 1px solid rgba(255,255,255,0.25);
+        color: white;
+        border-radius: 50%;
+        width: 22px;
+        height: 22px;
+        cursor: pointer;
+        font-size: 11px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: all 0.2s;
+        flex-shrink: 0;
+        padding: 0;
+        line-height: 1;
+    }
+
+    #cabPresenterBadge button:hover {
+        background: rgba(239,68,68,0.5);
+        border-color: rgba(239,68,68,0.7);
+        transform: scale(1.15) rotate(90deg);
+    }
+
+    /* ===== FILTER PRESENTER BUTTON ===== */
+    .filter-presenter-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        background: rgba(124, 58, 237, 0.12);
+        border: 1px solid rgba(124, 58, 237, 0.3);
+        border-radius: 5px;
+        color: #a78bfa;
+        cursor: pointer;
+        font-size: 10px;
+        transition: all 0.2s;
+        flex-shrink: 0;
+    }
+
+    .filter-presenter-btn:hover {
+        background: rgba(124, 58, 237, 0.28);
+        border-color: rgba(124, 58, 237, 0.6);
+        color: #fff;
+        transform: scale(1.12);
+        box-shadow: 0 2px 8px rgba(124, 58, 237, 0.35);
+    }
+
+    /* כפתור פעיל (סינון פעיל) */
+    .filter-presenter-btn--active {
+        background: rgba(124, 58, 237, 0.35) !important;
+        border-color: #7c3aed !important;
+        color: #fff !important;
+        box-shadow: 0 0 0 2px rgba(124,58,237,0.25) !important;
+    }
+
+    /* ---- Light Mode ---- */
+    [data-theme="light"] .filter-presenter-btn {
+        background: rgba(124, 58, 237, 0.07);
+        border-color: rgba(124, 58, 237, 0.2);
+        color: #7c3aed;
+    }
+
+    [data-theme="light"] .filter-presenter-btn:hover {
+        background: rgba(124, 58, 237, 0.18);
+        border-color: rgba(124, 58, 237, 0.5);
+        color: #5b21b6;
+    }
+
+    /* ===== CAB CONFLICT HIGHLIGHT ===== */
+
+    /* באנר התנגשות מתחת ל-topbar */
+    .cab2-conflict-banner {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 16px;
+        background: rgba(239,68,68,0.12);
+        border-bottom: 1px solid rgba(239,68,68,0.35);
+        color: #f87171;
+        font-size: 13px;
+        font-weight: 700;
+        flex-shrink: 0;
+        animation: cdSlideDown 0.3s ease;
+    }
+
+    .cab2-conflict-banner i {
+        font-size: 15px;
+        animation: cabConflictBolt 1.5s ease-in-out infinite;
+        flex-shrink: 0;
+    }
+
+    @keyframes cabConflictBolt {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50%       { opacity: 0.6; transform: scale(1.2); }
+    }
+
+    .cab2-conflict-banner-text {
+        flex: 1;
+    }
+
+    .cab2-conflict-banner-numbers {
+        font-size: 11px;
+        opacity: 0.8;
+        margin-top: 2px;
+        font-weight: 500;
+    }
+
+    /* Light mode */
+    [data-theme="light"] .cab2-root--conflict {
+        border-color: #dc2626 !important;
+        box-shadow: 0 0 0 2px rgba(220,38,38,0.2),
+                    inset 0 0 0 1px rgba(220,38,38,0.12) !important;
+    }
+
+    [data-theme="light"] .cab2-conflict-banner {
+        background: rgba(220,38,38,0.08);
+        border-bottom-color: rgba(220,38,68,0.25);
+        color: #dc2626;
+    }
+        /* מסגרת אדומה מהבהבת על thumbnail עם התנגשות */
+    .cab2-thumb--conflict-active {
+        border: 2px solid #ef4444 !important;
+        box-shadow: 0 0 0 2px rgba(239,68,68,0.3),
+                    0 0 10px rgba(239,68,68,0.4) !important;
+        animation: cabThumbConflictPulse 1.8s ease-in-out infinite;
+    }
+
+    @keyframes cabThumbConflictPulse {
+        0%, 100% { 
+            box-shadow: 0 0 0 2px rgba(239,68,68,0.3),
+                        0 0 8px rgba(239,68,68,0.3); 
+        }
+        50% { 
+            box-shadow: 0 0 0 3px rgba(239,68,68,0.6),
+                        0 0 16px rgba(239,68,68,0.5); 
+        }
     }
             `;
         document.head.appendChild(style);

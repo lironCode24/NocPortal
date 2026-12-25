@@ -20,13 +20,16 @@ namespace NocPortal.Models
         /// <summary>How many racks to generate on a newly added row.</summary>
         public int RacksPerRow { get; set; } = 4;
         public List<RoomRow> Rows { get; set; } = new();
+        public string? ImageBase64 { get; set; }  // ← הוסף
+        public string? ImageMimeType { get; set; } // ← הוסף
     }
 
     public class RoomRow
     {
-        public string Id { get; set; } = string.Empty;
-        public string RoomId { get; set; } = string.Empty;
+        public string Id { get; set; } = "";
+        public string RoomId { get; set; } = "";
         public int Index { get; set; }
+        public int RacksPerRow { get; set; } = 0;
         public List<RoomRack> Racks { get; set; } = new();
     }
 
@@ -58,6 +61,7 @@ namespace NocPortal.Models
         public int DefaultUSize { get; set; }
         public int RacksPerRow { get; set; }
         public bool ConfirmDestructive { get; set; }
+        public Dictionary<string, int>? RowRacksOverride { get; set; }
     }
 
     public class AddRackRequest

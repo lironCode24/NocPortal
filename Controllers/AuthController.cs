@@ -32,23 +32,454 @@ namespace NocPortal.Controllers
             _secrets           = secrets;
         }
 
+        // ── Browser Required ───────────────────────────────────────────
+        [HttpGet]
+        [AllowAnonymous]
+        public IActionResult BrowserRequired()
+            => Content("נדרש דפדפן Chrome", "text/plain; charset=utf-8");
+
         // ── עזר: שליפת IP ─────────────────────────────────────────────
         private string GetClientIp()
             => HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
-        // ── Login GET ──────────────────────────────────────────────────
+        // ── Login GET ──────────────────────────────────────────────
         [HttpGet]
-        public IActionResult Login()
+        public async Task<IActionResult> Login(string? returnUrl = null)
         {
-            if (User.Identity?.IsAuthenticated == true)
+
+            //  קרא כל Header בנפרד ובדוק אם ריק
+            var ssoUsername =
+                // נסה X-Remote-User
+                (!string.IsNullOrWhiteSpace(Request.Headers["X-Remote-User"]))
+                    ? Request.Headers["X-Remote-User"].ToString().Trim()
+                // נסה REMOTE_USER
+                : (!string.IsNullOrWhiteSpace(Request.Headers["REMOTE_USER"]))
+                    ? Request.Headers["REMOTE_USER"].ToString().Trim()
+                // נסה X-Forwarded-User
+                : (!string.IsNullOrWhiteSpace(Request.Headers["X-Forwarded-User"]))
+                    ? Request.Headers["X-Forwarded-User"].ToString().Trim()
+                // נסה uid (שם שמופיע בלוגים שלך!)
+                : (!string.IsNullOrWhiteSpace(Request.Headers["uid"]))
+                    ? Request.Headers["uid"].ToString().Trim()
+                // נסה X-Auth-User
+                : (!string.IsNullOrWhiteSpace(Request.Headers["X-Auth-User"]))
+                    ? Request.Headers["X-Auth-User"].ToString().Trim()
+                : null;
+
+            if (!string.IsNullOrWhiteSpace(ssoUsername))
             {
-                if (User.IsInRole("NOC") || User.IsInRole("Admin"))
-                    return RedirectToAction("Index", "Home");
-                else
-                    return RedirectToAction("Index", "Dashboards");
+                return await HandleSsoLogin(ssoUsername, returnUrl);
             }
 
+            if (User.Identity?.IsAuthenticated == true)
+            {
+                var role = User.FindFirstValue(ClaimTypes.Role) ?? "";
+
+                if (role == "NOC" || role == "Admin")
+                    return RedirectToAction("Index", "Home");
+
+                if (role == "Dashboard")
+                    return RedirectToAction("Index", "Dashboards");
+
+                return RedirectToAction("Index", "Home");
+            }
             return View(new LoginViewModel());
+        }
+
+        // ══════════════════════════════════════════════════════════════
+        // SSO LOGIN - כניסה אוטומטית דרך F5
+        // ══════════════════════════════════════════════════════════════
+        private async Task<IActionResult> HandleSsoLogin(string ssoUsername,string? returnUrl = null)
+        {
+            ssoUsername = ssoUsername.Trim();
+
+            // ── חפש משתמש קיים ───────────────────────────────────────
+            var user = _userService.GetUserByUsername(ssoUsername);
+            if (user == null)
+            {
+                var hebrewName = GetHebrewNameFromPhoneDirectory(ssoUsername);
+
+                // ── NEW: אם לא נמצא שם עברי - לא יוצרים משתמש, מתנתקים וחוזרים ──
+                if (string.IsNullOrWhiteSpace(hebrewName))
+                {
+                    _auditLog.Log(new AuditLogEntry
+                    {
+                        EventType = "SSO_NAME_NOT_FOUND",
+                        Username  = ssoUsername,
+                        UserId    = "",
+                        IpAddress = GetClientIp(),
+                        Details   = $"SSO: לא נמצא שם עברי למשתמש חדש '{ssoUsername}' - בוטלה יצירת משתמש",
+                        Success   = false
+                    });
+
+                    await HttpContext.SignOutAsync(
+                        CookieAuthenticationDefaults.AuthenticationScheme);
+
+                    if (!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl))
+                        return Redirect(returnUrl);
+
+                    return View("Login", new LoginViewModel
+                    {
+                        ErrorMessage = "לא נמצא שם עברי במערכת. פנה למנהל מערכת."
+                    });
+                }
+
+                var (created, msg) = _userService.CreateSsoUser(
+                    ssoUsername,
+                    role:        "Dashboard",
+                    displayName: hebrewName);
+
+                if (!created)
+                {
+                    _logger.LogError(
+                        "SSO: יצירת משתמש {Username} נכשלה: {Msg}",
+                        ssoUsername, msg);
+
+                    return View("Login", new LoginViewModel
+                    {
+                        ErrorMessage = "שגיאה בכניסה אוטומטית. פנה למנהל מערכת."
+                    });
+                }
+
+                user = _userService.GetUserByUsername(ssoUsername);
+            }
+            else
+            {
+                bool displayNameLooksLikeUsername =
+                    string.Equals(
+                        user.DisplayName?.Trim(),
+                        user.Username?.Trim(),
+                        StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(user.DisplayName)
+                    || !user.DisplayName!.Contains(' ');
+
+                if (displayNameLooksLikeUsername)
+                {
+                    var hebrewName = GetHebrewNameFromPhoneDirectory(ssoUsername);
+
+                    if (!string.IsNullOrWhiteSpace(hebrewName) &&
+                        !string.Equals(hebrewName, ssoUsername,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        var oldDisplayName = user.DisplayName;
+                        user.DisplayName = hebrewName;
+                        _userService.Update(user);
+
+                        _auditLog.Log(new AuditLogEntry
+                        {
+                            EventType = "SSO_NAME_UPDATED",
+                            Username  = ssoUsername,
+                            UserId    = user.Id,
+                            IpAddress = GetClientIp(),
+                            Details   = $"SSO: עודכן DisplayName: '{oldDisplayName}' → '{hebrewName}'",
+                            Success   = true
+                        });
+                    }
+                    else
+                    {
+                        //  לוג כשלא נמצא שם עברי
+                        _auditLog.Log(new AuditLogEntry
+                        {
+                            EventType = "SSO_DEBUG",
+                            Username  = ssoUsername,
+                            UserId    = user.Id,
+                            IpAddress = GetClientIp(),
+                            Details   = $"SSO: לא נמצא שם עברי עבור '{ssoUsername}' - נשאר: '{user.DisplayName}'",
+                            Success   = false
+                        });
+                    }
+                }
+            }
+
+            if (user == null)
+            {
+                return View("Login", new LoginViewModel
+                {
+                    ErrorMessage = "שגיאה בכניסה. פנה למנהל מערכת."
+                });
+            }
+
+            // ── בנה Claims ───────────────────────────────────────────
+            var claims = new List<Claim>
+            {
+                new Claim(ClaimTypes.Name,       user.Username),
+                new Claim(ClaimTypes.Role,       user.Role.ToString()),
+                new Claim("DisplayName",         user.DisplayName),
+                new Claim("UserId",              user.Id),
+                new Claim("MustChangePassword",  user.MustChangePassword.ToString()),
+                new Claim("SsoLogin",            "true")
+            };
+
+            if (user.AllowedDashboards?.Any() == true)
+                foreach (var dashboardId in user.AllowedDashboards)
+                    claims.Add(new Claim("AllowedDashboard", dashboardId));
+
+            var identity  = new ClaimsIdentity(
+                claims,
+                CookieAuthenticationDefaults.AuthenticationScheme);
+            var principal = new ClaimsPrincipal(identity);
+
+            await HttpContext.SignInAsync(
+                CookieAuthenticationDefaults.AuthenticationScheme,
+                principal,
+                new AuthenticationProperties
+                {
+                    IsPersistent = true,
+                    ExpiresUtc   = DateTimeOffset.UtcNow.AddHours(8)
+                });
+
+            _auditLog.Log(new AuditLogEntry
+            {
+                EventType = AuditEventTypes.Login,
+                Username  = user.Username,
+                UserId    = user.Id,
+                IpAddress = GetClientIp(),
+                Details   = $"כניסת SSO דרך F5 | Role: {user.Role} | DisplayName: {user.DisplayName}",
+                Success   = true
+            });
+
+            var role = user.Role.ToString();
+
+            // ── Redirect לפי ReturnUrl או Role ──────────────────────
+            if (!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl))
+                return Redirect(returnUrl); // ← תיקון: חזור ל-ReturnUrl
+
+            if (role == "Admin" || role == "NOC")
+                return RedirectToAction("Index", "Home");
+
+            return RedirectToAction("Index", "Dashboards");
+        }
+
+        // ── עזר: חפש שם עברי בספר הטלפונים לפי username ─────────────
+        // Returns null if Hebrew name was not found (instead of falling back to username)
+        private string? GetHebrewNameFromPhoneDirectory(string username)
+        {
+            try
+            {
+                var csvPath = PortalPaths.UnderFiles(@"phone_directory.csv");
+
+                if (!System.IO.File.Exists(csvPath))
+                {
+                    _auditLog.Log(new AuditLogEntry
+                    {
+                        EventType = AuditEventTypes.LoginFailed,
+                        Username  = username,
+                        UserId    = "",
+                        IpAddress = GetClientIp(),
+                        Details   = $"CSV: קובץ לא נמצא בנתיב: {csvPath}",
+                        Success   = false
+                    });
+                    return null; // ← changed from "return username"
+                }
+
+                //  קרא עם UTF8 עם BOM
+                var lines = System.IO.File.ReadAllLines(
+                    csvPath,
+                    new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+                if (lines.Length < 2) return null; // ← changed
+
+                var headerLine = lines[0];
+
+                //  נקה את כל סוגי ה-BOM האפשריים מהשורה כולה
+                headerLine = headerLine
+                    .Replace("\uFEFF", "")   // UTF-8 BOM
+                    .Replace("\u200B", "")   // Zero-width space
+                    .Replace("\u200F", "")   // Right-to-left mark
+                    .Replace("\u200E", "")   // Left-to-right mark
+                    .Trim();
+
+                var headers = headerLine.Split(',');
+                int colName     = -1;
+                int colEmail    = -1;
+                int colUserName = -1;
+
+                for (int i = 0; i < headers.Length; i++)
+                {
+                    //  נקה כל עמודת כותרת בנפרד
+                    var h = headers[i]
+                        .Trim()
+                        .Trim('"')
+                        .Replace("\uFEFF", "")
+                        .Replace("\u200B", "")
+                        .Replace("\u200F", "")
+                        .Replace("\u200E", "")
+                        .Trim();
+
+                    //  השוואה גמישה - Contains במקום ==
+                    if (h.Contains("שם מלא"))              colName     = i;
+                    if (h == "שם מלא")                     colName     = i; // מדויק
+
+                    var hLower = h.ToLowerInvariant();
+                    if (hLower.Contains("mail") ||
+                        hLower.Contains("מייל"))            colEmail    = i;
+                    if (hLower == "username"    ||
+                        hLower == "user name"   ||
+                        hLower == "user_name"   ||
+                        hLower == "יוזר")                   colUserName = i;
+                }
+
+                if (colName == -1)
+                {
+                    _auditLog.Log(new AuditLogEntry
+                    {
+                        EventType = AuditEventTypes.LoginFailed,
+                        Username  = username,
+                        UserId    = "",
+                        IpAddress = GetClientIp(),
+                        Details   = $"CSV: עמודת 'שם מלא' לא נמצאה! " +
+                                    $"כותרות: {string.Join(" | ", headers.Select(h => $"'{h.Trim()}'"))}",
+                        Success   = false
+                    });
+                    return null; // ← changed
+                }
+
+                var normalizedUser = username.Trim().ToLowerInvariant();
+
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    if (string.IsNullOrWhiteSpace(lines[i])) continue;
+
+                    var cols = lines[i].Split(',');
+
+                    // ─── חיפוש לפי עמודת username ──────────────────────────
+                    if (colUserName >= 0 && colUserName < cols.Length)
+                    {
+                        var colUser = cols[colUserName]
+                            .Trim()
+                            .Trim('"')
+                            .ToLowerInvariant();
+
+                        if (string.Equals(
+                                colUser, normalizedUser,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            var name = colName < cols.Length
+                                ? cols[colName].Trim().Trim('"') : "";
+
+                            if (!string.IsNullOrWhiteSpace(name))
+                            {
+                                return name;
+                            }
+                        }
+                    }
+
+                    // ─── fallback: חיפוש לפי מייל ──────────────────────────
+                    if (colEmail >= 0 && colEmail < cols.Length)
+                    {
+                        var email = cols[colEmail].Trim().Trim('"');
+                        var atIdx = email.IndexOf('@');
+                        if (atIdx > 0)
+                        {
+                            var emailUser = email[..atIdx].ToLowerInvariant();
+                            if (string.Equals(
+                                    emailUser, normalizedUser,
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                var name = colName < cols.Length
+                                    ? cols[colName].Trim().Trim('"') : "";
+
+                                if (!string.IsNullOrWhiteSpace(name))
+                                {
+                                    return name;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                _auditLog.Log(new AuditLogEntry
+                {
+                    EventType = AuditEventTypes.LoginFailed,
+                    Username  = username,
+                    UserId    = "",
+                    IpAddress = GetClientIp(),
+                    Details   = $"CSV: לא נמצא '{normalizedUser}' אחרי {lines.Length - 1} שורות",
+                    Success   = false
+                });
+
+                return null; // ← changed from "return username"
+            }
+            catch (Exception ex)
+            {
+                _auditLog.Log(new AuditLogEntry
+                {
+                    EventType = AuditEventTypes.LoginFailed,
+                    Username  = username,
+                    UserId    = "",
+                    IpAddress = GetClientIp(),
+                    Details   = $"CSV Exception: {ex.Message}",
+                    Success   = false
+                });
+
+                _logger.LogWarning(
+                    "GetHebrewNameFromPhoneDirectory שגיאה: {Err}", ex.Message);
+                return null; // ← changed from "return username"
+            }
+        }
+
+        // ══════════════════════════════════════════════════════════════
+        // ADMIN - הוספת משתמש ידנית (עם נתונים מספר טלפונים)
+        // ══════════════════════════════════════════════════════════════
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> AddUserManually(AddUserManuallyViewModel model)
+        {
+            if (!ModelState.IsValid)
+            {
+                TempData["Error"] = "נתונים לא תקינים";
+                return RedirectToAction("Users");
+            }
+
+            // ─── בדוק אם המשתמש כבר קיים ──────────────────────────────
+            var existingUser = _userService.GetUserByUsername(model.Username?.Trim() ?? "");
+            if (existingUser != null)
+            {
+                TempData["Error"] = $"משתמש עם שם המשתמש '{model.Username}' כבר קיים";
+                return RedirectToAction("Users");
+            }
+
+            // ─── צור משתמש חדש (SSO-style, ללא סיסמה) ────────────────
+            var (created, msg) = _userService.CreateSsoUser(
+                model.Username!.Trim(),
+                role:        model.Role ?? "Dashboard",
+                displayName: model.DisplayName?.Trim() ?? model.Username.Trim());
+
+            if (!created)
+            {
+                TempData["Error"] = $"יצירת משתמש נכשלה: {msg}";
+                return RedirectToAction("Users");
+            }
+
+            // ─── עדכן מייל אם הועבר ────────────────────────────────────
+            var newUser = _userService.GetUserByUsername(model.Username.Trim());
+
+            if (newUser != null && !string.IsNullOrWhiteSpace(model.Email))
+            {
+                newUser.Email      = model.Email.Trim();
+                newUser.IsApproved = true; // מנהל מוסיף - אושר אוטומטית
+                _userService.Update(newUser);
+            }
+            else if (newUser != null)
+            {
+                newUser.IsApproved = true;
+                _userService.Update(newUser);
+            }
+
+            _auditLog.Log(new AuditLogEntry
+            {
+                EventType   = "USER_ADDED_MANUALLY",
+                Username    = model.Username,
+                UserId      = newUser?.Id ?? "",
+                PerformedBy = User.FindFirstValue(ClaimTypes.Name) ?? "Admin",
+                IpAddress   = GetClientIp(),
+                Details     = $"משתמש נוסף ידנית | DisplayName: {model.DisplayName} | Email: {model.Email} | Role: {model.Role}",
+                Success     = true
+            });
+
+            TempData["Success"] = $"המשתמש '{model.DisplayName}' נוסף בהצלחה";
+            return RedirectToAction("Users");
         }
 
         // ── Login POST ─────────────────────────────────────────────────
@@ -567,6 +998,191 @@ namespace NocPortal.Controllers
             });
         }
 
+        // ============================================
+        // ADMIN - התחזות למשתמש
+        // ============================================
+
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> ImpersonateUser(string userId)
+        {
+            // מניעת התחזות מתוך התחזות קיימת
+            if (User.HasClaim(c => c.Type == "IsImpersonating"))
+                return Forbid();
+
+            var adminId = User.FindFirstValue("UserId");
+            var adminUsername = User.FindFirstValue(ClaimTypes.Name);
+
+            var admin = _userService.GetUserById(adminId ?? "");
+            var target = _userService.GetUserById(userId);
+
+            if (admin == null || admin.Role != UserRole.Admin)
+                return Forbid();
+
+            if (target == null ||
+                !target.IsApproved ||
+                target.Role == UserRole.Admin)
+            {
+                TempData["Error"] = "לא ניתן להתחזות למשתמש זה";
+                return RedirectToAction("Users");
+            }
+
+            var claims = new List<Claim>
+            {
+                new Claim(ClaimTypes.Name, target.Username),
+                new Claim(ClaimTypes.Role, target.Role.ToString()),
+                new Claim("UserId", target.Id),
+                new Claim("DisplayName", target.DisplayName),
+
+                new Claim("MustChangePassword", "False"),
+
+                // סימון התחזות
+                new Claim("IsImpersonating", "true"),
+
+                // זהות האדמין המקורי
+                new Claim("OriginalAdminId", admin.Id),
+                new Claim("OriginalAdminUsername", admin.Username)
+            };
+
+            foreach (var dashboard in target.AllowedDashboards ?? new List<string>())
+            {
+                claims.Add(new Claim("AllowedDashboard", dashboard));
+            }
+
+            var identity = new ClaimsIdentity(
+                claims,
+                CookieAuthenticationDefaults.AuthenticationScheme
+            );
+
+            await HttpContext.SignInAsync(
+                CookieAuthenticationDefaults.AuthenticationScheme,
+                new ClaimsPrincipal(identity),
+                new AuthenticationProperties
+                {
+                    IsPersistent = false,
+                    ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(30)
+                }
+            );
+
+            _auditLog.Log(new AuditLogEntry
+            {
+                EventType = "USER_IMPERSONATION_STARTED",
+                Username = target.Username,
+                UserId = target.Id,
+                PerformedBy = adminUsername ?? admin.Username,
+                IpAddress = GetClientIp(),
+                Details = $"{admin.Username} התחזה למשתמש {target.Username}",
+                Success = true
+            });
+
+            if (target.Role == UserRole.Dashboard)
+                return RedirectToAction("Index", "Dashboards");
+
+            return RedirectToAction("Index", "Home");
+        }
+
+
+        // ============================================
+        // חזרה לחשבון האדמין
+        // ============================================
+        [HttpPost]
+        [Authorize]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> StopImpersonation()
+        {
+            if (User.FindFirstValue("IsImpersonating") != "true")
+                return Forbid();
+
+            var adminId = User.FindFirstValue("OriginalAdminId");
+            var adminUsername = User.FindFirstValue("OriginalAdminUsername");
+
+            var impersonatedUsername = User.FindFirstValue(ClaimTypes.Name);
+            var impersonatedUserId = User.FindFirstValue("UserId");
+
+            if (string.IsNullOrWhiteSpace(adminId) ||
+                string.IsNullOrWhiteSpace(adminUsername))
+            {
+                await HttpContext.SignOutAsync(
+                    CookieAuthenticationDefaults.AuthenticationScheme);
+
+                return RedirectToAction("Login");
+            }
+
+            var admin = _userService.GetUserById(adminId);
+
+            if (admin == null ||
+                !admin.IsApproved ||
+                admin.Role != UserRole.Admin ||
+                !string.Equals(
+                    admin.Username,
+                    adminUsername,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                await HttpContext.SignOutAsync(
+                    CookieAuthenticationDefaults.AuthenticationScheme);
+
+                return RedirectToAction("Login");
+            }
+
+            // ניתוק המשתמש המתחזה
+            await HttpContext.SignOutAsync(
+                CookieAuthenticationDefaults.AuthenticationScheme);
+
+            // בניית זהות האדמין מחדש
+            var claims = new List<Claim>
+            {
+                new Claim(ClaimTypes.Name, admin.Username),
+                new Claim(ClaimTypes.Role, admin.Role.ToString()),
+                new Claim("UserId", admin.Id),
+                new Claim("DisplayName", admin.DisplayName),
+                new Claim(
+                    "MustChangePassword",
+                    admin.MustChangePassword.ToString())
+            };
+
+            // שחזור הרשאות האדמין
+            foreach (var dashboard in
+                    admin.AllowedDashboards ?? new List<string>())
+            {
+                claims.Add(new Claim("AllowedDashboard", dashboard));
+            }
+
+            var identity = new ClaimsIdentity(
+                claims,
+                CookieAuthenticationDefaults.AuthenticationScheme);
+
+            var principal = new ClaimsPrincipal(identity);
+
+            // התחברות מחודשת כאדמין
+            await HttpContext.SignInAsync(
+                CookieAuthenticationDefaults.AuthenticationScheme,
+                principal,
+                new AuthenticationProperties
+                {
+                    IsPersistent = false,
+                    ExpiresUtc = DateTimeOffset.UtcNow.AddHours(8),
+                    AllowRefresh = true
+                });
+
+            _auditLog.Log(new AuditLogEntry
+            {
+                EventType = "USER_IMPERSONATION_ENDED",
+                Username = impersonatedUsername ?? "",
+                UserId = impersonatedUserId ?? "",
+                PerformedBy = admin.Username,
+                IpAddress = GetClientIp(),
+                Details =
+                    $"Admin {admin.Username} ended impersonation of " +
+                    $"{impersonatedUsername} and restored Admin session",
+                Success = true
+            });
+
+            TempData["Success"] = "ההתחזות הסתיימה. חזרת לחשבון האדמין.";
+
+            return RedirectToAction("Users", "Auth");
+        }
+
         // ── API: Get Current User Email ────────────────────────────────
         [HttpGet]
         [Authorize]
@@ -608,14 +1224,14 @@ namespace NocPortal.Controllers
             var user = _userService.GetUserById(userId);
 
             var privilegedUsers = _secrets.PrivilegedUsers
-            .Select(u => u.ToLower().Trim())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .Select(u => u.ToLower().Trim())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             return Ok(new
             {
                 username = User.FindFirstValue(ClaimTypes.Name),
                 role = User.FindFirstValue(ClaimTypes.Role),
-                displayName = User.FindFirstValue("DisplayName"),
+                displayName = user?.DisplayName ?? User.FindFirstValue("DisplayName"),
                 userId = userId,
                 allowedDashboards = user?.AllowedDashboards ?? new List<string>(),
                 privilegedUsers = privilegedUsers

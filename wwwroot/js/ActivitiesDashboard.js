@@ -236,10 +236,6 @@ class ActivitiesDashboard {
             if (el) el.style.display = isLoggedIn ? '' : 'none';
         });
 
-        // ── back-to-main-btn - מוסתר כשאין משתמש ──
-        const backBtn = document.querySelector('.back-to-main-btn');
-        if (backBtn) backBtn.style.display = isLoggedIn ? '' : 'none';
-
         // ── user-info בתוך user-menu-section ──
         document.querySelectorAll('.user-menu-section .user-info').forEach(el => {
             el.style.display = isLoggedIn ? '' : 'none';
@@ -780,7 +776,8 @@ class ActivitiesDashboard {
                             id: document.getElementById('activityId').value,
                             name: document.getElementById('activityName').value,
                             description: document.getElementById('activityDescription').value,
-                            activityManager: document.getElementById('activityManagerInput').value
+                            activityManager: document.getElementById('activityManagerInput').value,
+                            activityDate: document.getElementById('activityDateInputHidden').value
                         };
                         activityManager.saveActivity(formData, !!formData.id);">
                         
@@ -974,6 +971,17 @@ class ActivitiesDashboard {
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label">
+                                    <i class="fas fa-users" style="color:#667eea; margin-left:4px;"></i>
+                                    צוות
+                                </label>
+                                <input type="text" 
+                                    id="activityTaskTeam" 
+                                    class="form-input"
+                                    placeholder="שם הצוות המבצע">
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">סטטוס</label>
                                 <select id="activityTaskStatus" class="form-select">
                                     <option value="חדש">חדש</option>
@@ -1027,16 +1035,22 @@ class ActivitiesDashboard {
                                         placeholder="לדוגמה: ALL, Virtual Machine, Kubernetes...">
                                 </div>
 
-                                <!-- תלות -->
+                                <!-- תלות --><!-- תלות -->
                                 <div class="form-group">
                                     <label class="form-label" for="activityTaskDependency">
                                         <i class="fas fa-project-diagram" style="color:#667eea; margin-left:4px;"></i>
                                         תלות
                                     </label>
-                                    <input type="text" 
+                                    <textarea 
                                         id="activityTaskDependency" 
                                         class="form-input"
-                                        placeholder="לדוגמה: תלוי בסגירת טיקט 1234...">
+                                        rows="3"
+                                        style="white-space: pre-wrap; resize: vertical;"
+                                        placeholder="הזן כותרת משימה אחת או יותר - כל תלות בשורה נפרדת"></textarea>
+                                    <small class="form-help">
+                                        <i class="fas fa-info-circle"></i>
+                                        ניתן להזין כמה תלויות, כל אחת בשורה נפרדת (Enter)
+                                    </small>
                                 </div>
 
                                 <!-- משך זמן שיבוש -->
@@ -1264,10 +1278,24 @@ class ActivitiesDashboard {
                         <input type="hidden" id="activitySkipTaskId">
 
                         <div class="form-group">
-                            <label class="form-label" for="activitySkipUserName">שם העובד: <span class="required">*</span></label>
-                            <select id="activitySkipUserName" class="form-select" required>
-                                <option value="">בחר עובד...</option>
-                            </select>
+                            <label class="form-label">שם העובד:</label>
+                            <div style="
+                                display: flex;
+                                align-items: center;
+                                gap: 8px;
+                                padding: 8px 12px;
+                                background: rgba(102,126,234,0.08);
+                                border: 1px solid rgba(102,126,234,0.2);
+                                border-radius: 8px;
+                                font-size: 0.88rem;
+                                font-weight: 600;
+                                color: #667eea;
+                            ">
+                                <i class="fas fa-user-circle"></i>
+                                <span id="skipCurrentUserDisplay">טוען...</span>
+                            </div>
+                            <!-- שדה נסתר שנשלח עם הטופס -->
+                            <input type="hidden" id="activitySkipUserName">
                         </div>
 
                         <div class="form-group">
@@ -1438,46 +1466,397 @@ class ActivitiesDashboard {
                                     transition: transform 0.3s;
                                 "></i>
                             </summary>
-                            
-                            <div class="upload-instructions" style="
+
+                            <div style="
                                 margin-top: 8px;
                                 border-right: 4px solid #667eea;
-                                padding: 12px 16px;
-                                background: rgba(102,126,234,0.05);
                                 border-radius: 0 0 8px 8px;
+                                overflow: hidden;
                             ">
-                                <ul style="margin:0; padding-right:20px; color:#555; line-height:1.8;">
-                                    <li>בחר קובץ אקסל עם רשימת משימות לפעילות</li>
-                                    <li>שורה 1: שם הפעילות (תא D1)</li>
-                                    <li>שורה 1: ניתן לציין מנהל פעילות בפורמט <code style="padding:1px 5px;border-radius:3px;">מנהל: שם</code> (תאים I1+J1)</li>
-                                    <li>שורה 3-4: כותרות טבלה (מזוהות אוטומטית)</li>
-                                    <li>שורה 5 ואילך: משימות לפי המבנה הבא:
-                                        <ul style="margin-top:6px;">
-                                            <li>עמודה A: יום</li>
-                                            <li>עמודה B: תאריך</li>
-                                            <li>עמודה C: שעה (HH:MM)</li>
-                                            <li>עמודה D: תיאור המשימה</li>
-                                            <li>עמודה E: גורם אחראי</li>
-                                            <li>עמודה F: אחראי משנה</li>
-                                            <li>עמודה G: סטטוס</li>
-                                            <li>עמודה H: הערות</li>
-                                            <li>תיאור - תיאור מורחב</li>
-                                            <li>עדיפות - גבוה / בינוני / נמוך</li>
-                                            <li>אחראי משנה - שם האחראי המשני</li>
-                                            <li>מערכת - שם המערכת / הרכיב</li>
-                                            <li>סביבה - סביבת הריצה</li>
-                                            <li>תלות - תלויות המשימה</li>
-                                            <li>משך שיבוש - זמן שיבוש משוער</li>
-                                            <li>השפעה - תיאור ההשפעה</li>
-                                            <li>התראות / התראה - התראות לבדיקה</li>
-                                            <li>מייל נמען - כתובת TO למייל אוטומטי</li>
-                                            <li>CC - כתובת CC</li>
-                                            <li>נושא מייל - נושא המייל</li>
-                                            <li>גוף מייל - תוכן המייל</li>
 
-                                        </ul>
-                                    </li>
-                                </ul>
+                                <!-- שלב 1: מבנה הקובץ -->
+                                <div style="
+                                    padding: 12px 16px;
+                                    background: rgba(102,126,234,0.04);
+                                    border-bottom: 1px solid rgba(102,126,234,0.12);
+                                ">
+                                    <div style="
+                                        font-size: 0.82rem;
+                                        font-weight: 700;
+                                        color: #667eea;
+                                        margin-bottom: 8px;
+                                        display: flex;
+                                        align-items: center;
+                                        gap: 6px;
+                                    ">
+                                        <i class="fas fa-table"></i>
+                                        מבנה הקובץ
+                                    </div>
+                                    <div style="
+                                        display: grid;
+                                        grid-template-columns: auto 1fr;
+                                        gap: 4px 12px;
+                                        font-size: 0.8rem;
+                                    ">
+                                        <span style="color:#667eea; font-weight:600;">שורה ראשונה</span>
+                                        <span>שם הפעילות (לא חובה)</span>
+                                        <span style="color:#667eea; font-weight:600;">באותה השורה או שורה מתחתיה</span>
+                                        <span>מנהל פעילות (פורמט: <code style="background:rgba(102,126,234,0.1);padding:1px 5px;border-radius:3px;">מנהל פעילות: "שם המנהל"</code>) - (לא חובה)</span>
+                                        <span style="color:#667eea; font-weight:600;">שורה הבאה</span>
+                                        <span>כותרות עמודות (מזוהות אוטומטית)</span>
+                                        <span style="color:#667eea; font-weight:600;">שאר השורות</span>
+                                        <span>נתוני משימות</span>
+                                    </div>
+                                </div>
+
+                                <!-- כותרות עמודות -->
+                                <div style="padding: 12px 16px; background: rgba(102,126,234,0.02);">
+                                    <div style="
+                                        font-size: 0.82rem;
+                                        font-weight: 700;
+                                        color: #667eea;
+                                        margin-bottom: 10px;
+                                        display: flex;
+                                        align-items: center;
+                                        gap: 6px;
+                                    ">
+                                        <i class="fas fa-columns"></i>
+                                        כותרות עמודות אפשריות
+                                    </div>
+                                    <!-- הערה תחתית -->
+                                    <div style="
+                                        margin-top: 10px;
+                                        padding: 8px 10px;
+                                        background: rgba(102,126,234,0.06);
+                                        border-radius: 6px;
+                                        font-size: 0.76rem;
+                                        color: #667eea;
+                                        display: flex;
+                                        align-items: flex-start;
+                                        gap: 6px;
+                                    ">
+                                        <i class="fas fa-lightbulb" style="margin-top:1px;flex-shrink:0;"></i>
+                                        <span>
+                                            הכותרות מזוהות <strong>אוטומטית</strong> - אין משמעות לסדר.
+                                        </span>
+                                    </div>
+
+                                    <!-- טבלת כותרות -->
+                                    <div style="
+                                        display: grid;
+                                        grid-template-columns: 1fr 1fr 1fr 1fr;
+                                        gap: 6px;
+                                        font-size: 0.78rem;
+                                    ">
+
+                                        <!-- כותרת בסיסית -->
+                                        <div style="
+                                            background: rgba(40,167,69,0.06);
+                                            border: 1px solid rgba(40,167,69,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#28a745;margin-bottom:4px;">
+                                                <i class="fas fa-star" style="font-size:0.7rem;"></i>
+                                                כותרת / משימה
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(40,167,69,0.15);
+                                                padding-top:3px;
+                                            ">חובה</div>
+                                        </div>
+
+                                        <!-- תאריך -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-calendar" style="font-size:0.7rem;"></i>
+                                                תאריך
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">פורמט: DD.MM.YYYY</div>
+                                        </div>
+
+                                        <!-- שעה -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-clock" style="font-size:0.7rem;"></i>
+                                                שעה
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">פורמט: HH:MM</div>
+                                        </div>
+
+                                        <!-- יום -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-calendar-day" style="font-size:0.7rem;"></i>
+                                                יום
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">שם יום בעברית/אנגלית</div>
+                                        </div>
+
+                                        <!-- אחראי -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-user" style="font-size:0.7rem;"></i>
+                                                אחראי
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">שם האחראי הראשי</div>
+                                        </div>
+
+                                        <!-- אחראי משנה -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-user-friends" style="font-size:0.7rem;"></i>
+                                                אחראי משנה
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">חייב לפני "אחראי" בכותרת</div>
+                                        </div>
+
+                                        <!-- סטטוס -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-circle" style="font-size:0.7rem;"></i>
+                                                סטטוס
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">חדש / ממתין / בביצוע / בוצע / מבוטלת</div>
+                                        </div>
+
+                                        <!-- עדיפות -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-flag" style="font-size:0.7rem;"></i>
+                                                עדיפות
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">גבוה / בינוני / נמוך</div>
+                                        </div>
+
+                                        <!-- תיאור -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-align-left" style="font-size:0.7rem;"></i>
+                                                תיאור
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">תיאור מורחב</div>
+                                        </div>
+
+                                        <!-- הערות -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-sticky-note" style="font-size:0.7rem;"></i>
+                                                הערות
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">הערות חופשיות</div>
+                                        </div>
+
+                                        <!-- מערכת -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-server" style="font-size:0.7rem;"></i>
+                                                מערכת
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">שם המערכת / הרכיב</div>
+                                        </div>
+
+                                        <!-- סביבה -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-layer-group" style="font-size:0.7rem;"></i>
+                                                סביבה
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">סביבת הריצה</div>
+                                        </div>
+
+                                        <!-- תלות -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-project-diagram" style="font-size:0.7rem;"></i>
+                                                תלות
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">תלויות המשימה</div>
+                                        </div>
+
+                                        <!-- משך שיבוש -->
+                                        <div style="
+                                            background: rgba(245,158,11,0.06);
+                                            border: 1px solid rgba(245,158,11,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#d97706;margin-bottom:4px;">
+                                                <i class="fas fa-hourglass-half" style="font-size:0.7rem;"></i>
+                                                משך שיבוש
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(245,158,11,0.15);
+                                                padding-top:3px;
+                                            ">זמן שיבוש משוער</div>
+                                        </div>
+
+                                        <!-- השפעה -->
+                                        <div style="
+                                            background: rgba(220,53,69,0.05);
+                                            border: 1px solid rgba(220,53,69,0.18);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#dc3545;margin-bottom:4px;">
+                                                <i class="fas fa-bolt" style="font-size:0.7rem;"></i>
+                                                השפעה
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(220,53,69,0.12);
+                                                padding-top:3px;
+                                            ">תיאור ההשפעה</div>
+                                        </div>
+
+                                        <!-- התראות -->
+                                        <div style="
+                                            background: rgba(245,158,11,0.06);
+                                            border: 1px solid rgba(245,158,11,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#d97706;margin-bottom:4px;">
+                                                <i class="fas fa-satellite-dish" style="font-size:0.7rem;"></i>
+                                                התראות
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(245,158,11,0.15);
+                                                padding-top:3px;
+                                            ">התראות לבדיקה</div>
+                                        </div>
+
+                                        <!-- מייל נמען -->
+                                        <div style="
+                                            background: rgba(102,126,234,0.06);
+                                            border: 1px solid rgba(102,126,234,0.2);
+                                            border-radius: 6px;
+                                            padding: 8px 10px;
+                                        ">
+                                            <div style="font-weight:700;color:#667eea;margin-bottom:4px;">
+                                                <i class="fas fa-envelope" style="font-size:0.7rem;"></i>
+                                                מייל
+                                            </div>
+                                            <div style="
+                                                font-size:0.72rem;color:#888;
+                                                margin-top:3px;border-top:1px solid rgba(102,126,234,0.15);
+                                                padding-top:3px;
+                                            ">הגדרות מייל אוטומטי</div>
+                                        </div>
+
+                                    </div>
+                                </div>
                             </div>
                         </details>
 
@@ -2189,7 +2568,7 @@ class ActivitiesDashboard {
 
     .act-dashboard-wrapper .activity-tab-actions {
         display: flex;
-        gap: 3px;
+        gap: 1px;
         flex-shrink: 0;
         opacity: 0;
         transition: opacity 0.2s;
@@ -2204,9 +2583,9 @@ class ActivitiesDashboard {
         background: rgba(255,255,255,0.15) !important;
         border: none !important;
         cursor: pointer;
-        padding: 4px 6px;
-        border-radius: 4px;
-        font-size: 0.78rem;
+        padding: 5px 5px;
+        border-radius: 5px;
+        font-size: 0.7rem;
         transition: all 0.2s;
     }
 
@@ -2591,10 +2970,6 @@ class ActivitiesDashboard {
         gap: 4px;
         flex-shrink: 0;
         align-items: center;
-    }
-
-    .act-dashboard-wrapper .task-action-btn.skip {
-        display: none;
     }
 
     .act-dashboard-wrapper .task-action-btn {
@@ -4074,6 +4449,21 @@ class ActivitiesDashboard {
     .date-groups-controls {    
         position: fixed;
         right: 92%;
+    }
+
+    /* ── Task Time Lock ── */
+    .act-dashboard-wrapper .task-checkbox.time-locked {
+        opacity: 0.4;
+        cursor: not-allowed !important;
+        position: relative;
+    }
+
+    .act-dashboard-wrapper .task-checkbox.time-locked::after {
+        content: '🔒';
+        position: absolute;
+        font-size: 0.6rem;
+        bottom: -2px;
+        right: -2px;
     }
     `;
     }

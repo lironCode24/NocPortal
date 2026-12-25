@@ -43,7 +43,17 @@ public class SecretsService
     public string BigFixUrl         => Get("BigFix:Url");
     public string BigFixUsername    => Get("BigFix:Username");
     public string BigFixPassword    => Get("BigFix:Password");
-    
+
+    // ─── Nutanix (חדש - דרך Get) ────────────────────────────────
+    public string NutanixAUrl    => Get("Nutanix:UrlA");
+    public string NutanixBUrl    => Get("Nutanix:UrlB");
+    public string NutanixUsername => Get("Nutanix:Username");
+    public string NutanixPassword => Get("Nutanix:Password");
+
+    // ─── OpenShift (חדש - דרך Get) ──────────────────────────────
+    public string OpenShiftUrl   => Get("OpenShift:Url");
+    public string OpenShiftToken => Get("OpenShift:Token");
+
      // *** חדש: קריאת רשימת משתמשים מורשים מ-appsettings ***
     public IReadOnlyList<string> PrivilegedUsers =>
         _config

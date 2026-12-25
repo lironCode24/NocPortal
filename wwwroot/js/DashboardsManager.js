@@ -10,8 +10,20 @@ class DashboardsManager {
             },
             {
                 id: 'rack-metrics',
-                name: 'Data Center',
+                name: 'PDU Racks',
                 component: 'RackMetricsDashboard',
+                allowedUsers: []
+            },
+            {
+                id: 'data-center',
+                name: 'Data Center',
+                component: 'DataCenterDashboard',
+                allowedUsers: []
+            },
+            {
+                id: 'org-tree',
+                name: 'IT Structure',
+                component: 'OrgTreeDashboard',
                 allowedUsers: []
             },
             {
@@ -27,18 +39,6 @@ class DashboardsManager {
                 allowedUsers: []
             },
             {
-                id: 'servers',
-                name: 'Servers & Systems',
-                component: 'ServersDashboard',
-                allowedUsers: []
-            },
-            {
-                id: 'systems-catalog',
-                name: 'Systems Catalog',
-                component: 'SystemsCatalogDashboard',
-                allowedUsers: []
-            },
-            {
                 id: 'changes',
                 name: 'Changes & CAB',
                 component: 'ChangesDashboard',
@@ -51,9 +51,15 @@ class DashboardsManager {
                 allowedUsers: []
             },
             {
-                id: 'org-tree',
-                name: 'IT Structure',
-                component: 'OrgTreeDashboard',
+                id: 'systems-catalog',
+                name: 'Systems Catalog',
+                component: 'SystemsCatalogDashboard',
+                allowedUsers: []
+            },
+            {
+                id: 'servers',
+                name: 'Servers & Systems',
+                component: 'ServersDashboard',
                 allowedUsers: []
             },
             {
@@ -66,6 +72,12 @@ class DashboardsManager {
                 id: 'achievements',
                 name: 'Goals & Achievements',
                 component: 'AchievementsDashboard',
+                allowedUsers: []
+            },
+            {
+                id: 'management',
+                name: 'Management Dashboard',
+                component: 'ManagementDashboard',
                 allowedUsers: []
             },
             // {
@@ -82,7 +94,10 @@ class DashboardsManager {
         this.autoSwitchInterval = null;
         this.autoSwitchDashboards = [];
         this.autoSwitchCurrentIndex = 0;
-        this.autoSwitchIntervalTime = 180 * 1000;
+        const savedIntervalTime = userSettings.getItem('autoSwitchDefaultInterval');
+        this.autoSwitchIntervalTime = savedIntervalTime 
+            ? parseInt(savedIntervalTime) * 1000 
+            : 180 * 1000;
         this.autoSwitchProgressTimer = null;
         this.autoSwitchProgressElapsed = 0;
 
@@ -90,6 +105,7 @@ class DashboardsManager {
 
         // *** ניהול Dark/Light Mode ***
         this.colorTheme = userSettings.getItem('dashboardColorTheme') || 'dark';
+        this.publicDashboards = [];
     }
 
     applyColorTheme(theme) {
@@ -121,6 +137,7 @@ class DashboardsManager {
     async initialize() {
         try {
             await this.fetchCurrentUser();
+            await this.loadPublicDashboards();
             this.loadDashboardOrder();
 
             // ─── שינוי: אל תחסום אם אין משתמש ───
@@ -133,7 +150,10 @@ class DashboardsManager {
                 state.dashboards = state.dashboards.filter(id => allowedIds.includes(id));
                 this.autoSwitchEnabled = state.enabled;
                 this.autoSwitchDashboards = state.dashboards;
-                this.autoSwitchIntervalTime = state.intervalTime;
+                // שחזר מה-session, אבל אם אין - השתמש ב-userSettings default
+                this.autoSwitchIntervalTime = state.intervalTime 
+                    || (parseInt(userSettings.getItem('autoSwitchDefaultInterval')) * 1000) 
+                    || 180 * 1000;
                 this.autoSwitchCurrentIndex = state.currentIndex;
             }
 
@@ -169,6 +189,26 @@ class DashboardsManager {
             console.error('Error initializing dashboards manager:', error);
             this.showError('שגיאה באתחול מנהל הדשבורדים');
         }
+    }
+
+    addFooter() {
+        if (document.getElementById('globalDashboardFooter')) return;
+
+        const footer = document.createElement('footer');
+        footer.id = 'globalDashboardFooter';
+        footer.className = 'footer';
+
+        footer.innerHTML = `
+            <div class="credits">
+                <p style="direction: ltr;"> Powered by <span class="developer">LG</span> <span class="registered">&reg;</span> | Concept by <span class="concept">TY</span> <span class="registered">&copy;</span></p>
+                </p>
+                <p class="small-text">
+                    LG - Liron Golan | TY - Tal Yohay
+                </p>
+            </div>
+        `;
+
+        document.body.appendChild(footer);
     }
 
     loadDashboardOrder() {
@@ -231,20 +271,23 @@ class DashboardsManager {
     async fetchCurrentUser() {
         try {
             const response = await fetch('/Auth/Me', {
-                credentials: 'include'
+                credentials: 'include',
+                // ← הוסף: מנע Cache של הדפדפן
+                cache: 'no-store'
             });
 
             if (!response.ok) {
                 if (response.status === 401) {
-                    // ─── שינוי: אל תעשה redirect אוטומטי! ───
-                    // המשתמש לא מחובר - הגדר כאנונימי
+                    // ← נקה sessionStorage כשמקבלים 401
+                    sessionStorage.removeItem('currentUser');
+                    
                     this.currentUser = {
                         username: "",
                         role: "",
                         displayName: "",
                         userId: "",
                         allowedDashboards: [],
-                        isAnonymous: true      // ← סמן כאנונימי
+                        isAnonymous: true
                     };
                     return this.currentUser;
                 }
@@ -253,6 +296,7 @@ class DashboardsManager {
 
             const user = await response.json();
             this.currentUser = user;
+            // ← עדכן תמיד כשיש תשובה תקינה
             sessionStorage.setItem('currentUser', JSON.stringify(user));
             return user;
 
@@ -260,11 +304,14 @@ class DashboardsManager {
             console.error('Error fetching current user:', error);
             const cached = sessionStorage.getItem('currentUser');
             if (cached) {
-                this.currentUser = JSON.parse(cached);
-                return this.currentUser;
+                const cachedUser = JSON.parse(cached);
+                // ← אל תחזיר cache אנונימי
+                if (!cachedUser.isAnonymous) {
+                    this.currentUser = cachedUser;
+                    return this.currentUser;
+                }
             }
             
-            // ─── Fallback: אנונימי ───
             this.currentUser = {
                 username: "",
                 role: "",
@@ -277,43 +324,64 @@ class DashboardsManager {
         }
     }
 
+    async loadPublicDashboards() {
+
+        const response = await fetch(
+            '/Dashboards/GetPublicDashboards',
+            {
+                cache: 'no-store'
+            }
+        );
+
+        if (!response.ok)
+            throw new Error('Failed to load public dashboards');
+
+        this.publicDashboards = await response.json();
+    }
+
     isUserAllowedForDashboard(dashboard) {
-        // ─── דשבורדים ציבוריים - תמיד מותרים ───
-        const publicDashboards = [
-            'systems-catalog',
-            'activities',
-            'changes'
-        ];
-        
-        if (publicDashboards.includes(dashboard.id)) {
+
+        // דשבורדים ציבוריים
+        if (this.publicDashboards.includes(dashboard.id)) {
             return true;
         }
 
-        // ─── שאר הדשבורדים - דורשים משתמש מחובר ───
-        if (!this.currentUser) return false;
-        if (!this.currentUser.username) return false;
+        // משתמש לא מחובר
+        if (!this.currentUser ||
+            !this.currentUser.username) {
+            return false;
+        }
 
         const { role, allowedDashboards } = this.currentUser;
 
-        // Admin\NOC רואה הכל
-        if (role === 'Admin' || role === 'NOC') return true;
+        // מנהלים ו-NOC
+        if (role === 'Admin' || role === 'NOC') {
+            return true;
+        }
 
-        // Dashboard - לפי רשימת הרשאות מהשרת
+        // משתמש Dashboard
         if (role === 'Dashboard') {
-            if (!allowedDashboards || allowedDashboards.length === 0) {
-                return false;
-            }
-            return allowedDashboards.includes(dashboard.id);
+            return Array.isArray(allowedDashboards) &&
+                allowedDashboards.includes(dashboard.id);
         }
 
         return false;
     }
 
     getAllowedDashboards() {
-        return this.availableDashboards.filter(d =>
+        const filtered = this.availableDashboards.filter(d =>
+            d.id !== 'management' &&
             this.isUserAllowedForDashboard(d)
         );
+
+        return filtered;
     }
+
+    // getAllowedDashboards() {
+    //     return this.availableDashboards.filter(d =>
+    //         this.isUserAllowedForDashboard(d)
+    //     );
+    // }
 
     loadDashboardFromUrl() {
         const urlParams = new URLSearchParams(window.location.search);
@@ -388,6 +456,9 @@ class DashboardsManager {
                 case 'RackMetricsDashboard':
                     this.loadRackMetricsDashboard();
                     break;
+                case 'DataCenterDashboard':
+                    this.loadDataCenterDashboard();
+                    break;
                 case 'SuiteResultsDashboard':
                     this.loadSuiteResultsDashboard();
                     break;
@@ -417,6 +488,9 @@ class DashboardsManager {
                     break;
                 case 'GrafanaDashboard':
                     this.loadGrafanaDashboard();
+                    break;
+                case 'ManagementDashboard':
+                    this.loadManagementDashboard();
                     break;
                 default:
                     this.showError(`סוג דשבורד לא נתמך: ${dashboard.component}`);
@@ -511,6 +585,60 @@ class DashboardsManager {
         setTimeout(() => this.reinitScrollToTopButton(), 600);
     }
 
+    loadDataCenterDashboard() {
+        if (typeof DataCenterDashboard === 'undefined') {
+            const script = document.createElement('script');
+            script.src = '/js/DataCenterDashboard.js';
+            script.onload = () => {
+                if (typeof DataCenterDashboard !== 'undefined') {
+                    this.initializeDataCenterDashboard();
+                } else {
+                    setTimeout(() => {
+                        if (typeof DataCenterDashboard !== 'undefined') {
+                            this.initializeDataCenterDashboard();
+                        } else {
+                            this.showError('DataCenterDashboard לא נטען כראוי');
+                        }
+                    }, 100);
+                }
+            };
+            script.onerror = () =>
+                this.showError('שגיאה בטעינת DataCenterDashboard');
+            document.head.appendChild(script);
+        } else {
+            this.initializeDataCenterDashboard();
+        }
+    }
+
+    initializeDataCenterDashboard() {
+        if (typeof DataCenterDashboard === 'undefined') {
+            this.showError('DataCenterDashboard class is not defined');
+            return;
+        }
+
+        let container = document.getElementById('dashboardContent');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'dashboardContent';
+            container.className = 'dashboard-content';
+            document.body.appendChild(container);
+        }
+        container.innerHTML = '<div id="dataCenterDashboardRoot"></div>';
+
+        window.dataCenterDashboard = new DataCenterDashboard(
+            'dataCenterDashboardRoot'
+        );
+        window.dataCenterDashboard.initialize();
+
+        // העבר currentUser ל-DataCenterManager אם זמין
+        if (window.dataCenterManager && this.currentUser) {
+            window.dataCenterManager.currentUser = this.currentUser;
+            window.dataCenterManager.canEdit =
+                window.dataCenterManager.checkEditPermission();
+        }
+
+        setTimeout(() => this.reinitScrollToTopButton(), 600);
+    }
 
     loadSuiteResultsDashboard() {
         if (typeof SuiteResultsDashboard === 'undefined') {
@@ -702,7 +830,7 @@ class DashboardsManager {
                             <i class="far fa-exclamation"></i> Major
                         </button>
                         <button class="severity-filter-btn active" data-value="UNKNOWN">
-                            <i class="far fa-question-circle"></i> Unknown
+                            <i class="far fa-question-circle"></i> UC4
                         </button>
                     </div>
                 </div>
@@ -1928,6 +2056,60 @@ class DashboardsManager {
             background: #ddd;
         }
 
+        [data-theme="light"] .auto-switch-popup-header {
+            border-bottom: 1px solid #ddd;
+        }
+
+        [data-theme="light"] .auto-switch-card-name {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .auto-switch-card-icon {
+            color: #6d28d9;
+        }
+
+        [data-theme="light"] .auto-switch-card-checkbox {
+            border-color: #999;
+            background: #fff;
+        }
+
+        [data-theme="light"] .auto-switch-section-label {
+            color: #374151;
+            font-weight: 600;
+        }
+
+        [data-theme="light"] .auto-switch-interval-label {
+            color: #374151;
+        }
+
+        [data-theme="light"] .auto-switch-progress-info {
+            color: #4b5563;
+        }
+
+        [data-theme="light"] .auto-switch-select-all-btn {
+            background: #fff;
+            border-color: #d1d5db;
+            color: #5b21b6;
+        }
+
+        [data-theme="light"] .auto-switch-select-all-btn:hover {
+            background: #f3f4f6;
+            border-color: #7c3aed;
+        }
+
+        [data-theme="light"] .auto-switch-close-btn {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .auto-switch-close-btn:hover {
+            color: #111827;
+        }
+
+        [data-theme="light"] .auto-switch-progress-label,
+        [data-theme="light"] .auto-switch-progress-time {
+            color: #374151;
+        }
+
         /* ===== LIGHT MODE — Dashboards List ===== */
         [data-theme="light"] .dashboards-list {
             background: #f0f2f5;
@@ -1944,7 +2126,24 @@ class DashboardsManager {
             border-color: #a78bfa;
             box-shadow: 0 10px 30px rgba(124,58,237,0.3);
         }
-    `;
+        .footer {
+            position: fixed;
+            bottom: 8px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 99;
+            text-align: center;
+            font-size: 12px;
+            padding:0;
+            right: 15px;
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        .footer .small-text {
+            font-size: 9px;
+        }
+        `;
         document.head.appendChild(style);
     }
 
@@ -1975,6 +2174,7 @@ class DashboardsManager {
     }
 
     showDashboardsList() {
+        
         // יצירת מיכל לרשימת הדשבורדים
         let container = document.getElementById('dashboardContent');
         if (!container) {
@@ -1998,6 +2198,7 @@ class DashboardsManager {
 
         const allowedDashboards = this.getAllowedDashboards();
 
+        this.addFooter();
         if (allowedDashboards.length === 0) {
             list.innerHTML = `
             <div style="grid-column:1/-1; text-align:center; color:#aaa; padding:40px;">
@@ -2015,19 +2216,20 @@ class DashboardsManager {
         const count = allowedDashboards.length;
         let cols;
 
-        if (count <= 5) {
-            cols = count; // 1-5: הכל בשורה אחת
+        if (count <= 2) {
+            cols = count;
+        } else if (count <= 4) {
+            cols = 2; // 3-4 קוביות = 2 עמודות
         } else {
-            // מעל 5 - מצא חלוקה זוגית אופטימלית (מקסימום 5 בשורה)
             cols = 5;
-            // נסה למצוא חלוקה שנותנת שורות שלמות
+
             for (let c = 5; c >= 2; c--) {
                 if (count % c === 0) {
                     cols = c;
                     break;
                 }
             }
-            // אם לא נמצאה חלוקה זוגית מושלמת - השתמש ב-5 או פחות
+
             if (count % cols !== 0) {
                 cols = Math.min(5, count);
             }
@@ -2082,7 +2284,7 @@ class DashboardsManager {
         if (!saved) return false;
 
         const defaultOrder = [
-            'alerts', 'rack-metrics', 'suite-results',
+            'alerts', 'rack-metrics', 'data-center', 'suite-results',
             'recent-tests', 'employee-tasks', 'servers',
             'systems-catalog', 'changes'
         ];
@@ -2110,9 +2312,9 @@ class DashboardsManager {
         userSettings.removeItem(key);
 
         this.dashboardOrder = [
-            'alerts', 'rack-metrics', 'suite-results',
-            'recent-tests', 'employee-tasks', 'servers',
-            'systems-catalog', 'changes'
+            'alerts', 'rack-metrics', 'data-center','org-tree', 'suite-results',
+            'recent-tests', 'changes', 'activities','systems-catalog', 'servers', 'employee-tasks', 
+            'achievements','management'
         ];
 
         this._applyDashboardOrder();
@@ -2337,6 +2539,8 @@ class DashboardsManager {
                 return 'fas fa-list-ul';
             case 'rack-metrics':
                 return 'fas fa-server fa-rotate-90';
+            case 'data-center':
+                return 'fa-map-marked-alt';
             case 'suite-results':
                 return 'fa-chart-bar';
             case 'employee-tasks':
@@ -2357,6 +2561,8 @@ class DashboardsManager {
                 return 'fa-sitemap';
             case 'grafana-dashboard':
                 return 'fa-external-link-alt';
+            case 'management':
+                return 'fa-chart-line';
             default:
                 return 'fa-chart-bar';
         }
@@ -2661,10 +2867,6 @@ class DashboardsManager {
             const el = document.getElementById(id);
             if (el) el.style.display = isLoggedIn ? '' : 'none';
         });
-
-        // ── back-to-main-btn - מוסתר כשאין משתמש ──
-        const backBtn = document.querySelector('.back-to-main-btn');
-        if (backBtn) backBtn.style.display = isLoggedIn ? '' : 'none';
 
         // ── user-info בתוך user-menu-section ──
         document.querySelectorAll('.user-menu-section .user-info').forEach(el => {
@@ -2978,7 +3180,10 @@ class DashboardsManager {
         overlay.id = 'autoSwitchOverlay';
         overlay.className = 'auto-switch-overlay';
 
-        const intervalSeconds = this.autoSwitchIntervalTime / 1000;
+        const savedDefault = userSettings.getItem('autoSwitchDefaultInterval');
+        const intervalSeconds = savedDefault 
+            ? parseInt(savedDefault) 
+            : this.autoSwitchIntervalTime / 1000;
 
         overlay.innerHTML = `
         <div class="auto-switch-popup">
@@ -3141,6 +3346,7 @@ class DashboardsManager {
         }
 
         this.autoSwitchIntervalTime = seconds * 1000;
+        userSettings.setItem('autoSwitchDefaultInterval', seconds.toString()); // ← שמור כ-default
         this.autoSwitchEnabled = true;
         this.autoSwitchCurrentIndex = 0;
         this.autoSwitchProgressElapsed = 0;
@@ -3424,6 +3630,40 @@ class DashboardsManager {
         window.itsmDashboard = new GrafanaDashboard('itsmDashboardRoot');
         window.itsmDashboard.initialize();
 
+        setTimeout(() => this.reinitScrollToTopButton(), 600);
+    }
+    
+    loadManagementDashboard() {
+        if (typeof ManagementDashboard === 'undefined') {
+            const script = document.createElement('script');
+            script.src = '/js/ManagementDashboard.js';
+            script.onload = () => {
+                if (typeof ManagementDashboard !== 'undefined') {
+                    this.initializeManagementDashboard();
+                }
+            };
+            script.onerror = () =>
+                this.showError('שגיאה בטעינת ManagementDashboard');
+            document.head.appendChild(script);
+        } else {
+            this.initializeManagementDashboard();
+        }
+    }
+
+    initializeManagementDashboard() {
+        let container = document.getElementById('dashboardContent');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'dashboardContent';
+            container.className = 'dashboard-content';
+            document.body.appendChild(container);
+        }
+        container.innerHTML = '<div id="managementDashboardRoot"></div>';
+        window.managementDashboard = new ManagementDashboard(
+            'managementDashboardRoot',
+            this.currentUser
+        );
+        window.managementDashboard.initialize();
         setTimeout(() => this.reinitScrollToTopButton(), 600);
     }
 

@@ -29,6 +29,11 @@ public class ServersController : Controller
 
     private static readonly object _fileLock = new object();
 
+    // היסטוריית שינויים נשמרת בקובץ נפרד
+    private readonly string _editHistoryPath =
+        PortalPaths.UnderFiles(@"servers_edit_history.json");
+    private static readonly object _editHistoryLock = new object();
+
     // ─── נתיבים נוספים ────────────────────────────────────────────
     private readonly string _prodPatchesPath;
     private readonly string _nonProdPatchesPath;
@@ -37,6 +42,10 @@ public class ServersController : Controller
     private readonly IConfiguration _configuration;
     private readonly SecretsService _secrets; 
     private readonly UserService _userService; 
+
+    private readonly string _colDefsPath =
+        PortalPaths.UnderFiles(@"servers_column_definitions.json");
+    private static readonly object _colDefsLock = new object();
 
     // ─── נתיב קובץ הרשאות שרתים ────────────────────────────────
     private readonly string _serversPermissionsPath =
@@ -73,24 +82,93 @@ public class ServersController : Controller
             || host == "127.0.0.1";
     }
 
+    private object BuildLocalhostBigFixStatus(List<string>? onlyNames)
+    {
+        var names = new List<string>();
+        if (System.IO.File.Exists(_jsonStorePath))
+        {
+            try
+            {
+                var json = System.IO.File.ReadAllText(_jsonStorePath, Encoding.UTF8);
+                var servers = JsonSerializer.Deserialize<List<ServerRecord>>(json,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (servers != null)
+                    names.AddRange(servers.Select(s => s.Name).Where(n => !string.IsNullOrWhiteSpace(n)));
+            }
+            catch { }
+        }
+
+        if (names.Count == 0)
+        {
+            names.AddRange(new[] { "SRV-WEB-01", "DB-SQL-01", "APP-API-01", "SRV-MON-01" });
+        }
+
+        if (onlyNames != null && onlyNames.Count > 0)
+        {
+            var wanted = new HashSet<string>(onlyNames, StringComparer.OrdinalIgnoreCase);
+            names = names.Where(n => wanted.Contains(n)).ToList();
+        }
+
+        var statuses = new[] { "False", "True", "Pending Restart", "False", "Need Restart" };
+        var updates = new[] { "0", "2", "0", "1", "5" };
+        var list = new List<BigFixServerStatus>();
+        for (int i = 0; i < names.Count; i++)
+        {
+            list.Add(new BigFixServerStatus
+            {
+                Name = names[i],
+                LastReport = DateTime.Now.AddMinutes(-((i + 1) * 12)).ToString("yyyy-MM-dd HH:mm:ss"),
+                PendingRestart = statuses[i % statuses.Length],
+                CriticalUpdates = updates[i % updates.Length],
+                GrafanaUpdates = (i % 3).ToString()
+            });
+        }
+
+        return new
+        {
+            success = true,
+            count = list.Count,
+            statusMap = list,
+            source = "mock"
+        };
+    }
+
     // ─── GET: קבל את כל השרתים ────────────────────────────────
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetServers()
     {
         try
         {
             if (System.IO.File.Exists(_jsonStorePath))
             {
-                var json = System.IO.File.ReadAllText(
-                    _jsonStorePath, Encoding.UTF8);
-                var servers =
-                    JsonSerializer.Deserialize<List<ServerRecord>>(json);
+                var allServers = LoadFromJson();
+                AttachEditHistory(allServers);
+
+                // ─── סנן שרתים מוסתרים למשתמשים רגילים ─────────
+                var isAdmin  = IsCurrentUserAdmin();
+                var isEditor = IsCurrentUserEditor();
+
+                List<ServerRecord> servers;
+                if (isAdmin || isEditor)
+                {
+                    // ─── אדמין/עורך רואים הכל ───────────────────
+                    servers = allServers;
+                }
+                else
+                {
+                    // ─── משתמש רגיל - הסתר שרתים מוסתרים ────────
+                    servers = allServers
+                        .Where(s => !s.IsHidden)
+                        .ToList();
+                }
+
                 return Json(new
                 {
                     success = true,
                     servers,
                     source  = "cache",
-                    count   = servers?.Count ?? 0
+                    count   = servers.Count
                 });
             }
 
@@ -103,6 +181,7 @@ public class ServersController : Controller
     }
 
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetCurrentUser()
     {
         try
@@ -145,6 +224,7 @@ public class ServersController : Controller
 
     // ─── GET: קבל שרתים לפי שם מערכת ────────────────────────────
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetServersBySystem(string systemName, string? catalogNumber = null)
     {
         try
@@ -208,38 +288,101 @@ public class ServersController : Controller
     {
         try
         {
-            // ─── בדוק הרשאות עריכה (אדמין או עורך) ─────────────
             if (!IsCurrentUserEditor())
-                return Json(new
-                {
-                    success = false,
-                    error   = "אין הרשאה לביצוע פעולה זו"
-                });
+                return Json(new { success = false, error = "אין הרשאה לביצוע פעולה זו" });
 
             if (string.IsNullOrEmpty(request?.ServerName))
                 return Json(new { success = false, error = "שם שרת נדרש" });
 
             var servers = LoadFromJson();
-            var server  = servers.FirstOrDefault(
-                s => s.Name == request.ServerName);
+            var server  = servers.FirstOrDefault(s => s.Name == request.ServerName);
 
             if (server == null)
                 return Json(new { success = false, error = "שרת לא נמצא" });
 
-            // ─── עורך רגיל - שדות מוגבלים ──────────────────────
+            // ─── מיפוי שדות ───────────────────────────────────────────
+            var fieldLabels = new Dictionary<string, string>
+            {
+                ["environment"]    = "סביבה",
+                ["isVirtual"]      = "סוג שרת",
+                ["systemStatus"]   = "סטטוס מערכת",
+                ["isHealthy"]      = "תקינות",
+                ["os"]             = "מערכת הפעלה",
+                ["hardwareVendor"] = "יצרן חומרה",
+                ["systemName"]     = "שם מערכת",
+                ["catalogNumber"]  = "מספר קטלוג",
+                ["systemManager"]  = "מנהל השרת",
+                ["team"]           = "צוות",
+                ["department"]     = "מחלקה",
+                ["domain"]         = "תחום",
+                ["scannedVia"]     = "כתובת IP",
+                ["bootType"]       = "סוג אתחול",
+                ["canShutdown"]    = "ניתן לכבות",
+                ["shutdownStatus"] = "מצב שרת",
+                ["notes"]          = "הערות",
+                ["mappingNotes"]   = "הערות מיפוי",
+            };
+
+            // ─── אסוף שינויים ─────────────────────────────────────────
+            var changes = new List<ServerFieldChange>();
+
+            void CheckField(string fieldKey, string? newVal, string currentVal)
+            {
+                if (newVal == null) return;
+                var oldVal = currentVal ?? "";
+                if (string.Equals(oldVal.Trim(), newVal.Trim(),
+                        StringComparison.OrdinalIgnoreCase)) return;
+                changes.Add(new ServerFieldChange
+                {
+                    Field    = fieldKey,
+                    Label    = fieldLabels.GetValueOrDefault(fieldKey, fieldKey),
+                    OldValue = oldVal,
+                    NewValue = newVal
+                });
+            }
+
+            // ─── עורך רגיל - שדות מוגבלים ────────────────────────────
             if (!IsCurrentUserAdmin())
             {
-                // עורך יכול לעדכן רק שדות אלו:
+                CheckField("isHealthy",      request.IsHealthy,      server.IsHealthy);
+                CheckField("systemStatus",   request.SystemStatus,   server.SystemStatus);
+                CheckField("notes",          request.Notes,          server.Notes);
+                CheckField("mappingNotes",   request.MappingNotes,   server.MappingNotes);
+                CheckField("canShutdown",    request.CanShutdown,    server.CanShutdown);
+                CheckField("shutdownStatus", request.ShutdownStatus, server.ShutdownStatus);
+                CheckField("bootType",       request.BootType,       server.BootType);
+
                 if (request.IsHealthy      != null) server.IsHealthy      = request.IsHealthy;
                 if (request.SystemStatus   != null) server.SystemStatus   = request.SystemStatus;
                 if (request.Notes          != null) server.Notes          = request.Notes;
                 if (request.MappingNotes   != null) server.MappingNotes   = request.MappingNotes;
                 if (request.CanShutdown    != null) server.CanShutdown    = request.CanShutdown;
+                if (request.ShutdownStatus != null) server.ShutdownStatus = request.ShutdownStatus;
+                if (request.Site           != null) server.Site           = request.Site;
                 if (request.BootType       != null) server.BootType       = request.BootType;
             }
             else
             {
-                // ─── אדמין - עדכן את כל השדות ──────────────────
+                // ─── אדמין - כל השדות ─────────────────────────────────
+                CheckField("environment",    request.Environment,    server.Environment);
+                CheckField("isVirtual",      request.IsVirtual,      server.IsVirtual);
+                CheckField("os",             request.OS,             server.OS);
+                CheckField("systemName",     request.SystemName,     server.SystemName);
+                CheckField("catalogNumber",  request.CatalogNumber,  server.CatalogNumber);
+                CheckField("systemStatus",   request.SystemStatus,   server.SystemStatus);
+                CheckField("systemManager",  request.SystemManager,  server.SystemManager);
+                CheckField("bootType",       request.BootType,       server.BootType);
+                CheckField("domain",         request.Domain,         server.Domain);
+                CheckField("department",     request.Department,     server.Department);
+                CheckField("team",           request.Team,           server.Team);
+                CheckField("shutdownStatus", request.ShutdownStatus, server.ShutdownStatus);
+                CheckField("canShutdown",request.CanShutdown,server.CanShutdown);
+                CheckField("scannedVia",     request.ScannedVia,     server.ScannedVia);
+                CheckField("isHealthy",      request.IsHealthy,      server.IsHealthy);
+                CheckField("notes",          request.Notes,          server.Notes);
+                CheckField("mappingNotes",   request.MappingNotes,   server.MappingNotes);
+                CheckField("hardwareVendor", request.HardwareVendor, server.HardwareVendor);
+
                 if (request.Environment    != null) server.Environment    = NormalizeEnvironment(request.Environment);
                 if (request.IsVirtual      != null) server.IsVirtual      = request.IsVirtual;
                 if (request.OS             != null) server.OS             = request.OS;
@@ -251,16 +394,30 @@ public class ServersController : Controller
                 if (request.Domain         != null) server.Domain         = request.Domain;
                 if (request.Department     != null) server.Department     = request.Department;
                 if (request.Team           != null) server.Team           = request.Team;
-                if (request.CanShutdown    != null) server.CanShutdown    = request.CanShutdown;
+                if (request.ShutdownStatus != null) server.ShutdownStatus = request.ShutdownStatus;
                 if (request.ScannedVia     != null) server.ScannedVia     = request.ScannedVia;
                 if (request.IsHealthy      != null) server.IsHealthy      = request.IsHealthy;
                 if (request.Notes          != null) server.Notes          = request.Notes;
                 if (request.MappingNotes   != null) server.MappingNotes   = request.MappingNotes;
                 if (request.HardwareVendor != null) server.HardwareVendor = request.HardwareVendor;
+                if (request.CanShutdown != null) server.CanShutdown = request.CanShutdown;
             }
 
             server.LastUpdated = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
             server.UpdatedBy   = GetCurrentUsername();
+
+            // שמור היסטוריה בקובץ נפרד אם היו שינויים
+            if (changes.Count > 0)
+            {
+                var historyEntry = new ServerEditHistoryEntry
+                {
+                    Timestamp = server.LastUpdated,
+                    User      = server.UpdatedBy,
+                    Changes   = changes
+                };
+                AppendEditHistory(server.Name, historyEntry);
+                server.EditHistory = LoadEditHistoryForServer(server.Name);
+            }
 
             SaveToJson(servers);
 
@@ -634,7 +791,8 @@ public class ServersController : Controller
                 Domain         = GetCell(row, "תחום"),
                 Department     = GetCell(row, "מחלקה"),
                 Team           = GetCell(row, "צוות"),
-                CanShutdown    = GetCell(row, "ניתן לכבות את השרת?"),
+                CanShutdown    = GetCell(row, "ניתן לכבות?"),
+                ShutdownStatus    = GetCell(row, "מצב שרת"),
                 Env            = GetCell(row, "סביבה"),
                 DataApproved   = GetCell(row, "נתונים מאושרים?"),
                 MappingNotes   = GetCell(row, "הערות"),
@@ -817,6 +975,7 @@ public class ServersController : Controller
                     Department     = mapping?.Department     ?? "",
                     Team           = mapping?.Team           ?? "",
                     CanShutdown    = mapping?.CanShutdown    ?? "",
+                    ShutdownStatus    = mapping?.ShutdownStatus    ?? "",
                     Env            = mapping?.Env            ?? "",
                     DataApproved   = mapping?.DataApproved   ?? "",
                     MappingNotes   = mapping?.MappingNotes   ?? "",
@@ -1035,6 +1194,87 @@ public IActionResult DebugSources()
     }
 }
 
+// ─── GET: קבל רשימת שרתים מוסתרים ───────────────────────────
+[HttpGet]
+public IActionResult GetHiddenServers()
+{
+    try
+    {
+        if (!IsCurrentUserAdmin())
+            return Json(new { success = false, error = "אין הרשאה" });
+
+        var servers = LoadFromJson();
+        var hidden  = servers
+            .Where(s => s.IsHidden)
+            .Select(s => new { s.Name, s.Environment,
+                               s.SystemName, s.Notes })
+            .ToList();
+
+        return Json(new { success = true, servers = hidden,
+                          count = hidden.Count });
+    }
+    catch (Exception ex)
+    {
+        return Json(new { success = false, error = ex.Message });
+    }
+}
+
+// ─── POST: עדכן רשימת שרתים מוסתרים ─────────────────────────
+[HttpPost]
+public IActionResult UpdateHiddenServers(
+    [FromBody] UpdateHiddenServersRequest request)
+{
+    try
+    {
+        if (!IsCurrentUserAdmin())
+            return Json(new { success = false, error = "אין הרשאה" });
+
+        if (request == null)
+            return Json(new { success = false,
+                              error = "בקשה לא תקינה" });
+
+        var servers = LoadFromJson();
+        var now     = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+        var user    = GetCurrentUsername();
+
+        // ─── אפס את כל ה-IsHidden ───────────────────────────
+        foreach (var srv in servers)
+            srv.IsHidden = false;
+
+        // ─── סמן את השרתים הנבחרים ──────────────────────────
+        int markedCount = 0;
+        if (request.HiddenNames != null)
+        {
+            var hiddenSet = new HashSet<string>(
+                request.HiddenNames
+                    .Where(n => !string.IsNullOrWhiteSpace(n)),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var srv in servers)
+            {
+                if (!hiddenSet.Contains(srv.Name)) continue;
+                srv.IsHidden    = true;
+                srv.LastUpdated = now;
+                srv.UpdatedBy   = user;
+                markedCount++;
+            }
+        }
+
+        SaveToJson(servers);
+
+        return Json(new
+        {
+            success     = true,
+            markedCount = markedCount,
+            message     = $"עודכנו {markedCount} שרתים מוסתרים"
+        });
+    }
+    catch (Exception ex)
+    {
+        return Json(new { success = false, error = ex.Message });
+    }
+}
+
 // ─── GET: חפש שרת ספציפי בכל הקבצים ────────────────────────────
 [HttpGet]
 public IActionResult SearchServer(string name)
@@ -1202,6 +1442,7 @@ public IActionResult SearchServer(string name)
                 if (u.CatalogNumber != null) server.CatalogNumber = u.CatalogNumber;
                 if (u.BootType       != null) server.BootType       = u.BootType;
                 if (u.CanShutdown    != null) server.CanShutdown    = u.CanShutdown;
+                if (u.ShutdownStatus    != null) server.ShutdownStatus    = u.ShutdownStatus;
                 if (u.Notes          != null) server.Notes          = u.Notes;
 
                 server.LastUpdated = now;
@@ -1361,6 +1602,7 @@ public IActionResult SearchServer(string name)
 
     // ─── GET: סטטיסטיקות ──────────────────────────────────────
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetStats()
     {
         try
@@ -1542,57 +1784,6 @@ public IActionResult SearchServer(string name)
     /// Proxy לשרת BigFix - מחזיר סטטוס Pending Restart
     /// לכל השרתים בקבוצות Windows Servers Prod/NP Nir
     /// </summary>
-    private object BuildLocalhostBigFixStatus(List<string>? onlyNames)
-    {
-        var names = new List<string>();
-        if (System.IO.File.Exists(_jsonStorePath))
-        {
-            try
-            {
-                var json = System.IO.File.ReadAllText(_jsonStorePath, Encoding.UTF8);
-                var servers = JsonSerializer.Deserialize<List<ServerRecord>>(json,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                if (servers != null)
-                    names.AddRange(servers.Select(s => s.Name).Where(n => !string.IsNullOrWhiteSpace(n)));
-            }
-            catch { }
-        }
-
-        if (names.Count == 0)
-        {
-            names.AddRange(new[] { "SRV-WEB-01", "DB-SQL-01", "APP-API-01", "SRV-MON-01" });
-        }
-
-        if (onlyNames != null && onlyNames.Count > 0)
-        {
-            var wanted = new HashSet<string>(onlyNames, StringComparer.OrdinalIgnoreCase);
-            names = names.Where(n => wanted.Contains(n)).ToList();
-        }
-
-        var statuses = new[] { "False", "True", "Pending Restart", "False", "Need Restart" };
-        var updates = new[] { "0", "2", "0", "1", "5" };
-        var list = new List<BigFixServerStatus>();
-        for (int i = 0; i < names.Count; i++)
-        {
-            list.Add(new BigFixServerStatus
-            {
-                Name = names[i],
-                LastReport = DateTime.Now.AddMinutes(-((i + 1) * 12)).ToString("yyyy-MM-dd HH:mm:ss"),
-                PendingRestart = statuses[i % statuses.Length],
-                CriticalUpdates = updates[i % updates.Length],
-                GrafanaUpdates = (i % 3).ToString()
-            });
-        }
-
-        return new
-        {
-            success = true,
-            count = list.Count,
-            statusMap = list,
-            source = "mock"
-        };
-    }
-
     [HttpGet]
     public async Task<IActionResult> GetBigFixStatus()
     {
@@ -1912,6 +2103,117 @@ public IActionResult SearchServer(string name)
         return "אחר";
     }
 
+    // היסטוריית שינויים בקובץ נפרד
+    private Dictionary<string, List<ServerEditHistoryEntry>> LoadEditHistory()
+    {
+        lock (_editHistoryLock)
+        {
+            if (!System.IO.File.Exists(_editHistoryPath))
+                return new Dictionary<string, List<ServerEditHistoryEntry>>(
+                    StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                var json = System.IO.File.ReadAllText(_editHistoryPath, Encoding.UTF8);
+                var raw = JsonSerializer.Deserialize<
+                    Dictionary<string, List<ServerEditHistoryEntry>>>(json)
+                    ?? new Dictionary<string, List<ServerEditHistoryEntry>>();
+                return new Dictionary<string, List<ServerEditHistoryEntry>>(
+                    raw, StringComparer.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return new Dictionary<string, List<ServerEditHistoryEntry>>(
+                    StringComparer.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    private void SaveEditHistory(
+        Dictionary<string, List<ServerEditHistoryEntry>> history)
+    {
+        lock (_editHistoryLock)
+        {
+            var dir = Path.GetDirectoryName(_editHistoryPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            var json = JsonSerializer.Serialize(history,
+                new JsonSerializerOptions { WriteIndented = true });
+            var tempPath = _editHistoryPath + ".tmp";
+            System.IO.File.WriteAllText(tempPath, json, Encoding.UTF8);
+            System.IO.File.Move(tempPath, _editHistoryPath, true);
+        }
+    }
+
+    private void AppendEditHistory(
+        string serverName, ServerEditHistoryEntry entry)
+    {
+        lock (_editHistoryLock)
+        {
+            var history = LoadEditHistory();
+            if (!history.TryGetValue(serverName, out var entries))
+            {
+                entries = new List<ServerEditHistoryEntry>();
+                history[serverName] = entries;
+            }
+
+            entries.Insert(0, entry);
+            history[serverName] = entries.Take(50).ToList();
+            SaveEditHistory(history);
+        }
+    }
+
+    private List<ServerEditHistoryEntry> LoadEditHistoryForServer(string serverName)
+    {
+        var history = LoadEditHistory();
+        return history.TryGetValue(serverName, out var entries)
+            ? entries.Take(50).ToList()
+            : new List<ServerEditHistoryEntry>();
+    }
+
+    private void AttachEditHistory(List<ServerRecord> servers)
+    {
+        var history = LoadEditHistory();
+        foreach (var server in servers)
+        {
+            server.EditHistory = history.TryGetValue(server.Name, out var entries)
+                ? entries.Take(50).ToList()
+                : new List<ServerEditHistoryEntry>();
+        }
+    }
+
+    private bool MigrateEmbeddedEditHistory(List<ServerRecord> servers)
+    {
+        var embedded = servers
+            .Where(s => s.EditHistory != null && s.EditHistory.Count > 0)
+            .ToList();
+        if (embedded.Count == 0) return false;
+
+        lock (_editHistoryLock)
+        {
+            var history = LoadEditHistory();
+            foreach (var server in embedded)
+            {
+                if (!history.TryGetValue(server.Name, out var current))
+                    current = new List<ServerEditHistoryEntry>();
+
+                history[server.Name] = server.EditHistory
+                    .Concat(current)
+                    .GroupBy(e => $"{e.Timestamp}|{e.User}|" +
+                        string.Join(";", e.Changes.Select(c =>
+                            $"{c.Field}:{c.OldValue}>{c.NewValue}")))
+                    .Select(g => g.First())
+                    .OrderByDescending(e => e.Timestamp)
+                    .Take(50)
+                    .ToList();
+                server.EditHistory = new List<ServerEditHistoryEntry>();
+            }
+            SaveEditHistory(history);
+        }
+        return true;
+    }
+
     private List<ServerRecord> LoadFromJson()
     {
         lock (_fileLock)
@@ -1924,9 +2226,10 @@ public IActionResult SearchServer(string name)
             
             var servers = JsonSerializer.Deserialize<List<ServerRecord>>(json)
                         ?? new List<ServerRecord>();
+            // העבר היסטוריה ישנה שהייתה מוטמעת בקובץ השרתים.
+            bool needsSave = MigrateEmbeddedEditHistory(servers);
 
             // ─── נרמל ערכי סביבה ישנים ───────────────────────────
-            bool needsSave = false;
             foreach (var srv in servers)
             {
                 var normalized = NormalizeEnvironment(srv.Environment);
@@ -1939,12 +2242,7 @@ public IActionResult SearchServer(string name)
 
             // ─── שמור אם היו שינויים ─────────────────────────────
             if (needsSave)
-            {
-                var updatedJson = JsonSerializer.Serialize(servers,
-                    new JsonSerializerOptions { WriteIndented = true });
-                System.IO.File.WriteAllText(
-                    _jsonStorePath, updatedJson, Encoding.UTF8);
-            }
+                SaveToJson(servers);
 
             return servers;
         }
@@ -1958,10 +2256,18 @@ public IActionResult SearchServer(string name)
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
-            var json = JsonSerializer.Serialize(servers,
+            // EditHistory נשמר רק בקובץ ההיסטוריה הנפרד.
+            var nodes = servers.Select(server =>
+            {
+                var node = JsonSerializer.SerializeToNode(server)!.AsObject();
+                node.Remove(nameof(ServerRecord.EditHistory));
+                return node;
+            }).ToList();
+            var json = JsonSerializer.Serialize(nodes,
                 new JsonSerializerOptions { WriteIndented = true });
-            System.IO.File.WriteAllText(
-                _jsonStorePath, json, Encoding.UTF8);
+            var tempPath = _jsonStorePath + ".tmp";
+            System.IO.File.WriteAllText(tempPath, json, Encoding.UTF8);
+            System.IO.File.Move(tempPath, _jsonStorePath, true);
         }
     }
 
@@ -2031,6 +2337,7 @@ public IActionResult SearchServer(string name)
                     Team           = srv.Team           ?? "",
                     Domain         = srv.Domain         ?? "",
                     CanShutdown    = srv.CanShutdown     ?? "",
+                    ShutdownStatus    = srv.ShutdownStatus     ?? "",
                     Env            = srv.Env             ?? "",
                     DataApproved   = srv.DataApproved   ?? "",
                     MappingNotes   = srv.MappingNotes   ?? "",
@@ -2153,6 +2460,7 @@ public IActionResult SearchServer(string name)
                     Team           = info.Team           ?? "",
                     Domain         = info.Domain         ?? "",
                     CanShutdown    = info.CanShutdown     ?? "",
+                    ShutdownStatus    = info.ShutdownStatus     ?? "",
                     Env            = info.Env            ?? "",
                     PrimaryIP      = info.PrimaryIP      ?? "",
                     ServerStatusVC = info.ServerStatusVC ?? "",
@@ -2195,6 +2503,50 @@ public IActionResult SearchServer(string name)
                 error   = ex.Message,
                 stack   = ex.StackTrace
             });
+        }
+    }
+
+    // ─── GET: קבל סטטוס סנכרון API ──────────────────────────────
+    [HttpGet]
+    [AllowAnonymous]
+    public IActionResult GetNutanixApiSyncStatus()
+    {
+        try
+        {
+            var servers = LoadFromJson();
+
+            var apiServers = servers
+                .Where(s => !string.IsNullOrEmpty(s.ApiSource))
+                .ToList();
+
+            var bySource = apiServers
+                .GroupBy(s => s.ApiSource ?? "unknown")
+                .Select(g => new
+                {
+                    source   = g.Key,
+                    total    = g.Count(),
+                    on       = g.Count(s => s.ShutdownStatus == "דולק"),  // ← Status
+                    off      = g.Count(s => s.ShutdownStatus == "כבוי"),  // ← Status
+                    deleted  = g.Count(s => s.ShutdownStatus == "נמחק"),  // ← Status
+                    lastSync = g.Max(s => s.LastApiSync)
+                })
+                .ToList();
+
+            return Json(new
+            {
+                success  = true,
+                totalApi = apiServers.Count,
+                bySource = bySource,
+                lastSync = apiServers
+                    .Select(s => s.LastApiSync)
+                    .Where(d => !string.IsNullOrEmpty(d))
+                    .DefaultIfEmpty("")
+                    .Max()
+            });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
         }
     }
 
@@ -2387,6 +2739,9 @@ public IActionResult SearchServer(string name)
 
         if (string.IsNullOrEmpty(info.CanShutdown))
             info.CanShutdown = mapping.CanShutdown ?? "";
+
+        if (string.IsNullOrEmpty(info.ShutdownStatus))
+            info.ShutdownStatus = mapping.ShutdownStatus ?? "";
 
         if (string.IsNullOrEmpty(info.Env))
             info.Env = mapping.Env ?? "";
@@ -2647,7 +3002,8 @@ public IActionResult SearchServer(string name)
 
             if (!pingByNameResult.IsAlive && allIps.Count > 0)
             {
-                foreach (var ip in allIps)
+                var ipsToTry = allIps.Take(3).ToList();
+                foreach (var ip in ipsToTry)
                 {
                     var ipResult = await DoPingWithReverseDns(
                         target:      ip,
@@ -2711,7 +3067,13 @@ public IActionResult SearchServer(string name)
                 else if (allIps.Count == 1)
                     summary = $"❌ לא מגיב - לא לפי שם ולא לפי IP ({allIps[0]})";
                 else
-                    summary = $"❌ לא מגיב - נוסו {allIps.Count} כתובות IP: {string.Join(", ", allIps)}";
+                {
+                    var triedIps = allIps.Take(3).ToList();
+                    var moreCount = allIps.Count - 3;
+                    var ipsDisplay = string.Join(", ", triedIps) + 
+                                    (moreCount > 0 ? $" (+{moreCount} נוספות)" : "");
+                    summary = $"❌ לא מגיב - נוסו עד 3 מתוך {allIps.Count}: {ipsDisplay}";
+                }
             }
 
             return Json(new
@@ -3475,6 +3837,7 @@ public IActionResult SearchServer(string name)
                 ScannedVia     = request.ScannedVia     ?? "",
                 BootType       = request.BootType       ?? "",
                 CanShutdown    = request.CanShutdown    ?? "",
+                ShutdownStatus    = request.ShutdownStatus    ?? "",
                 Notes          = request.Notes          ?? "",
                 MappingNotes   = "",
                 HasMappingData = !string.IsNullOrEmpty(
@@ -3652,6 +4015,159 @@ public IActionResult SearchServer(string name)
             return Json(new { success = false, error = ex.Message });
         }
     }
+
+    // ─── GET: קבל הגדרות עמודות גלובליות לשרתים ────────────────
+    [HttpGet]
+    [AllowAnonymous]
+    public IActionResult GetColumnDefinitions()
+    {
+        try
+        {
+            if (!System.IO.File.Exists(_colDefsPath))
+                return Json(new { success = true, 
+                    definitions = GetDefaultSrvColumnDefs() });
+
+            var json = System.IO.File.ReadAllText(_colDefsPath, Encoding.UTF8);
+            var defs = JsonSerializer.Deserialize<SrvColumnDefinitionsFile>(
+                json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
+            );
+            return Json(new { success = true, definitions = defs });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    // ─── POST: שמור הגדרות עמודות גלובליות (אדמין בלבד) ─────────
+    [HttpPost]
+    public IActionResult SaveColumnDefinitions(
+        [FromBody] SrvColumnDefinitionsFile request)
+    {
+        try
+        {
+            if (!IsCurrentUserAdmin())
+                return Json(new { success = false, error = "אין הרשאה" });
+
+            if (request?.Columns == null || request.Columns.Count == 0)
+                return Json(new { success = false, 
+                    error = "אין נתונים לשמירה" });
+
+            // ─── name תמיד ראשון ───
+            var nameCol = request.Columns.FirstOrDefault(c => c.Key == "name");
+            if (nameCol != null)
+            {
+                request.Columns.Remove(nameCol);
+                request.Columns.Insert(0, nameCol);
+            }
+
+            // ─── עדכן SortOrder ───
+            for (int i = 0; i < request.Columns.Count; i++)
+                request.Columns[i].SortOrder = i;
+
+            request.LastUpdated = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+            request.UpdatedBy   = GetCurrentUsername();
+
+            var dir = Path.GetDirectoryName(_colDefsPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            var json = JsonSerializer.Serialize(request,
+                new JsonSerializerOptions { WriteIndented = true });
+            System.IO.File.WriteAllText(_colDefsPath, json, Encoding.UTF8);
+
+            lock (_colDefsLock) { }
+
+            return Json(new
+            {
+                success   = true,
+                message   = $"הגדרות {request.Columns.Count} עמודות נשמרו",
+                updatedAt = request.LastUpdated
+            });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    // ─── ברירת מחדל ──────────────────────────────────────────────
+    private SrvColumnDefinitionsFile GetDefaultSrvColumnDefs()
+    {
+        return new SrvColumnDefinitionsFile
+        {
+            Version     = "1.0",
+            LastUpdated = DateTime.Now.ToString("yyyy-MM-dd"),
+            UpdatedBy   = "system",
+            Columns     = new List<SrvColumnDefinition>
+            {
+                new() { Key="name",          Label="שם שרת",       
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=0  },
+                new() { Key="scannedVia",    Label="כתובת IP",     
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=1  },
+                new() { Key="environment",   Label="סביבה",        
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=2  },
+                new() { Key="isVirtual",     Label="סוג",          
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=3  },
+                new() { Key="os",            Label="מ׳ הפעלה",     
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=4  },
+                new() { Key="systemName",    Label="שם מערכת",     
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=5  },
+                new() { Key="catalogNumber", Label="מס׳ קטלוג",   
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=6  },
+                new() { Key="systemStatus",  Label="סטטוס",        
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=7  },
+                new() { Key="systemManager", Label="מנהל מערכת",  
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=8  },
+                new() { Key="team",          Label="צוות",         
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=9  },
+                new() { Key="department",    Label="מחלקה",        
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=10 },
+                new() { Key="domain",        Label="תחום",         
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=11 },
+                new() { Key="bootType",      Label="ס׳ אתחול",    
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=12 },
+                new() { Key="canShutdown",   Label="מצב",          
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=13 },
+                new() { Key="ShutdownStatus",   Label="מצב",          
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=13 },
+                new() { Key="site",          Label="אתר",          
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=14 },
+                new() { Key="isHealthy",     Label="תקינות",       
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=15 },
+                new() { Key="notes",         Label="הערות",        
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=16 },
+                new() { Key="bigfixStatus",  Label="Updates",      
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=17 },
+                new() { Key="bigfixDate",    Label="",             
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=18 },
+                new() { Key="ping",          Label="PING",         
+                        DefaultVisible=true,  AlwaysVisible=false, 
+                        CanReorder=true,  SortOrder=19 },
+            }
+        };
+    }
 }
 
 // ─── Extension Method ─────────────────────────────────────────
@@ -3675,6 +4191,7 @@ public class MappingRecord
     public string Department     { get; set; } = "";
     public string Team           { get; set; } = "";
     public string CanShutdown    { get; set; } = "";
+    public string ShutdownStatus    { get; set; } = "";
     public string Env            { get; set; } = "";
     public string DataApproved   { get; set; } = "";
     public string MappingNotes   { get; set; } = "";
@@ -3704,7 +4221,11 @@ public class ServerRecord
     public string  Domain         { get; set; } = "";
     public string  Department     { get; set; } = "";
     public string  Team           { get; set; } = "";
-    public string  CanShutdown    { get; set; } = "";
+    public string CanShutdown { get; set; } = "";  // כן / לא
+    public string ShutdownStatus { get; set; } = "";  // כבוי / דולק / נמחק
+    public string Site   { get; set; } = "";  // Main / DR / ...
+    public string ApiSource { get; set; } = ""; // Nutanix-A / Nutanix-B / OpenShift
+    public string LastApiSync { get; set; } = ""; // תאריך עדכון אחרון מ-API
     public string  Env            { get; set; } = "";
     public string  DataApproved   { get; set; } = "";
     public string  MappingNotes   { get; set; } = "";
@@ -3713,6 +4234,25 @@ public class ServerRecord
     public string  ImportedAt     { get; set; } = "";
     public string? LastUpdated    { get; set; }
     public string? UpdatedBy      { get; set; }
+    public bool IsHidden { get; set; } = false;
+      // ─── היסטוריית עריכות ───────────────────────────────────
+    public List<ServerEditHistoryEntry> EditHistory { get; set; } = new();
+}
+
+// ─── מודל רשומת היסטוריה ─────────────────────────────────────
+public class ServerEditHistoryEntry
+{
+    public string Timestamp  { get; set; } = "";
+    public string User       { get; set; } = "";
+    public List<ServerFieldChange> Changes { get; set; } = new();
+}
+
+public class ServerFieldChange
+{
+    public string Field    { get; set; } = "";
+    public string Label    { get; set; } = "";
+    public string OldValue { get; set; } = "";
+    public string NewValue { get; set; } = "";
 }
 
 // ─── Request Models ───────────────────────────────────────────
@@ -3782,6 +4322,7 @@ public class MergedServerInfo
     public string       Team           { get; set; } = "";
     public string       Domain         { get; set; } = "";
     public string       CanShutdown    { get; set; } = "";
+    public string       ShutdownStatus    { get; set; } = "";
     public string       Env            { get; set; } = "";
     public string       PrimaryIP      { get; set; } = "";
     public string       ServerStatusVC { get; set; } = "";
@@ -3816,6 +4357,7 @@ public class MissingServerInfo
     public string Team           { get; set; } = "";
     public string Domain         { get; set; } = "";
     public string CanShutdown    { get; set; } = "";
+    public string ShutdownStatus    { get; set; } = "";
     public string Env            { get; set; } = "";
     public string PrimaryIP      { get; set; } = "";
     public string ServerStatusVC { get; set; } = "";
@@ -3841,6 +4383,8 @@ public class UpdateServerRequest
     public string? Department     { get; set; }
     public string? Team           { get; set; }
     public string? CanShutdown    { get; set; }
+    public string? ShutdownStatus    { get; set; }
+    public string? Site   { get; set; }
     public string? ScannedVia     { get; set; }
     public string? IsHealthy      { get; set; }
     public string? Notes          { get; set; }
@@ -3860,6 +4404,7 @@ public class MultiServerUpdates
     public string? SystemName    { get; set; }
     public string? BootType      { get; set; }
     public string? CanShutdown   { get; set; }
+    public string? ShutdownStatus   { get; set; }
     public string? Notes         { get; set; }
     public string CatalogNumber { get; set; }
 }
@@ -3961,6 +4506,7 @@ public class AddServerRequest
     public string? ScannedVia     { get; set; }
     public string? BootType       { get; set; }
     public string? CanShutdown    { get; set; }
+    public string? ShutdownStatus    { get; set; }
     public string? Notes          { get; set; }
 }
 
@@ -3984,4 +4530,28 @@ public class ServersPermissions
     public List<string> Editors     { get; set; } = new();  
     public string       LastUpdated { get; set; } = "";
     public string?      UpdatedBy   { get; set; }
+}
+
+public class SrvColumnDefinition
+{
+    public string Key            { get; set; } = "";
+    public string Label          { get; set; } = "";
+    public bool   DefaultVisible { get; set; } = true;
+    public bool   AlwaysVisible  { get; set; } = false;
+    public bool   CanReorder     { get; set; } = true;
+    public int    SortOrder      { get; set; } = 50;
+    public int?   Width          { get; set; }
+}
+
+public class SrvColumnDefinitionsFile
+{
+    public string                    Version     { get; set; } = "1.0";
+    public string                    LastUpdated { get; set; } = "";
+    public string?                   UpdatedBy   { get; set; }
+    public List<SrvColumnDefinition> Columns     { get; set; } = new();
+}
+
+public class UpdateHiddenServersRequest
+{
+    public List<string> HiddenNames { get; set; } = new();
 }

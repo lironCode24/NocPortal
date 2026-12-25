@@ -623,6 +623,8 @@ class DataCenterManager {
         this.canEdit = this.checkEditPermission();
         // Create modals
         this.createDataCenterModal();
+        // *** טעינת אתרים דינמיים ***
+        await this.fetchLayoutRooms();
         this.createRackDetailsModal();
 
         // Add event listeners to buttons
@@ -842,7 +844,7 @@ class DataCenterManager {
             );
 
             
-            // ── שלב 4: טעינת badges "הושלם" ──
+            // ── שלב 4: טעינת badges "הושלם" - רק אם כל הציוד בארון הושלם ──
             try {
                 const statusRes = await fetch(
                     `/DataCenter/GetAllCompletionStatuses` +
@@ -855,21 +857,102 @@ class DataCenterManager {
                     if (statusData.success &&
                         Array.isArray(statusData.statuses)) {
 
-                        statusData.statuses.forEach(summary => {
-                            this._updateRackCompletionBadge(
-                                summary.rackId,
-                                {
-                                    connectionsCompleted:
-                                        summary.hasConnectionsCompleted,
-                                    powerFeedsCompleted:
-                                        summary.hasPowerFeedsCompleted
-                                }
+                        // ── קבץ סטטוסים לפי rackId ──
+                        const statusesByRack = {};
+                        statusData.statuses.forEach(s => {
+                            const rid = (s.RackId || s.rackId || '').trim();
+                            if (!rid) return;
+                            if (!statusesByRack[rid]) statusesByRack[rid] = [];
+                            statusesByRack[rid].push(s);
+                        });
+
+                        // ── עבור על כל ארון ובדוק אם כל הציודים הושלמו ──
+                        rackIds.forEach(rackId => {
+                            const rackStatuses = statusesByRack[rackId] || [];
+                            const rackData = this.racksData[dataCenterType]?.[rackId] || [];
+                            const totalEquipment = rackData.length;
+
+                            // אם אין ציוד בארון או אין סטטוסים - דלג
+                            if (totalEquipment === 0 || rackStatuses.length === 0) return;
+
+                            // ── ספור כמה ציודים הושלמו ──
+                            const connCompletedCount = rackStatuses.filter(s =>
+                                s.HasConnectionsCompleted ??
+                                s.hasConnectionsCompleted ?? false
+                            ).length;
+
+                            const powerCompletedCount = rackStatuses.filter(s =>
+                                s.HasPowerFeedsCompleted ??
+                                s.hasPowerFeedsCompleted ?? false
+                            ).length;
+
+                            // ── רק אם כל הציודים הושלמו - הצג badge ──
+                            const allConnDone  = connCompletedCount  >= totalEquipment;
+                            const allPowerDone = powerCompletedCount >= totalEquipment;
+
+                            if (!allConnDone && !allPowerDone) return;
+
+                            // ── מצא את אלמנט הארון ──
+                            const rackEl = document.querySelector(
+                                `.room[data-rack-id="${CSS.escape(rackId)}"],` +
+                                `.rack[data-rack-id="${CSS.escape(rackId)}"]`
                             );
+                            if (!rackEl) return;
+
+                            // ── הסר badge קודם ──
+                            rackEl.querySelector('.rack-completion-badge')?.remove();
+                            rackEl.removeAttribute('data-completion');
+
+                            // ── וודא position: relative ──
+                            if (getComputedStyle(rackEl).position === 'static') {
+                                rackEl.style.position = 'relative';
+                            }
+
+                            // ── קבע צבע ──
+                            let color, titleText;
+
+                            if (allConnDone && allPowerDone) {
+                                color     = '#22c55e';
+                                titleText = `כל הציודים - חיבורים וחשמל הושלמו (${totalEquipment}/${totalEquipment})`;
+                            } else if (allConnDone) {
+                                color     = '#3b82f6';
+                                titleText = `כל הציודים - חיבורים הושלמו (${totalEquipment}/${totalEquipment})`;
+                            } else {
+                                color     = '#f59e0b';
+                                titleText = `כל הציודים - הזנות חשמל הושלמו (${totalEquipment}/${totalEquipment})`;
+                            }
+
+                            // ── צור badge ──
+                            const badge = document.createElement('span');
+                            badge.className = 'rack-completion-badge';
+                            badge.title     = titleText;
+                            badge.style.cssText = `
+                                position: absolute;
+                                bottom: 2px;
+                                left: 2px;
+                                width: 6px;
+                                height: 6px;
+                                min-width: 6px;
+                                min-height: 6px;
+                                border-radius: 50%;
+                                background: ${color};
+                                box-shadow: 0 0 4px ${color}99;
+                                pointer-events: none;
+                                z-index: 3;
+                                border: 1.5px solid white;
+                            `;
+
+                            rackEl.appendChild(badge);
+
+                            rackEl.setAttribute('data-completion',
+                                allConnDone && allPowerDone ? 'both'
+                                : allConnDone  ? 'connections'
+                                : 'powerfeeds');
                         });
 
                         console.info(
-                            `[CompletionBadges] Applied to ` +
-                            `${statusData.statuses.length} racks`
+                            `[CompletionBadges] Checked ${rackIds.length} racks, ` +
+                            `applied badges only where ALL equipment completed`
                         );
                     }
                 }
@@ -1046,9 +1129,10 @@ class DataCenterManager {
      * @private
      */
     _updateRackIndicatorColor(rackId, connPositions, powerPositions) {
-        // ── הגנה: וודא שמקבלים Set תקין ──
-        const safeConn  = (connPositions  instanceof Set) ? connPositions  : new Set();
-        const safePower = (powerPositions instanceof Set) ? powerPositions : new Set();
+        const safeConn  = (connPositions  instanceof Set) 
+            ? connPositions  : new Set();
+        const safePower = (powerPositions instanceof Set) 
+            ? powerPositions : new Set();
 
         const connCount = safeConn.size;
         const powCount  = safePower.size;
@@ -1059,7 +1143,6 @@ class DataCenterManager {
         );
         if (!rackEl) return;
 
-        // ── אין תיעוד כלל ──
         if (connCount === 0 && powCount === 0) {
             rackEl.removeAttribute('data-doc-level');
             rackEl.classList.remove('has-documentation');
@@ -1069,9 +1152,11 @@ class DataCenterManager {
             return;
         }
 
-        const rackData       = this.racksData[this.currentDataCenter]?.[rackId] || [];
+        const rackData = this.racksData[this.currentDataCenter]?.[rackId] || [];
         const totalEquipment = rackData.length;
+
         if (totalEquipment === 0) {
+            // ── תיקון: בדוק בנפרד אם יש חיבורים, חשמל, או שניהם ──
             const badgeColor = (connCount > 0 && powCount > 0) ? '#22c55e'
                             : connCount > 0 ? '#3b82f6'
                             : '#f59e0b';
@@ -1081,27 +1166,30 @@ class DataCenterManager {
             return;
         }
 
-        const docCount     = new Set([...safeConn, ...safePower]).size;
+        // ── תיקון: השתמש ב-Sets הנפרדים לחיבורים ולחשמל ──
         const allHaveConn  = connCount >= totalEquipment;
         const allHavePower = powCount  >= totalEquipment;
 
+        // ── תיקון הבאג: רק אם יש גם חיבורים וגם חשמל - full-both ──
+        // אם יש רק חשמל - full-power
+        // אם יש רק חיבורים - full-conn
         let bgColor, borderColor, titleSuffix, badgeColor;
 
-        if (allHaveConn && allHavePower) {
+        if (allHaveConn && allHavePower && connCount > 0 && powCount > 0) {
             bgColor     = 'rgba(90, 223, 156, 0.3)';
             borderColor = 'rgba(22, 163, 74, 0.3)';
             badgeColor  = '#22c55e';
             titleSuffix = `תיעוד מלא - רשת וחשמל (${totalEquipment}/${totalEquipment})`;
             rackEl.setAttribute('data-doc-level', 'full-both');
 
-        } else if (allHaveConn) {
+        } else if (allHaveConn && connCount > 0) {
             bgColor     = 'rgba(150, 193, 247, 0.3)';
             borderColor = 'rgba(37, 99, 235, 0.3)';
             badgeColor  = '#3b82f6';
             titleSuffix = `כל הציודים מחוברים לרשת (${connCount}/${totalEquipment})`;
             rackEl.setAttribute('data-doc-level', 'full-conn');
 
-        } else if (allHavePower) {
+        } else if (allHavePower && powCount > 0) {
             bgColor     = 'rgba(234, 179, 8, 0.2)';
             borderColor = 'rgba(202, 138, 4, 0.5)';
             badgeColor  = '#eab308';
@@ -1109,11 +1197,19 @@ class DataCenterManager {
             rackEl.setAttribute('data-doc-level', 'full-power');
 
         } else {
+            // ── partial: חלקי ──
             bgColor     = 'rgba(99, 102, 241, 0.06)';
             borderColor = 'rgba(99, 102, 241, 0.15)';
-            badgeColor  = (connCount > 0 && powCount > 0) ? '#22c55e'
-                        : connCount > 0 ? '#3b82f6'
-                        : '#f59e0b';
+            
+            // ── תיקון: קבע צבע badge לפי מה שיש ──
+            if (connCount > 0 && powCount > 0) {
+                badgeColor = '#22c55e'; // שניהם חלקי → ירוק
+            } else if (connCount > 0) {
+                badgeColor = '#3b82f6'; // רק חיבורים → כחול
+            } else {
+                badgeColor = '#f59e0b'; // רק חשמל → צהוב
+            }
+            
             titleSuffix = `תיעוד חלקי | רשת: ${connCount} | חשמל: ${powCount} | סה"כ: ${totalEquipment}`;
             rackEl.setAttribute('data-doc-level', 'partial');
         }
@@ -1122,9 +1218,11 @@ class DataCenterManager {
         rackEl.style.setProperty('--rack-doc-border', borderColor);
         rackEl.classList.add('has-documentation');
 
-        const cleanTitle = (rackEl.getAttribute('title') || rackId).replace(/\s*\|.*$/, '');
+        const cleanTitle = (rackEl.getAttribute('title') || rackId)
+            .replace(/\s*\|.*$/, '');
         rackEl.setAttribute('title', `${cleanTitle} | ${titleSuffix}`);
 
+        const docCount = new Set([...safeConn, ...safePower]).size;
         this._addRackDocBadge(rackEl, badgeColor, docCount, totalEquipment);
     }
 
@@ -1828,8 +1926,7 @@ class DataCenterManager {
             }
         });
 
-        const siteName = this.currentDataCenter === 'PT'
-            ? 'פתח תקווה' : 'רמת גן';
+        const siteName = this.getDataCenterDisplayName(this.currentDataCenter);
 
         const printDate = new Date().toLocaleDateString('he-IL', {
             day: '2-digit', month: '2-digit', year: 'numeric',
@@ -2074,6 +2171,11 @@ class DataCenterManager {
   * מעבר למצב עריכת חיבורים
   */
     switchToEditMode() {
+        // *** הוסף: בדיקת הרשאת עריכה ***
+        if (!this.canEdit) {
+            this._notify('אין הרשאה לעריכה', 'warning');
+            return;
+        }
         // הצגת עמודת פעולות בטבלת חיבורים
         const actionsCells = document.querySelectorAll('.actions-cell');
         actionsCells.forEach(cell => cell.style.display = '');
@@ -2121,8 +2223,7 @@ class DataCenterManager {
                 align-items: center;
                 font-size: 13px;
                 height: 30px;
-                right: 30%;
-                position: fixed;
+                position: relative;
             }
             
             .instructions-button i {
@@ -2357,6 +2458,10 @@ class DataCenterManager {
                         ${val === 'C22' ? 'selected' : ''}>C22</option>
                     <option value="Schuko" 
                         ${val === 'Schuko' ? 'selected' : ''}>Schuko</option>
+                    <option value="סיקון חד פאזי" 
+                        ${val === 'סיקון חד פאזי' ? 'selected' : ''}>סיקון חד פאזי</option>
+                    <option value="סיקון תלת פאזי" 
+                        ${val === 'סיקון תלת פאזי' ? 'selected' : ''}>סיקון תלת פאזי</option>
                     <option value="Other" 
                         ${val === 'Other' ? 'selected' : ''}>Other</option>
                 </select>`;
@@ -2468,12 +2573,12 @@ class DataCenterManager {
                         ${typeValue==='RJ45'?'selected':''}>RJ45</option>
                     <option value="Optic" 
                         ${typeValue==='Optic'?'selected':''}>Optic</option>
-                    <option value="IDRAC" 
-                        ${typeValue==='IDRAC'?'selected':''}>IDRAC</option>
                     <option value="MGMT" 
                         ${typeValue==='MGMT'?'selected':''}>MGMT</option>
                     <option value="ILO" 
                         ${typeValue==='ILO'?'selected':''}>ILO</option>
+                    <option value="MPO" 
+                        ${typeValue==='MPO'?'selected':''}>MPO</option>
                     <option value="MPO-3" 
                         ${typeValue==='MPO-3'?'selected':''}>MPO-3</option>
                     <option value="MPO-4" 
@@ -2511,6 +2616,8 @@ class DataCenterManager {
                         ${speedValue==='25G'?'selected':''}>25G</option>
                     <option value="32G" 
                         ${speedValue==='32G'?'selected':''}>32G</option>
+                    <option value="40G" 
+                        ${speedValue==='40G'?'selected':''}>40G</option>
                     <option value="100G" 
                         ${speedValue==='100G'?'selected':''}>100G</option>
                 </select>`;
@@ -2701,6 +2808,8 @@ class DataCenterManager {
                     <option value="C21">C21</option>
                     <option value="C22">C22</option>
                     <option value="Schuko">Schuko</option>
+                    <option value="סיקון חד פאזי">סיקון חד פאזי</option>
+                    <option value="סיקון תלת פאזי">סיקון תלת פאזי</option>
                     <option value="Other">Other</option>
                 </select>
             </td>
@@ -3085,6 +3194,12 @@ class DataCenterManager {
         // בדיקת הרשאת עריכה
         if (!this.canEdit) {
             document.getElementById('editConnectionsBtn').style.display = 'none';
+
+            // *** הוסף: הסתרת כפתורי "הושלם" למשתמש ללא הרשאה ***
+            const markConnBtn = document.getElementById('markConnectionsCompleteBtn');
+            const markPowerBtn = document.getElementById('markPowerFeedsCompleteBtn');
+            if (markConnBtn) markConnBtn.style.display = 'none';
+            if (markPowerBtn) markPowerBtn.style.display = 'none';
         }
     }
 
@@ -3133,8 +3248,7 @@ class DataCenterManager {
 
         badge.style.cssText = `
             position: absolute;
-            top: 50%;
-            left: 10px;
+            right: 10px;
             min-width: 20px;
             height: 20px;
             border-radius: 50%;
@@ -3246,6 +3360,10 @@ class DataCenterManager {
      * @param {string} tableType - 'connections' | 'powerfeeds'
      */
     async toggleCompletionStatus(tableType) {
+        if (!this.canEdit) {
+            this._notify('אין הרשאה לסמן הושלם', 'warning');
+            return;
+        }
         if (!this.currentEquipment) {
             this._notify('לא נבחר ציוד', 'error');
             return;
@@ -3303,8 +3421,8 @@ class DataCenterManager {
             // ── עדכן ויזואלי של הכפתורים ──
             this._applyCompletionStatus(data.status);
 
-            // ── עדכן badge על הארון במפה ──
-            this._updateRackCompletionBadge(
+            // ── עדכן badge על הארון במפה (רק אם כל הציודים הושלמו) ──
+            await this._updateRackCompletionBadge(
                 this.currentEquipment.rackId,
                 data.status
             );
@@ -3456,7 +3574,7 @@ class DataCenterManager {
      * @param {Object} status
      * @private
      */
-    _updateRackCompletionBadge(rackId, status) {
+    async _updateRackCompletionBadge(rackId, status) {
         if (!rackId) return;
 
         const rackEl = document.querySelector(
@@ -3465,62 +3583,107 @@ class DataCenterManager {
         );
         if (!rackEl) return;
 
-        // ── הסר badge קודם ──
+        // ── הסר badge קודם תמיד ──
         rackEl.querySelector('.rack-completion-badge')?.remove();
         rackEl.removeAttribute('data-completion');
 
-        const connDone  = status?.connectionsCompleted  ?? false;
-        const powerDone = status?.powerFeedsCompleted   ?? false;
+        // ── קבל את כל הציודים בארון ──
+        const rackData = this.racksData[this.currentDataCenter]?.[rackId] || [];
+        const totalEquipment = rackData.length;
 
-        if (!connDone && !powerDone) return;
+        // אם אין ציוד בארון - אין badge
+        if (totalEquipment === 0) return;
 
-        // ── וודא position: relative ──
-        if (getComputedStyle(rackEl).position === 'static') {
-            rackEl.style.position = 'relative';
+        // ── שלוף את כל סטטוסי ההשלמה לארון זה מהשרת ──
+        try {
+            const response = await fetch(
+                `/DataCenter/GetAllCompletionStatuses` +
+                `?dataCenterType=${this.currentDataCenter}`
+            );
+            if (!response.ok) return;
+
+            const data = await response.json();
+            if (!data.success || !Array.isArray(data.statuses)) return;
+
+            // סנן רק סטטוסים של ארון זה
+            const rackIdNorm = rackId.trim().toLowerCase();
+            const rackStatuses = data.statuses.filter(s => {
+                const sRackId = (s.RackId || s.rackId || '').trim().toLowerCase();
+                return sRackId === rackIdNorm;
+            });
+
+            // אם אין סטטוסים כלל - אין badge
+            if (rackStatuses.length === 0) return;
+
+            // ── בדוק אם כל הציודים הושלמו ──
+            // כמות ציודים שסומנו כהושלם (חיבורים)
+            const connCompletedCount = rackStatuses.filter(s =>
+                s.HasConnectionsCompleted ?? s.hasConnectionsCompleted ?? false
+            ).length;
+
+            // כמות ציודים שסומנו כהושלם (חשמל)
+            const powerCompletedCount = rackStatuses.filter(s =>
+                s.HasPowerFeedsCompleted ?? s.hasPowerFeedsCompleted ?? false
+            ).length;
+
+            // כל הציודים הושלמו = כמות מסומנים === סה"כ ציוד בארון
+            const allConnDone  = connCompletedCount  >= totalEquipment;
+            const allPowerDone = powerCompletedCount >= totalEquipment;
+
+            // אם לא כל הציודים הושלמו - אין badge
+            if (!allConnDone && !allPowerDone) return;
+
+            // ── וודא position: relative ──
+            if (getComputedStyle(rackEl).position === 'static') {
+                rackEl.style.position = 'relative';
+            }
+
+            // ── קבע צבע ותיאור ──
+            let color, titleText;
+
+            if (allConnDone && allPowerDone) {
+                color     = '#22c55e';
+                titleText = `כל הציודים - חיבורים וחשמל הושלמו (${totalEquipment}/${totalEquipment})`;
+            } else if (allConnDone) {
+                color     = '#3b82f6';
+                titleText = `כל הציודים - חיבורים הושלמו (${totalEquipment}/${totalEquipment})`;
+            } else {
+                color     = '#f59e0b';
+                titleText = `כל הציודים - הזנות חשמל הושלמו (${totalEquipment}/${totalEquipment})`;
+            }
+
+            // ── צור badge ──
+            const badge = document.createElement('span');
+            badge.className = 'rack-completion-badge';
+            badge.title     = titleText;
+
+            badge.style.cssText = `
+                position: absolute;
+                bottom: 2px;
+                left: 2px;
+                width: 6px;
+                height: 6px;
+                min-width: 6px;
+                min-height: 6px;
+                border-radius: 50%;
+                background: ${color};
+                box-shadow: 0 0 4px ${color}99;
+                pointer-events: none;
+                z-index: 3;
+                border: 1.5px solid white;
+            `;
+
+            rackEl.appendChild(badge);
+
+            // ── data attribute לסינון CSS ──
+            rackEl.setAttribute('data-completion',
+                allConnDone && allPowerDone ? 'both'
+                : allConnDone  ? 'connections'
+                : 'powerfeeds');
+
+        } catch (err) {
+            console.warn('[RackCompletionBadge] Error:', err.message);
         }
-
-        // ── קבע צבע ותיאור ──
-        let color, titleText;
-
-        if (connDone && powerDone) {
-            color     = '#22c55e';
-            titleText = 'חיבורים וחשמל הושלמו';
-        } else if (connDone) {
-            color     = '#3b82f6';
-            titleText = 'חיבורים הושלמו';
-        } else {
-            color     = '#f59e0b';
-            titleText = 'הזנות חשמל הושלמו';
-        }
-
-        // ── צור badge ──
-        const badge = document.createElement('span');
-        badge.className = 'rack-completion-badge';
-        badge.title     = titleText;
-
-        badge.style.cssText = `
-            position: absolute;
-            bottom: 2px;
-            left: 2px;
-            width: 6px;
-            height: 6px;
-            min-width: 6px;
-            min-height: 6px;
-            border-radius: 50%;
-            background: ${color};
-            box-shadow: 0 0 4px ${color}99;
-            pointer-events: none;
-            z-index: 3;
-            border: 1.5px solid white;
-        `;
-
-        rackEl.appendChild(badge);
-
-        // ── data attribute לסינון CSS ──
-        rackEl.setAttribute('data-completion',
-            connDone && powerDone ? 'both'
-            : connDone  ? 'connections'
-            : 'powerfeeds');
     }
 
     /**
@@ -3590,9 +3753,9 @@ class DataCenterManager {
                 <select class="connection-type">
                     <option value="RJ45">RJ45</option>
                     <option value="Optic">Optic</option>
-                    <option value="IDRAC">IDRAC</option>
                     <option value="MGMT">MGMT</option>
                     <option value="ILO">ILO</option>
+                    <option value="MPO">MPO</option>
                     <option value="MPO-3">MPO-3</option>
                     <option value="MPO-4">MPO-4</option>
                     <option value="MPO-12">MPO-12</option>
@@ -3611,6 +3774,7 @@ class DataCenterManager {
                     <option value="16G">16G</option>
                     <option value="25G">25G</option>
                     <option value="32G">32G</option>
+                    <option value="40G">40G</option>
                     <option value="100G">100G</option>
                 </select>
             </td>
@@ -3925,15 +4089,16 @@ class DataCenterManager {
             row.className = 'edit-mode-row';
             row.innerHTML = `
         <td class="edit-mode-cell">
-            <input type="number" class="connection-port" value="${connection.port}" min="1">
+            <input type="text" class="connection-port" value="${connection.port}" 
+                placeholder="1 / SFP1 / 1-2">
         </td>
         <td class="edit-mode-cell">
             <select class="connection-type">
                 <option value="RJ45" ${connection.type === 'RJ45' ? 'selected' : ''}>RJ45</option>
                 <option value="Optic" ${connection.type === 'Optic' ? 'selected' : ''}>Optic</option>
-                <option value="IDRAC" ${connection.type === 'IDRAC' ? 'selected' : ''}>IDRAC</option>
                 <option value="MGMT" ${connection.type === 'MGMT' ? 'selected' : ''}>MGMT</option>
                 <option value="ILO" ${connection.type === 'ILO' ? 'selected' : ''}>ILO</option>
+                <option value="MPO" ${connection.type === 'MPO' ? 'selected' : ''}>MPO</option>
                 <option value="MPO-3" ${connection.type === 'MPO-3' ? 'selected' : ''}>MPO-3</option>
                 <option value="MPO-4" ${connection.type === 'MPO-4' ? 'selected' : ''}>MPO-4</option>
                 <option value="MPO-12" ${connection.type === 'MPO-12' ? 'selected' : ''}>MPO-12</option>
@@ -3952,6 +4117,7 @@ class DataCenterManager {
                 <option value="16G" ${connection.speed === '16G' ? 'selected' : ''}>16G</option>
                 <option value="25G" ${connection.speed === '25G' ? 'selected' : ''}>25G</option>
                 <option value="32G" ${connection.speed === '32G' ? 'selected' : ''}>32G</option>
+                <option value="40G" ${connection.speed === '40G' ? 'selected' : ''}>40G</option>
                 <option value="100G" ${connection.speed === '100G' ? 'selected' : ''}>100G</option>
             </select>
         </td>
@@ -4104,9 +4270,28 @@ class DataCenterManager {
                         <button id="findFreeSpaceBtn">
                             <i class="fas fa-search"></i> חפש מקום פנוי
                         </button>
+                        <button id="showMappingSummaryBtn"
+                                style="
+                                    background: linear-gradient(135deg,#6366f1,#8b5cf6);
+                                    color: white;
+                                    border: none;
+                                    border-radius: 6px;
+                                    padding: 7px 14px;
+                                    cursor: pointer;
+                                    font-size: 0.88rem;
+                                    display: flex;
+                                    align-items: center;
+                                    gap: 6px;
+                                    transition: opacity 0.2s;
+                                "
+                                onmouseover="this.style.opacity='0.85'"
+                                onmouseout="this.style.opacity='1'"
+                                onclick="dataCenterManager.showMappingSummaryModal()">
+                            <i class="fas fa-chart-pie"></i> סיכום מיפויים
+                        </button>
                         <div id="freeSpaceResultsInfo" 
-                             class="search-results-info free-space-results" 
-                             style="display: none;">
+                            class="search-results-info free-space-results" 
+                            style="display: none;">
                             <span id="freeSpaceResultsCount">0</span> ארונות עם מקום פנוי
                             <button class="btn-clear-search btn-clear-free-space-search"
                                     onclick="dataCenterManager.clearFreeSpaceSearch()">
@@ -4165,6 +4350,383 @@ class DataCenterManager {
             } else {
                 permBtn.style.setProperty('display', 'none', 'important');
             }
+        }
+    }
+
+    /**
+     * הצגת מודל סיכום מיפויים לאתר הנוכחי
+     */
+    async showMappingSummaryModal() {
+        // ── יצירת מודל עם מצב טעינה ──
+        const existingModal = document.getElementById('mappingSummaryModal');
+        if (existingModal) existingModal.remove();
+
+        const modal = document.createElement('div');
+        modal.id = 'mappingSummaryModal';
+        modal.className = 'modal-overlay';
+        modal.style.display = 'flex';
+        modal.innerHTML = `
+            <div class="modal-content" style="
+                max-width: 560px;
+                width: 95%;
+                direction: rtl;
+            ">
+                <div class="modal-header" style="
+                    background: linear-gradient(135deg,#6366f1,#8b5cf6);
+                    color: white;
+                    border-radius: 8px 8px 0 0;
+                ">
+                    <h3 style="color:white; margin:0; display:flex; 
+                            align-items:center; gap:8px;">
+                        <i class="fas fa-chart-pie"></i>
+                        סיכום מיפויים -
+                        <span id="mappingSummaryTitle"></span>
+                    </h3>
+                    <button class="modal-close"
+                            style="color:white; filter:brightness(2);"
+                            onclick="document.getElementById('mappingSummaryModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <div class="modal-body" id="mappingSummaryBody"
+                    style="padding: 28px 24px;">
+                    <div style="text-align:center; padding:30px; color:#888;">
+                        <i class="fas fa-spinner fa-spin"
+                        style="font-size:2rem; color:#6366f1;"></i>
+                        <p style="margin-top:12px;">מחשב נתונים...</p>
+                    </div>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+
+        // ── עדכון כותרת ──
+        const siteName = this.getDataCenterDisplayName(this.currentDataCenter);
+        document.getElementById('mappingSummaryTitle').textContent = siteName;
+
+        try {
+            // ── שלב 1: נתוני ארונות מהקאש המקומי ──
+            const racksData = this.racksData[this.currentDataCenter] || {};
+            const rackIds   = Object.keys(racksData);
+            const totalRacks = rackIds.length;
+
+            // ── ספירת סה"כ ציודים ──
+            let totalEquipment = 0;
+            rackIds.forEach(rackId => {
+                totalEquipment += (racksData[rackId] || []).length;
+            });
+
+            // ── שלב 2: שליפת נתוני תיעוד מהשרת ──
+            // חיבורים
+            const [connRes, powerRes, statusRes] = await Promise.all([
+                fetch(`/DataCenter/GetAllDocumentationCounts` +
+                    `?dataCenterType=${this.currentDataCenter}&type=connections`),
+                fetch(`/DataCenter/GetAllDocumentationCounts` +
+                    `?dataCenterType=${this.currentDataCenter}&type=powerfeeds`),
+                fetch(`/DataCenter/GetAllCompletionStatuses` +
+                    `?dataCenterType=${this.currentDataCenter}`)
+            ]);
+
+            // ── עיבוד תשובות ──
+            let totalConnectionsDocs  = 0;
+            let totalPowerFeedsDocs   = 0;
+            let connCompletedCount    = 0;
+            let powerCompletedCount   = 0;
+
+            if (connRes.ok) {
+                const connData = await connRes.json();
+                if (connData.success) {
+                    totalConnectionsDocs = connData.totalItems ?? 0;
+                }
+            }
+
+            if (powerRes.ok) {
+                const powerData = await powerRes.json();
+                if (powerData.success) {
+                    totalPowerFeedsDocs = powerData.totalItems ?? 0;
+                }
+            }
+
+            // ── עיבוד סטטוסי השלמה ──
+            // מכמה ציודים יש לפחות סטטוס אחד (חיבורים / חשמל)
+            if (statusRes.ok) {
+                const statusData = await statusRes.json();
+                if (statusData.success && Array.isArray(statusData.statuses)) {
+
+                    // קבץ לפי ציוד (rackId + startPosition = זהות ייחודית)
+                    const uniqueConn  = new Set();
+                    const uniquePower = new Set();
+
+                    statusData.statuses.forEach(s => {
+                        const key = `${s.RackId || s.rackId}__${
+                            s.StartPosition ?? s.startPosition}`;
+
+                        if (s.HasConnectionsCompleted ?? s.hasConnectionsCompleted)
+                            uniqueConn.add(key);
+
+                        if (s.HasPowerFeedsCompleted ?? s.hasPowerFeedsCompleted)
+                            uniquePower.add(key);
+                    });
+
+                    connCompletedCount  = uniqueConn.size;
+                    powerCompletedCount = uniquePower.size;
+                }
+            }
+
+            // ── חישוב אחוזים ──
+            const connPct  = totalEquipment > 0
+                ? Math.round((connCompletedCount  / totalEquipment) * 100) : 0;
+            const powerPct = totalEquipment > 0
+                ? Math.round((powerCompletedCount / totalEquipment) * 100) : 0;
+            const overallPct = Math.round((connPct + powerPct) / 2);
+
+            // ── צבע לפי אחוז ──
+            const pctColor = pct =>
+                pct >= 80 ? '#22c55e' :
+                pct >= 50 ? '#f59e0b' :
+                pct >= 20 ? '#3b82f6' : '#dc3545';
+
+            // ── בניית HTML ──
+            document.getElementById('mappingSummaryBody').innerHTML = `
+
+                <!-- ───── כרטיסי סטטיסטיקה ───── -->
+                <div style="
+                    display: grid;
+                    grid-template-columns: 1fr 1fr;
+                    gap: 12px;
+                    margin-bottom: 24px;
+                ">
+                    <!-- ארונות -->
+                    <div style="
+                        background: #f0f4ff;
+                        border: 1px solid #c7d2fe;
+                        border-radius: 10px;
+                        padding: 16px;
+                        text-align: center;
+                    ">
+                        <div style="font-size:2rem; font-weight:700;
+                                    color:#6366f1; line-height:1;">
+                            ${totalRacks}
+                        </div>
+                        <div style="font-size:0.82rem; color:#6366f1;
+                                    margin-top:4px;">
+                            <i class="fas fa-server"></i>
+                            סה"כ ארונות באתר
+                        </div>
+                    </div>
+
+                    <!-- ציודים -->
+                    <div style="
+                        background: #f0fdf4;
+                        border: 1px solid #bbf7d0;
+                        border-radius: 10px;
+                        padding: 16px;
+                        text-align: center;
+                    ">
+                        <div style="font-size:2rem; font-weight:700;
+                                    color:#16a34a; line-height:1;">
+                            ${totalEquipment}
+                        </div>
+                        <div style="font-size:0.82rem; color:#16a34a;
+                                    margin-top:4px;">
+                            <i class="fas fa-microchip"></i>
+                            סה"כ ציודים בארונות
+                        </div>
+                    </div>
+
+                    <!-- תיעוד חיבורים -->
+                    <div style="
+                        background: #eff6ff;
+                        border: 1px solid #bfdbfe;
+                        border-radius: 10px;
+                        padding: 16px;
+                        text-align: center;
+                    ">
+                        <div style="font-size:2rem; font-weight:700;
+                                    color:#1d4ed8; line-height:1;">
+                            ${totalConnectionsDocs}
+                        </div>
+                        <div style="font-size:0.82rem; color:#1d4ed8;
+                                    margin-top:4px;">
+                            <i class="fas fa-plug"></i>
+                            רשומות חיבורים מתועדות
+                        </div>
+                    </div>
+
+                    <!-- תיעוד חשמל -->
+                    <div style="
+                        background: #fffbeb;
+                        border: 1px solid #fed7aa;
+                        border-radius: 10px;
+                        padding: 16px;
+                        text-align: center;
+                    ">
+                        <div style="font-size:2rem; font-weight:700;
+                                    color:#b45309; line-height:1;">
+                            ${totalPowerFeedsDocs}
+                        </div>
+                        <div style="font-size:0.82rem; color:#b45309;
+                                    margin-top:4px;">
+                            <i class="fas fa-bolt"></i>
+                            רשומות הזנות חשמל מתועדות
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ───── פס הפרדה ───── -->
+                <div style="
+                    font-weight: 600;
+                    font-size: 0.95rem;
+                    margin-bottom: 14px;
+                    padding-bottom: 8px;
+                    border-bottom: 2px solid #e5e7eb;
+                ">
+                    <i class="fas fa-tasks"></i>
+                    התקדמות סימוני "הושלם" לציוד
+                </div>
+
+                <!-- ───── פסי התקדמות ───── -->
+
+                <!-- חיבורים -->
+                <div style="margin-bottom: 18px;">
+                    <div style="
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        margin-bottom: 6px;
+                    ">
+                        <div style="font-size:0.88rem;  
+                                    font-weight:600;">
+                            <i class="fas fa-plug"
+                            style="color:#3b82f6; margin-left:5px;"></i>
+                            חיבורים הושלמו
+                        </div>
+                        <div style="font-size:0.88rem; font-weight:700;
+                                    color:${pctColor(connPct)};">
+                            ${connCompletedCount} / ${totalEquipment}
+                            <span style="
+                                background: ${pctColor(connPct)}22;
+                                color: ${pctColor(connPct)};
+                                border-radius: 10px;
+                                padding: 1px 7px;
+                                font-size: 0.8rem;
+                                margin-right: 4px;
+                            ">${connPct}%</span>
+                        </div>
+                    </div>
+                    <div style="
+                        background: #e5e7eb;
+                        border-radius: 99px;
+                        height: 10px;
+                        overflow: hidden;
+                    ">
+                        <div style="
+                            width: ${connPct}%;
+                            height: 100%;
+                            background: ${pctColor(connPct)};
+                            border-radius: 99px;
+                            transition: width 0.6s ease;
+                        "></div>
+                    </div>
+                </div>
+
+                <!-- חשמל -->
+                <div style="margin-bottom: 18px;">
+                    <div style="
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        margin-bottom: 6px;
+                    ">
+                        <div style="font-size:0.88rem; 
+                                    font-weight:600;">
+                            <i class="fas fa-bolt"
+                            style="color:#f59e0b; margin-left:5px;"></i>
+                            הזנות חשמל הושלמו
+                        </div>
+                        <div style="font-size:0.88rem; font-weight:700;
+                                    color:${pctColor(powerPct)};">
+                            ${powerCompletedCount} / ${totalEquipment}
+                            <span style="
+                                background: ${pctColor(powerPct)}22;
+                                color: ${pctColor(powerPct)};
+                                border-radius: 10px;
+                                padding: 1px 7px;
+                                font-size: 0.8rem;
+                                margin-right: 4px;
+                            ">${powerPct}%</span>
+                        </div>
+                    </div>
+                    <div style="
+                        background: #e5e7eb;
+                        border-radius: 99px;
+                        height: 10px;
+                        overflow: hidden;
+                    ">
+                        <div style="
+                            width: ${powerPct}%;
+                            height: 100%;
+                            background: ${pctColor(powerPct)};
+                            border-radius: 99px;
+                            transition: width 0.6s ease;
+                        "></div>
+                    </div>
+                </div>
+
+                <!-- ───── ציון כולל ───── -->
+                <div style="
+                    background: linear-gradient(135deg,
+                        ${pctColor(overallPct)}11,
+                        ${pctColor(overallPct)}22);
+                    border: 1px solid ${pctColor(overallPct)}44;
+                    border-radius: 10px;
+                    padding: 14px 18px;
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    margin-top: 8px;
+                ">
+                    <div style="font-size:0.9rem; font-weight:600;
+                                ">
+                        <i class="fas fa-star"
+                        style="color:${pctColor(overallPct)};
+                                margin-left:6px;"></i>
+                        ציון מיפוי כולל
+                    </div>
+                    <div style="
+                        font-size: 1.6rem;
+                        font-weight: 800;
+                        color: ${pctColor(overallPct)};
+                    ">
+                        ${overallPct}%
+                    </div>
+                </div>
+
+                <!-- ───── תאריך עדכון ───── -->
+                <div style="
+                    text-align: center;
+                    margin-top: 16px;
+                    font-size: 0.75rem;
+                    color: #9ca3af;
+                ">
+                    <i class="fas fa-clock"></i>
+                    עודכן: ${new Date().toLocaleString('he-IL', {
+                        day:'2-digit', month:'2-digit', year:'numeric',
+                        hour:'2-digit', minute:'2-digit'
+                    })}
+                </div>
+            `;
+
+        } catch (error) {
+            console.error('[MappingSummary] Error:', error);
+            document.getElementById('mappingSummaryBody').innerHTML = `
+                <div style="text-align:center; padding:30px; color:#dc3545;">
+                    <i class="fas fa-exclamation-triangle"
+                    style="font-size:2rem;"></i>
+                    <p style="margin-top:12px;">
+                        שגיאה בטעינת הנתונים: ${error.message}
+                    </p>
+                </div>`;
         }
     }
 
@@ -4332,8 +4894,88 @@ class DataCenterManager {
         }
 
         try {
+            const isLayoutDC = this.currentDataCenter?.startsWith('layout:');
+
+            // ── אתרים דינמיים: חישוב מקומי כולל ארונות ריקים ──
+            if (isLayoutDC) {
+                const racksData = this.racksData[this.currentDataCenter] || {};
+                const roomId    = this.currentDataCenter.slice('layout:'.length);
+                const roomData  = this._layoutRooms?.[roomId];
+
+                // קבל את כל IDs הארונות מה-layout (כולל ריקים)
+                const allRackIds = roomData?._sortedRackIds
+                    || Object.keys(racksData);
+
+                const results = [];
+
+                allRackIds.forEach(rackId => {
+                    const uSize      = this.getRackUSize(rackId) || 42;
+                    const equipment  = racksData[rackId] || []; // ריק = []
+
+                    // בנה מפת תפוסה
+                    const occupied = new Set();
+                    equipment.forEach(item => {
+                        const start = item.startPosition || item.StartPosition || 0;
+                        const size  = item.size_units    || item.SizeUnits     || 1;
+                        for (let u = start; u < start + size && u <= uSize; u++) {
+                            occupied.add(u);
+                        }
+                    });
+
+                    // חפש רצף פנוי מספיק גדול
+                    let consecutive = 0;
+                    let hasSpace    = false;
+
+                    for (let u = 1; u <= uSize; u++) {
+                        if (!occupied.has(u)) {
+                            consecutive++;
+                            if (consecutive >= requiredUnits) {
+                                hasSpace = true;
+                                break;
+                            }
+                        } else {
+                            consecutive = 0;
+                        }
+                    }
+
+                    if (hasSpace) {
+                        results.push({ rackId });
+                    }
+                });
+
+                const rackIds = results.map(r => r.rackId);
+                this.lastFreeSpaceResults = rackIds;
+                this.highlightRacks(rackIds, 'freeSpace');
+
+                const freeSpaceInfo  = document.getElementById('freeSpaceResultsInfo');
+                const freeSpaceCount = document.getElementById('freeSpaceResultsCount');
+                if (freeSpaceInfo && freeSpaceCount) {
+                    freeSpaceCount.textContent = rackIds.length;
+                    freeSpaceInfo.style.display = rackIds.length > 0 ? 'flex' : 'none';
+                }
+
+                const displayName = this._getDCDisplayName(this.currentDataCenter);
+
+                if (rackIds.length === 0) {
+                    this._notify(
+                        `לא נמצא מקום פנוי ל-${requiredUnits}U בחדר ${displayName}`,
+                        'info'
+                    );
+                } else {
+                    this._notify(
+                        `נמצאו ${rackIds.length} ארונות עם מקום פנוי ל-${requiredUnits}U`,
+                        'success'
+                    );
+                }
+
+                return; // ← יציאה מוקדמת לאתרים דינמיים
+            }
+
+            // ── אתרים קלאסיים (PT / RG): קריאה לשרת כרגיל ──
             const response = await fetch(
-                `/DataCenter/FindAvailableSpace?dataCenterType=${this.currentDataCenter}&requiredUnits=${requiredUnits}`
+                `/DataCenter/FindAvailableSpace` +
+                `?dataCenterType=${this.currentDataCenter}` +
+                `&requiredUnits=${requiredUnits}`
             );
 
             if (!response.ok) {
@@ -4347,24 +4989,22 @@ class DataCenterManager {
             }
 
             const rackIds = data.results.map(r => r.rackId);
-
-            this.lastFreeSpaceResults = rackIds; // ← שמור
-
-            // סימון עם type='freeSpace' - לא ידרוס חיפוש ציוד
+            this.lastFreeSpaceResults = rackIds;
             this.highlightRacks(rackIds, 'freeSpace');
 
-            // עדכון מידע תוצאות - בשורה הנפרדת
-            const freeSpaceInfo = document.getElementById('freeSpaceResultsInfo');
+            const freeSpaceInfo  = document.getElementById('freeSpaceResultsInfo');
             const freeSpaceCount = document.getElementById('freeSpaceResultsCount');
             if (freeSpaceInfo && freeSpaceCount) {
                 freeSpaceCount.textContent = rackIds.length;
                 freeSpaceInfo.style.display = rackIds.length > 0 ? 'flex' : 'none';
             }
 
-            // הודעה למשתמש
+            const displayName = this._layoutSiteName
+                || (this._getDCDisplayName(this.currentDataCenter));
+
             if (rackIds.length === 0) {
                 this._notify(
-                    `לא נמצא מקום פנוי ל-${requiredUnits}U בחדר ${this.currentDataCenter}`,
+                    `לא נמצא מקום פנוי ל-${requiredUnits}U בחדר ${displayName}`,
                     'info'
                 );
             } else {
@@ -4842,7 +5482,7 @@ class DataCenterManager {
 
         try {
             // Check if we have local data first - שימוש בנתונים לפי סוג חדר השרתים
-            if (this.racksData[this.currentDataCenter] && this.racksData[this.currentDataCenter][rackId]) {
+            if (this.racksData[this.currentDataCenter] && Array.isArray(this.racksData[this.currentDataCenter][rackId]) && this.racksData[this.currentDataCenter][rackId].length > 0) {
                 return this.racksData[this.currentDataCenter][rackId];
             }
 
@@ -4901,7 +5541,7 @@ class DataCenterManager {
     <div id="allRacksModal" class="modal-overlay">
         <div class="modal-content all-racks-modal">
             <div class="modal-header">
-                <h3><i class="fas fa-server"></i> כל הארונות - <span id="allRacksTitle">${this.currentDataCenter === 'PT' ? 'פ"ת' : 'ר"ג'}</span></h3>
+                <h3><i class="fas fa-server"></i> כל הארונות - <span id="allRacksTitle">${this._getDCDisplayName(this.currentDataCenter)}</span></h3>
                 <button class="modal-close" onclick="dataCenterManager.closeAllRacksModal()">
                     <i class="fas fa-times"></i>
                 </button>
@@ -5212,6 +5852,1092 @@ class DataCenterManager {
     }
 
     /**
+     * הוספת כפתור "העלה אקסל לארון" ליד כפתור הוספת ציוד
+     * נקרא מתוך addEquipmentAddButton
+     */
+    addRackExcelUploadButton() {
+        if (document.getElementById('uploadRackExcelBtn')) return;
+
+        const buttonsContainer = document.getElementById('headerButtonsContainer');
+        if (!buttonsContainer) return;
+
+        // ── כפתור העלאה ──
+        const uploadBtn = document.createElement('button');
+        uploadBtn.id = 'uploadRackExcelBtn';
+        uploadBtn.className = 'add-equipment-btn';
+        uploadBtn.style.cssText = `
+            background: linear-gradient(135deg, #1d6f42, #2e7d52);
+            color: white;
+            border: none;
+        `;
+        uploadBtn.innerHTML = '<i class="fas fa-file-excel"></i> העלה אקסל ארון';
+        uploadBtn.onclick = () => this._showRackExcelUploadModal();
+
+        buttonsContainer.insertAdjacentElement('beforeend', uploadBtn);
+    }
+
+    /**
+     * הצגת מודל העלאת אקסל לארון ספציפי
+     * @private
+     */
+    _showRackExcelUploadModal() {
+        document.getElementById('rackExcelUploadModal')?.remove();
+
+        const rackId = this.currentRack?.id;
+        const rackName = this.getRackName(rackId);
+        const uSize = this.getRackUSize(rackId);
+        const existingCount = this.racksData[this.currentDataCenter]?.[rackId]?.length ?? 0;
+
+        const modal = document.createElement('div');
+        modal.id = 'rackExcelUploadModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+        modal.innerHTML = `
+            <div class="modal-content" style="
+                max-width: 560px;
+                width: 95%;
+                direction: rtl;
+            ">
+                <div class="modal-header" style="
+                    background: linear-gradient(135deg, #1d6f42, #2e7d52);
+                    color: white;
+                    border-radius: 8px 8px 0 0;
+                ">
+                    <h3 style="color: white; margin: 0;">
+                        <i class="fas fa-file-excel"></i>
+                        העלאת אקסל לארון: ${this._escapeHtml(rackName)}
+                    </h3>
+                    <button class="modal-close"
+                            style="color: white; filter: brightness(2);"
+                            onclick="document.getElementById(
+                                'rackExcelUploadModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <div class="modal-body" style="
+                    padding: 20px;
+                    max-height: 70vh;
+                    overflow-y: auto;
+                ">
+
+                    <!-- אזהרת דריסה -->
+                    ${existingCount > 0 ? `
+                    <div style="
+                        background: #fff3cd;
+                        border: 1px solid #ffc107;
+                        border-radius: 8px;
+                        padding: 12px 16px;
+                        margin-bottom: 16px;
+                    ">
+                        <div style="
+                            font-weight: 700;
+                            color: #856404;
+                            margin-bottom: 4px;
+                        ">
+                            <i class="fas fa-exclamation-triangle"></i>
+                            שים לב!
+                        </div>
+                        <div style="color: #664d03; font-size: 0.88rem;">
+                            הארון כרגע מכיל
+                            <strong>${existingCount} ציודים</strong>.
+                            <br>
+                            העלאת הקובץ
+                            <strong>תדרוס לחלוטין</strong>
+                            את כל הציוד הקיים בארון.
+                        </div>
+                        <label style="
+                            display: flex;
+                            align-items: center;
+                            gap: 8px;
+                            margin-top: 10px;
+                            cursor: pointer;
+                            font-weight: 600;
+                            color: #856404;
+                        ">
+                            <input type="checkbox"
+                                id="rackExcelOverwriteConfirm"
+                                style="
+                                    width: 16px;
+                                    height: 16px;
+                                    accent-color: #856404;
+                                ">
+                            אני מאשר/ת דריסת הציוד הקיים
+                        </label>
+                    </div>` : `
+                    <div style="
+                        background: #d1e7dd;
+                        border: 1px solid #a3cfbb;
+                        border-radius: 8px;
+                        padding: 10px 14px;
+                        margin-bottom: 16px;
+                        color: #0f5132;
+                        font-size: 0.88rem;
+                    ">
+                        <i class="fas fa-info-circle"></i>
+                        הארון ריק - ניתן להעלות קובץ אקסל עם ציודים.
+                    </div>`}
+
+                    <!-- הנחיות פורמט -->
+                    <details style="
+                        background: #f8f9fa;
+                        border: 1px solid #dee2e6;
+                        border-radius: 8px;
+                        margin-bottom: 16px;
+                    ">
+                        <summary style="
+                            padding: 12px 14px;
+                            font-weight: 700;
+                            color: #1d6f42;
+                            cursor: pointer;
+                            list-style: none;
+                            display: flex;
+                            align-items: center;
+                            gap: 6px;
+                        ">
+                            <i class="fas fa-info-circle"></i>
+                            פורמטים נתמכים (Excel / CSV) - לחץ להצגה
+                            <i class="fas fa-chevron-down" style="margin-right:auto;"></i>
+                        </summary>
+                        <div style="padding: 0 14px 14px;">
+                            <!-- תוכן ההנחיות כמו שהוא -->
+                            <table style="
+                            width: 100%;
+                            border-collapse: collapse;
+                            font-size: 0.82rem;
+                        ">
+                            <thead>
+                                <tr style="background: #1d6f42; color: white;">
+                                    <th style="padding: 5px 8px; text-align: right;">
+                                        Equipment
+                                    </th>
+                                    <th style="padding: 5px 8px; text-align: right;">
+                                        StartPosition (U)
+                                    </th>
+                                    <th style="padding: 5px 8px; text-align: right;">
+                                        SizeUnits
+                                    </th>
+                                    <th style="padding: 5px 8px; text-align: right;">
+                                        Type (אופציונלי)
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr style="background: #f0fdf4;">
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                    ">
+                                        Dell PowerEdge R750
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                        text-align: center;
+                                    ">
+                                        1
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                        text-align: center;
+                                    ">
+                                        2
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                    ">
+                                        server
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                    ">
+                                        Cisco Catalyst 9300
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                        text-align: center;
+                                    ">
+                                        5
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                        text-align: center;
+                                    ">
+                                        1
+                                    </td>
+                                    <td style="
+                                        padding: 5px 8px;
+                                        border: 1px solid #dee2e6;
+                                    ">
+                                        switch
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <div style="
+                            margin-top: 8px;
+                            color: #6c757d;
+                            font-size: 0.8rem;
+                        ">
+                            <i class="fas fa-lightbulb" style="color: #ffc107;"></i>
+                            Type אפשרי: server / switch / storage / other
+                            <br>
+                            <i class="fas fa-lightbulb" style="color: #ffc107;"></i>
+                            גודל הארון: ${uSize}U
+                            (StartPosition בטווח 1-${uSize})
+                        </div>
+                        <div style="
+                            margin-top: 12px;
+                            padding: 10px;
+                            background: #e8f5e9;
+                            border: 1px solid #a5d6a7;
+                            border-radius: 6px;
+                            color: #1b5e20;
+                        ">
+                            <strong>
+                                <i class="fas fa-server"></i>
+                                אפשרות נוספת: Excel במבנה ארון
+                            </strong>
+
+                            <p style="margin: 8px 0 4px;">
+                                ניתן להעלות קובץ Excel במבנה ארון,
+                                בדומה לקובץ המתקבל בייצוא לאקסל.
+                            </p>
+
+                            <ul style="margin: 6px 0; padding-right: 20px;">
+                                <li>עמודה עם מספרי U בסדר יורד</li>
+                                <li>עמודה צמודה עם שמות הציודים</li>
+                                <li>תאים ממוזגים לציוד בגודל מספר U</li>
+                                <li>תמיכה בארונות בגדלים שונים</li>
+                                <li>זיהוי אוטומטי של הפורמט</li>
+                            </ul>
+                        </div>
+                    </details>
+
+                    <!-- בחירת קובץ -->
+                    <div style="
+                        border: 2px dashed #1d6f42;
+                        border-radius: 8px;
+                        padding: 20px;
+                        text-align: center;
+                        cursor: pointer;
+                        transition: background 0.2s;
+                    "
+                    id="rackExcelDropZone"
+                    ondragover="event.preventDefault();
+                        this.style.background='#f0fdf4';"
+                    ondragleave="this.style.background='';"
+                    ondrop="dataCenterManager._handleRackExcelDrop(event)">
+                        <i class="fas fa-upload"
+                        style="
+                            font-size: 2rem;
+                            color: #1d6f42;
+                            display: block;
+                            margin-bottom: 8px;
+                        ">
+                        </i>
+                        <div style="
+                            color: #1d6f42;
+                            font-weight: 600;
+                            margin-bottom: 6px;
+                        ">
+                            גרור קובץ לכאן או לחץ לבחירה
+                        </div>
+                        <div style="color: #6c757d; font-size: 0.82rem;">
+                            Excel (.xlsx, .xls) או CSV
+                        </div>
+                        <input type="file"
+                            id="rackExcelFileInput"
+                            accept=".xlsx,.xls,.csv"
+                            style="display: none;"
+                            onchange="dataCenterManager
+                                ._handleRackExcelFileSelect(event)">
+                        <button type="button"
+                                onclick="document.getElementById(
+                                    'rackExcelFileInput').click()"
+                                style="
+                                    margin-top: 10px;
+                                    background: #1d6f42;
+                                    color: white;
+                                    border: none;
+                                    border-radius: 4px;
+                                    padding: 7px 16px;
+                                    cursor: pointer;
+                                    font-size: 0.88rem;
+                                ">
+                            <i class="fas fa-folder-open"></i> בחר קובץ
+                        </button>
+                    </div>
+
+                    <!-- שם הקובץ שנבחר -->
+                    <div id="rackExcelFileName"
+                        style="
+                            display: none;
+                            margin-top: 10px;
+                            padding: 8px 12px;
+                            background: #f0fdf4;
+                            border: 1px solid #a3cfbb;
+                            border-radius: 4px;
+                            font-size: 0.88rem;
+                            color: #0f5132;
+                        ">
+                    </div>
+
+                    <!-- הודעת שגיאה -->
+                    <div id="rackExcelError"
+                        style="
+                            display: none;
+                            margin-top: 10px;
+                            padding: 10px;
+                            background: #fff5f5;
+                            border: 1px solid #fca5a5;
+                            border-radius: 4px;
+                            color: #dc2626;
+                            font-size: 0.88rem;
+                        ">
+                    </div>
+                </div>
+
+                <div class="modal-footer">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById(
+                                'rackExcelUploadModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button id="rackExcelSubmitBtn"
+                            class="btn-primary"
+                            style="background: #1d6f42; border-color: #1d6f42;"
+                            onclick="dataCenterManager._submitRackExcelUpload()"
+                            disabled>
+                        <i class="fas fa-eye"></i> נתח והצג תצוגה מקדימה
+                    </button>
+                </div>
+            </div>
+        `;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+
+        // אם הארון ריק - אפשר כפתור מיד
+        if (existingCount === 0) {
+            // כפתור נשאר disabled עד שיבחר קובץ
+        } else {
+            // האזן לאישור דריסה
+            document.getElementById('rackExcelOverwriteConfirm')
+                ?.addEventListener('change', () => {
+                    this._updateRackExcelSubmitBtn();
+                });
+        }
+    }
+
+    /**
+     * טיפול ב-drag & drop של קובץ אקסל
+     * @param {DragEvent} event
+     */
+    _handleRackExcelDrop(event) {
+        event.preventDefault();
+        const dropZone = document.getElementById('rackExcelDropZone');
+        if (dropZone) dropZone.style.background = '';
+
+        const file = event.dataTransfer?.files?.[0];
+        if (file) {
+            this._processRackExcelFile(file);
+        }
+    }
+
+    /**
+     * טיפול בבחירת קובץ דרך input
+     * @param {Event} event
+     */
+    _handleRackExcelFileSelect(event) {
+        const file = event.target.files?.[0];
+        if (file) {
+            this._processRackExcelFile(file);
+        }
+    }
+
+    /**
+     * עיבוד הקובץ שנבחר - ולידציה והצגת שם
+     * @param {File} file
+     * @private
+     */
+    _processRackExcelFile(file) {
+        const errorEl = document.getElementById('rackExcelError');
+        const fileNameEl = document.getElementById('rackExcelFileName');
+
+        // ולידציה סוג קובץ
+        const validTypes = [
+            'application/vnd.openxmlformats-officedocument' +
+                '.spreadsheetml.sheet',
+            'application/vnd.ms-excel',
+            'text/csv',
+            'application/csv'
+        ];
+        const validExtensions = ['.xlsx', '.xls', '.csv'];
+        const hasValidExt = validExtensions.some(ext =>
+            file.name.toLowerCase().endsWith(ext)
+        );
+
+        if (!hasValidExt) {
+            if (errorEl) {
+                errorEl.textContent =
+                    'קובץ לא נתמך. יש להעלות Excel (.xlsx, .xls) ' +
+                    'או CSV בלבד.';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        if (errorEl) errorEl.style.display = 'none';
+
+        // שמירת הקובץ ב-state זמני
+        this._pendingRackExcelFile = file;
+
+        // הצגת שם הקובץ
+        if (fileNameEl) {
+            fileNameEl.innerHTML = `
+                <i class="fas fa-file-excel"
+                style="color: #1d6f42;"></i>
+                <strong>${this._escapeHtml(file.name)}</strong>
+                <span style="color: #6c757d; margin-right: 8px;">
+                    (${(file.size / 1024).toFixed(1)} KB)
+                </span>`;
+            fileNameEl.style.display = 'block';
+        }
+
+        this._updateRackExcelSubmitBtn();
+    }
+
+    /**
+     * עדכון מצב כפתור ה-submit
+     * @private
+     */
+    _updateRackExcelSubmitBtn() {
+        const btn = document.getElementById('rackExcelSubmitBtn');
+        if (!btn) return;
+
+        const hasFile = !!this._pendingRackExcelFile;
+        const existingCount =
+            this.racksData[this.currentDataCenter]
+                ?.[this.currentRack?.id]?.length ?? 0;
+
+        // אם יש ציוד קיים - צריך אישור
+        const confirmChecked = existingCount === 0
+            ? true
+            : (document.getElementById(
+                'rackExcelOverwriteConfirm')?.checked ?? false);
+
+        btn.disabled = !(hasFile && confirmChecked);
+    }
+
+    /**
+     * שליחת קובץ האקסל לשרת לדריסת הארון
+     * @private
+     */
+    async _submitRackExcelUpload() {
+        if (!this._pendingRackExcelFile) {
+            this._notify('לא נבחר קובץ', 'warning');
+            return;
+        }
+
+        if (!this.currentRack?.id) {
+            this._notify('לא נבחר ארון', 'error');
+            return;
+        }
+
+        const errorEl  = document.getElementById('rackExcelError');
+        const submitBtn = document.getElementById('rackExcelSubmitBtn');
+
+        if (errorEl) errorEl.style.display = 'none';
+
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> מנתח קובץ...';
+        }
+
+        try {
+            const formData = new FormData();
+            formData.append('file', this._pendingRackExcelFile);
+            formData.append('rackId', this.currentRack.id);
+            formData.append('dataCenterType', this.currentDataCenter);
+            formData.append('saveNow', 'false'); // ← שלב 1: תצוגה מקדימה בלבד
+
+            const response = await fetch('/DataCenter/UploadRackExcel', {
+                method: 'POST',
+                body: formData
+            });
+
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const data = await response.json();
+
+            if (!data.success)
+                throw new Error(data.error || 'שגיאה בניתוח הקובץ');
+
+            // ── הצג תצוגה מקדימה ──
+            document.getElementById('rackExcelUploadModal')?.remove();
+            this._showRackExcelPreview(data);
+
+        } catch (error) {
+            console.error('Error uploading rack Excel:', error);
+
+            if (errorEl) {
+                errorEl.innerHTML = `
+                    <i class="fas fa-exclamation-triangle"></i>
+                    שגיאה: ${this._escapeHtml(error.message)}`;
+                errorEl.style.display = 'block';
+            }
+
+        } finally {
+            if (submitBtn && document.body.contains(submitBtn)) {
+                submitBtn.disabled = false;
+                submitBtn.innerHTML = '<i class="fas fa-upload"></i> העלה ודרוס';
+            }
+        }
+    }
+
+    /**
+     * הצגת תצוגה מקדימה של הציודים שזוהו לפני שמירה
+     * @param {Object} data - נתוני התשובה מהשרת
+     */
+    _showRackExcelPreview(data) {
+        document.getElementById('rackExcelPreviewModal')?.remove();
+
+        const rackId      = data.rackId;
+        const rackName    = this.getRackName(rackId);
+        const uLimit      = data.uLimit || this.getRackUSize(rackId);
+        const items       = data.equipment || [];
+        const existingCount = this.racksData[this.currentDataCenter]?.[rackId]?.length ?? 0;
+
+        // ── בניית HTML של תצוגת ארון ──
+        const rackPreviewHTML = this._buildRackPreviewHTML(items, uLimit, rackId);
+
+        // ── בניית טבלת ציודים ──
+        const tableHTML = this._buildEquipmentPreviewTable(items);
+
+        // ── סטטיסטיקות ──
+        const stats = this._calcPreviewStats(items);
+
+        const modal = document.createElement('div');
+        modal.id = 'rackExcelPreviewModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+
+        modal.innerHTML = `
+            <div class="modal-content" style="
+                max-width: 1100px;
+                width: 97%;
+                direction: rtl;
+                max-height: 95vh;
+                display: flex;
+                flex-direction: column;
+            ">
+                <!-- כותרת -->
+                <div class="modal-header" style="
+                    background: linear-gradient(135deg, #1d6f42, #2e7d52);
+                    color: white;
+                    border-radius: 8px 8px 0 0;
+                    flex-shrink: 0;
+                ">
+                    <div>
+                        <h3 style="color: white; margin: 0 0 4px 0;">
+                            <i class="fas fa-eye"></i>
+                            תצוגה מקדימה - ארון ${this._escapeHtml(rackName)}
+                        </h3>
+                        <div style="font-size: 0.82rem; opacity: 0.85;">
+                            זוהו <strong>${items.length}</strong> ציודים מהקובץ
+                            — בדוק ואשר לפני שמירה
+                        </div>
+                    </div>
+                    <button class="modal-close"
+                            style="color: white; filter: brightness(2);"
+                            onclick="document.getElementById('rackExcelPreviewModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <!-- גוף - גלילה -->
+                <div style="
+                    display: flex;
+                    gap: 16px;
+                    padding: 16px;
+                    overflow-y: auto;
+                    flex: 1;
+                    min-height: 0;
+                ">
+                    <!-- עמודה שמאל: ארון ויזואלי -->
+                    <div style="
+                        flex-shrink: 0;
+                        width: 220px;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 10px;
+                    ">
+                        <!-- כותרת ארון -->
+                        <div style="
+                            font-weight: 700;
+                            font-size: 0.9rem;
+                            color: #1d6f42;
+                            padding-bottom: 6px;
+                            border-bottom: 2px solid #1d6f42;
+                        ">
+                            <i class="fas fa-server"></i>
+                            תצוגת ארון (${uLimit}U)
+                        </div>
+
+                        <!-- ארון ויזואלי -->
+                        <div id="rackPreviewVisual" style="
+                            border: 3px solid #333;
+                            border-radius: 6px;
+                            overflow: hidden;
+                            background: #f8f9fa;
+                        ">
+                            ${rackPreviewHTML}
+                        </div>
+                    </div>
+
+                    <!-- עמודה ימין: סטטיסטיקות + טבלה -->
+                    <div style="flex: 1; display: flex; flex-direction: column; gap: 12px; min-width: 0;">
+
+                        <!-- כרטיסי סטטיסטיקות -->
+                        <div style="
+                            display: grid;
+                            grid-template-columns: repeat(4, 1fr);
+                            gap: 8px;
+                            flex-shrink: 0;
+                        ">
+                            ${this._buildStatCard(
+                                items.length, 'סה"כ ציודים',
+                                'fa-microchip', '#6366f1', '#f0f4ff')}
+                            ${this._buildStatCard(
+                                stats.servers, 'שרתים',
+                                'fa-server', '#16a34a', '#f0fdf4')}
+                            ${this._buildStatCard(
+                                stats.switches, 'מתגים',
+                                'fa-network-wired', '#1d4ed8', '#eff6ff')}
+                            ${this._buildStatCard(
+                                stats.freeU, 'U פנויים',
+                                'fa-square', '#6b7280', '#f9fafb')}
+                        </div>
+
+                        ${existingCount > 0 ? `
+                        <!-- אזהרת דריסה -->
+                        <div style="
+                            background: #fff3cd;
+                            border: 1px solid #ffc107;
+                            border-radius: 8px;
+                            padding: 10px 14px;
+                            font-size: 0.88rem;
+                            color: #856404;
+                            flex-shrink: 0;
+                        ">
+                            <i class="fas fa-exclamation-triangle"></i>
+                            הארון מכיל כרגע <strong>${existingCount} ציודים</strong>
+                            שיוחלפו לאחר האישור.
+                        </div>` : ''}
+
+                        <!-- כותרת טבלה -->
+                        <div style="
+                            font-weight: 700;
+                            font-size: 0.9rem;
+                            color: #333;
+                            padding-bottom: 6px;
+                            border-bottom: 2px solid #dee2e6;
+                            flex-shrink: 0;
+                        ">
+                            <i class="fas fa-list"></i>
+                            רשימת ציודים שזוהו
+                        </div>
+
+                        <!-- טבלה עם גלילה -->
+                        <div style="
+                            overflow-y: auto;
+                            flex: 1;
+                            min-height: 200px;
+                            border: 1px solid #dee2e6;
+                            border-radius: 6px;
+                        ">
+                            ${tableHTML}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- footer -->
+                <div class="modal-footer" style="flex-shrink: 0;">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById(
+                                'rackExcelPreviewModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button class="btn-cancel"
+                            style="background: #6c757d; color: white; border-color: #6c757d;"
+                            onclick="dataCenterManager._backToUploadModal()">
+                        <i class="fas fa-arrow-right"></i> חזור להעלאה
+                    </button>
+                    <button class="btn-primary"
+                            style="background: #1d6f42; border-color: #1d6f42;"
+                            onclick="dataCenterManager._confirmSaveRackExcel()">
+                        <i class="fas fa-save"></i>
+                        אשר ושמור ${items.length} ציודים
+                    </button>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+
+        // שמור את הנתונים לשלב השמירה
+        this._pendingPreviewData = data;
+    }
+
+    /**
+     * בניית HTML של ארון ויזואלי לתצוגה מקדימה
+     */
+    _buildRackPreviewHTML(items, uLimit, rackId) {
+        // בנה מפה: U → item
+        const uMap = {};
+        items.forEach(item => {
+            const start = item.startPosition || item.StartPosition || 0;
+            const size  = item.sizeUnits    || item.SizeUnits     || 1;
+            const name  = item.equipment    || item.Equipment     || '';
+            const type  = item.type         || item.Type          || 'other';
+            const end   = start + size - 1;
+
+            for (let u = start; u <= end && u <= uLimit; u++) {
+                uMap[u] = { name, type, size, isTop: u === end };
+            }
+        });
+
+        const ROW_H  = 14; // px לכל U
+        const colors = {
+            server:  { bg: '#d4edda', border: '#28a745', text: '#155724' },
+            switch:  { bg: '#cce5ff', border: '#004085', text: '#004085' },
+            storage: { bg: '#fff3cd', border: '#856404', text: '#856404' },
+            other:   { bg: '#e2e3e5', border: '#6c757d', text: '#383d41' }
+        };
+
+        let html = `
+            <div style="
+                background: #2c2c2c;
+                color: white;
+                text-align: center;
+                font-size: 10px;
+                font-weight: bold;
+                padding: 4px;
+            ">${rackId}</div>`;
+
+        let u = uLimit;
+        while (u >= 1) {
+            const cell = uMap[u];
+
+            if (cell && cell.isTop) {
+                const blockH  = cell.size * ROW_H;
+                const bottomU = u - cell.size + 1;
+                const c       = colors[cell.type] || colors.other;
+
+                html += `
+                <div style="
+                    height: ${blockH}px;
+                    background: ${c.bg};
+                    border-left: 3px solid ${c.border};
+                    border-bottom: 1px solid ${c.border};
+                    display: flex;
+                    align-items: center;
+                    padding: 0 4px;
+                    gap: 4px;
+                    overflow: hidden;
+                    box-sizing: border-box;
+                " title="${this._escapeHtml(cell.name)} | U${bottomU}–U${u} | ${cell.size}U">
+                    <span style="
+                        font-size: 8px;
+                        color: #666;
+                        min-width: 18px;
+                        text-align: center;
+                        flex-shrink: 0;
+                        line-height: 1.2;
+                    ">U${u}</span>
+                    <span style="
+                        font-size: ${cell.size === 1 ? '8px' : '9px'};
+                        font-weight: 600;
+                        color: ${c.text};
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        white-space: ${cell.size === 1 ? 'nowrap' : 'normal'};
+                        word-break: break-word;
+                        line-height: 1.2;
+                    ">${this._escapeHtml(cell.name)}</span>
+                    ${cell.size > 1 ? `<span style="
+                        font-size: 7px;
+                        background: ${c.border};
+                        color: white;
+                        border-radius: 2px;
+                        padding: 1px 3px;
+                        flex-shrink: 0;
+                        margin-right: auto;
+                    ">${cell.size}U</span>` : ''}
+                </div>`;
+
+                u -= cell.size;
+
+            } else if (cell && !cell.isTop) {
+                u--;
+            } else {
+                // U פנוי
+                html += `
+                <div style="
+                    height: ${ROW_H}px;
+                    background: #f8f9fa;
+                    border-bottom: 1px solid #e9ecef;
+                    display: flex;
+                    align-items: center;
+                    padding: 0 4px;
+                    box-sizing: border-box;
+                ">
+                    <span style="
+                        font-size: 7px;
+                        color: #ccc;
+                        min-width: 18px;
+                        text-align: center;
+                    ">U${u}</span>
+                </div>`;
+                u--;
+            }
+        }
+
+        return html;
+    }
+
+    /**
+     * בניית טבלת ציודים לתצוגה מקדימה
+     */
+    _buildEquipmentPreviewTable(items) {
+        if (items.length === 0) {
+            return `<div style="text-align:center; padding:20px; color:#888;">
+                אין ציודים
+            </div>`;
+        }
+
+        const typeLabels = {
+            server: 'שרת', switch: 'מתג',
+            storage: 'אחסון', other: 'אחר'
+        };
+        const typeColors = {
+            server:  '#d4edda', switch:  '#cce5ff',
+            storage: '#fff3cd', other:   '#e2e3e5'
+        };
+
+        // מיון לפי מיקום U יורד
+        const sorted = [...items].sort((a, b) => {
+            const pa = a.startPosition || a.StartPosition || 0;
+            const pb = b.startPosition || b.StartPosition || 0;
+            return pb - pa;
+        });
+
+        const rows = sorted.map((item, idx) => {
+            const start  = item.startPosition || item.StartPosition || 0;
+            const size   = item.sizeUnits     || item.SizeUnits     || 1;
+            const name   = item.equipment     || item.Equipment     || '';
+            const type   = item.type          || item.Type          || 'other';
+            const end    = start + size - 1;
+            const label  = typeLabels[type]   || 'אחר';
+            const bg     = typeColors[type]   || '#e2e3e5';
+            const rowBg  = idx % 2 === 0 ? 'white' : '#f8f9fa';
+
+            return `
+            <tr style="background: ${rowBg};">
+                <td style="padding: 7px 10px; border-bottom: 1px solid #dee2e6;
+                        font-weight: 600; font-size: 0.88rem;">
+                    ${this._escapeHtml(name)}
+                </td>
+                <td style="padding: 7px 10px; border-bottom: 1px solid #dee2e6;
+                        text-align: center; font-size: 0.85rem; white-space: nowrap;">
+                    U${end}
+                    ${size > 1 ? `<span style="color:#888;">– U${start}</span>` : ''}
+                </td>
+                <td style="padding: 7px 10px; border-bottom: 1px solid #dee2e6;
+                        text-align: center; font-size: 0.82rem;">
+                    <span style="
+                        background: ${bg};
+                        padding: 2px 8px;
+                        border-radius: 10px;
+                        font-size: 0.78rem;
+                    ">${size}U</span>
+                </td>
+                <td style="padding: 7px 10px; border-bottom: 1px solid #dee2e6;
+                        text-align: center;">
+                    <span style="
+                        background: ${bg};
+                        padding: 2px 8px;
+                        border-radius: 10px;
+                        font-size: 0.78rem;
+                    ">${label}</span>
+                </td>
+            </tr>`;
+        }).join('');
+
+        return `
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.88rem;">
+            <thead>
+                <tr style="background: #1d6f42; color: white; position: sticky; top: 0;">
+                    <th style="padding: 8px 10px; text-align: right; font-weight: 600;">
+                        שם ציוד
+                    </th>
+                    <th style="padding: 8px 10px; text-align: center; font-weight: 600;">
+                        מיקום U
+                    </th>
+                    <th style="padding: 8px 10px; text-align: center; font-weight: 600;">
+                        גודל
+                    </th>
+                    <th style="padding: 8px 10px; text-align: center; font-weight: 600;">
+                        סוג
+                    </th>
+                </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+        </table>`;
+    }
+
+    /**
+     * חישוב סטטיסטיקות לתצוגה מקדימה
+     */
+    _calcPreviewStats(items) {
+        const uLimit  = this.getRackUSize(this.currentRack?.id);
+        let usedU     = 0;
+        let servers   = 0;
+        let switches  = 0;
+        let storage   = 0;
+
+        items.forEach(item => {
+            const size = item.sizeUnits || item.SizeUnits || 1;
+            const type = item.type      || item.Type      || 'other';
+            usedU += size;
+            if (type === 'server')  servers++;
+            if (type === 'switch')  switches++;
+            if (type === 'storage') storage++;
+        });
+
+        return {
+            servers,
+            switches,
+            storage,
+            freeU: Math.max(0, uLimit - usedU)
+        };
+    }
+
+    /**
+     * בניית כרטיס סטטיסטיקה
+     */
+    _buildStatCard(value, label, icon, color, bg) {
+        return `
+        <div style="
+            background: ${bg};
+            border: 1px solid ${color}33;
+            border-radius: 8px;
+            padding: 10px;
+            text-align: center;
+        ">
+            <div style="
+                font-size: 1.5rem;
+                font-weight: 700;
+                color: ${color};
+                line-height: 1;
+            ">${value}</div>
+            <div style="
+                font-size: 0.75rem;
+                color: ${color};
+                margin-top: 4px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 4px;
+            ">
+                <i class="fas ${icon}"></i>
+                ${label}
+            </div>
+        </div>`;
+    }
+
+    /**
+     * חזרה למודל ההעלאה
+     */
+    _backToUploadModal() {
+        document.getElementById('rackExcelPreviewModal')?.remove();
+        this._showRackExcelUploadModal();
+    }
+
+    /**
+     * אישור ושמירת הציודים לאחר תצוגה מקדימה
+     */
+    async _confirmSaveRackExcel() {
+        const data = this._pendingPreviewData;
+        if (!data) return;
+
+        const btn = document.querySelector(
+            '#rackExcelPreviewModal .btn-primary:last-child');
+
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> שומר...';
+        }
+
+        try {
+            const formData = new FormData();
+            formData.append('file', this._pendingRackExcelFile);
+            formData.append('rackId', this.currentRack.id);
+            formData.append('dataCenterType', this.currentDataCenter);
+            formData.append('saveNow', 'true'); // ← שלב 2: שמור
+
+            const response = await fetch('/DataCenter/UploadRackExcel', {
+                method: 'POST',
+                body: formData
+            });
+
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const result = await response.json();
+
+            if (!result.success)
+                throw new Error(result.error || 'שגיאה בשמירה');
+
+            // ── עדכון קאש מקומי ──
+            if (!this.racksData[this.currentDataCenter])
+                this.racksData[this.currentDataCenter] = {};
+
+            this.racksData[this.currentDataCenter][this.currentRack.id] =
+                result.equipment || [];
+
+            // ── סגירה וניקוי ──
+            document.getElementById('rackExcelPreviewModal')?.remove();
+            this._pendingRackExcelFile = null;
+            this._pendingPreviewData   = null;
+
+            this._notify(
+                `הארון עודכן בהצלחה! נשמרו ${result.count} ציודים.`,
+                'success');
+
+            // ── רענון תצוגת הארון ──
+            await this.showRackDetails(this.currentRack.id);
+
+        } catch (error) {
+            console.error('Error saving rack Excel:', error);
+            this._notify(`שגיאה בשמירה: ${error.message}`, 'error');
+
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML =
+                    `<i class="fas fa-save"></i> אשר ושמור ${data.count} ציודים`;
+            }
+        }
+    }
+
+    /**
     * הצגת פרטי ארון עם סימון ציוד שמתאים לחיפוש
     * @param {string} rackId - מזהה הארון
     */
@@ -5249,6 +6975,9 @@ class DataCenterManager {
             if (this.canEdit) {
                 // הוספת כפתור להוספת ציוד חדש
                 this.addEquipmentAddButton();
+
+                // הוסף כפתור העתקת ארון
+                this.addCopyRackButton();
 
                 // הוספת אירועי לחיצה ימנית לפריטי ציוד
                 this.setupEquipmentContextMenu();
@@ -5661,111 +7390,216 @@ class DataCenterManager {
     * הצגת כל הארונות
     */
     showAllRacks() {
-        // יצירת מודל להצגת כל הארונות
         this.createAllRacksModal();
-        // מילוי נתונים
         const container = document.getElementById('allRacksContainer');
         container.innerHTML = '<div class="loading-spinner"><i class="fas fa-spinner fa-spin"></i><span>טוען נתונים...</span></div>';
         document.getElementById('allRacksModal').style.display = 'flex';
 
-        let racksToShow = {};
+        // *** טען נתונים אסינכרונית ***
+        this._loadAllRacksAndDisplay(container);
+    }
 
-        if (this.currentDataCenter && this.racksData[this.currentDataCenter] &&
-            Object.keys(this.racksData[this.currentDataCenter]).length > 0) {
-            // יש חדר נוכחי עם נתונים - השתמש בו
-            racksToShow = this.racksData[this.currentDataCenter];
-        } else {
-            // אין חדר נוכחי - אסוף מכל החדרים הזמינים
-            for (const dcType in this.racksData) {
-                if (this.racksData[dcType] && Object.keys(this.racksData[dcType]).length > 0) {
-                    Object.assign(racksToShow, this.racksData[dcType]);
-                }
-            }
-        }
+    async _loadAllRacksAndDisplay(container) {
+        try {
+            let racksToShow = {};
 
-        // יצירת כרטיסיות לכל הארונות בחדר השרתים הנוכחי
-        const rackIds = Object.keys(racksToShow).sort();
-
-        // בדיקה אם יש ארונות
-        if (rackIds.length === 0) {
-            container.innerHTML = '<div class="info-message">אין ארונות זמינים</div>';
-            return;
-        }
-
-        // עדכון כותרת
-        const titleEl = document.getElementById('allRacksTitle');
-        if (titleEl) {
-            if (this.currentDataCenter) {
-                titleEl.textContent = this.currentDataCenter === 'PT' ? 'פ"ת' : 'ר"ג';
+            if (this.currentDataCenter && this.racksData[this.currentDataCenter]) {
+                racksToShow = this.racksData[this.currentDataCenter];
             } else {
-                titleEl.textContent = 'כל החדרים';
-            }
-        }
-
-        // --- חלוקה לקבוצות לפי שורה ---
-        const groups = {};
-        rackIds.forEach(rackId => {
-            const groupKey = rackId.includes('-')
-                ? rackId.split('-')[0] // ר"ג: "B1-2" → "B1"
-                : rackId.charAt(0); // פ"ת: "A1" → "A"
-
-            if (!groups[groupKey]) groups[groupKey] = [];
-            groups[groupKey].push(rackId);
-        });
-
-        // יצירת HTML לכל הארונות
-        let html = '';
-
-        Object.keys(groups).sort().forEach(groupKey => {
-            const racksInGroup = groups[groupKey];
-
-            // כותרת שורה
-            html += `
-            <div class="row-separator" style="
-                width: 100%; 
-                margin: 20px 0 10px 0; 
-                font-weight: bold; 
-                border-bottom: 1px solid #ccc;
-                font-size: 1.1rem;
-                color: #333;
-            ">
-                שורה ${groupKey}
-            </div>
-            <div class="all-racks-grid">`;
-
-            racksInGroup.forEach(rackId => {
-                const rackData = racksToShow[rackId] || [];
-                html += `
-                <div class="rack-container-wrapper">
-                    ${this.generateRackHTML(rackId, rackData)}
-                </div>`;
-            });
-
-            html += '</div>';
-        });
-
-        container.innerHTML = html;
-
-        // הוספת מאזיני אירועים לפריטי ציוד
-        const allEquipmentItems = container.querySelectorAll('.equipment-item');
-        allEquipmentItems.forEach(item => {
-            item.addEventListener('click', (event) => {
-                // מניעת התפשטות האירוע לארון
-                event.stopPropagation();
-                // קבלת מזהה הציוד והארון
-                const equipmentName = item.querySelector('.model-name').textContent;
-                const rackId = item.closest('.rack-container-wrapper')
-                    ?.querySelector('.rack-header')?.textContent;
-                const startPosition = parseInt(
-                    item.getAttribute('data-position') ||
-                    item.classList.toString().match(/pos-(\d+)/)?.[1] || 0
-                );
-
-                if (rackId && equipmentName && startPosition > 0) {
-                    this.showEquipmentConnectionsModal(equipmentName, rackId, startPosition);
+                for (const dcType in this.racksData) {
+                    if (this.racksData[dcType] &&
+                        Object.keys(this.racksData[dcType]).length > 0) {
+                        Object.assign(racksToShow, this.racksData[dcType]);
+                    }
                 }
+            }
+
+            // *** תיקון: טען ארונות שעדיין ריקים ***
+            const emptyRackIds = Object.keys(racksToShow)
+                .filter(rackId => !racksToShow[rackId] || racksToShow[rackId].length === 0);
+
+            if (emptyRackIds.length > 0) {
+                // טעינה במקביל עם הגבלה
+                const BATCH_SIZE = 10;
+                for (let i = 0; i < emptyRackIds.length; i += BATCH_SIZE) {
+                    const batch = emptyRackIds.slice(i, i + BATCH_SIZE);
+                    await Promise.allSettled(
+                        batch.map(async rackId => {
+                            try {
+                                const response = await fetch(
+                                    `/DataCenter/GetRackDetails?rackId=${encodeURIComponent(rackId)}&dataCenterType=${this.currentDataCenter}`
+                                );
+                                if (response.ok) {
+                                    const data = await response.json();
+                                    if (data.success && data.rackData) {
+                                        if (!this.racksData[this.currentDataCenter]) {
+                                            this.racksData[this.currentDataCenter] = {};
+                                        }
+                                        this.racksData[this.currentDataCenter][rackId] = data.rackData;
+                                        racksToShow[rackId] = data.rackData;
+                                    }
+                                }
+                            } catch (e) {
+                                // דלג על ארונות שנכשלו
+                            }
+                        })
+                    );
+                }
+            }
+
+            // *** המשך עם הקוד הקיים לבניית HTML ***
+            const rackIds = Object.keys(racksToShow).sort();
+
+            if (rackIds.length === 0) {
+                container.innerHTML = '<div class="info-message">אין ארונות זמינים</div>';
+                return;
+            }
+
+            const titleEl = document.getElementById('allRacksTitle');
+            if (titleEl) {
+                titleEl.textContent = this.currentDataCenter
+                    ? this._getDCDisplayName(this.currentDataCenter)
+                    : 'כל החדרים';
+            }
+
+            // ── חלוקה לקבוצות ──
+            const groups = {};
+            const isDynamic = this.currentDataCenter?.startsWith('layout:');
+
+            if (isDynamic) {
+                const roomId   = this.currentDataCenter.slice('layout:'.length);
+                const roomData = this._layoutRooms?.[roomId];
+
+                if (roomData && Array.isArray(roomData.rows)) {
+                    roomData.rows.forEach((row, rowIndex) => {
+                        const rowKey = row.name || `${rowIndex + 1}`;
+                        if (!groups[rowKey]) groups[rowKey] = [];
+
+                        if (Array.isArray(row.racks)) {
+                            row.racks.forEach(rack => {
+                                if (rack.id && racksToShow.hasOwnProperty(rack.id)) {
+                                    groups[rowKey].push(rack.id);
+                                }
+                            });
+                        }
+                    });
+
+                    // ארונות שלא שובצו לשורה
+                    const assigned = new Set(Object.values(groups).flat());
+                    const unassigned = rackIds.filter(id => !assigned.has(id));
+                    if (unassigned.length > 0) {
+                        groups['אחר'] = unassigned;
+                    }
+                } else {
+                    groups['כל הארונות'] = rackIds;
+                }
+            } else {
+                rackIds.forEach(rackId => {
+                    const groupKey = rackId.includes('-')
+                        ? rackId.split('-')[0]
+                        : rackId.charAt(0);
+                    if (!groups[groupKey]) groups[groupKey] = [];
+                    groups[groupKey].push(rackId);
+                });
+            }
+
+            let html = '';
+
+            Object.keys(groups).forEach(groupKey => {
+                const racksInGroup = groups[groupKey];
+                if (!racksInGroup || racksInGroup.length === 0) return;
+
+                // *** תיקון: קרא racksPerRow מה-layout אם זמין ***
+                let racksPerRow;
+                
+                if (isDynamic) {
+                    const roomId   = this.currentDataCenter.slice('layout:'.length);
+                    const roomData = this._layoutRooms?.[roomId];
+                    
+                    console.log(roomData?.rows)
+                    // חפש את השורה המתאימה לפי groupKey
+                    const matchingRow = roomData?.rows?.find(row => 
+                        (row.name || '') === groupKey || 
+                        String(roomData.rows.indexOf(row) + 1) === groupKey
+                    );
+                    
+                    // השתמש ב-racksPerRow מה-layout אם קיים, אחרת חשב
+                    racksPerRow = matchingRow?.racksPerRow 
+                        || Math.min(racksInGroup.length, 7);
+                    console.log(racksPerRow)
+                } else {
+                    racksPerRow = Math.min(racksInGroup.length, 7);
+                }
+
+                html += `
+                    <div class="row-separator" style="
+                        width: 100%;
+                        margin: 20px 0 10px 0;
+                        font-weight: bold;
+                        border-bottom: 1px solid #ccc;
+                        font-size: 1.1rem;
+                        color: #333;
+                    ">
+                        שורה ${groupKey}
+                    </div>
+                    <div class="all-racks-grid" style="
+                        display: grid;
+                        grid-template-columns: repeat(${racksPerRow}, 1fr);
+                        gap: 8px;
+                        width: 100%;
+                        align-items: start;
+                    ">`;
+
+                racksInGroup.forEach(rackId => {
+                    const rackData    = racksToShow[rackId] || [];
+                    const displayName = this.getRackName(rackId);
+
+                    html += `
+                        <div class="rack-container-wrapper" style="
+                            width: 100%;
+                            overflow: hidden;
+                        ">
+                            ${this.generateRackHTML(rackId, rackData)}
+                        </div>`;
+                });
+
+                html += '</div>';
             });
-        });
+
+            container.innerHTML = html;
+
+            // ── מאזיני אירועים ──
+            const allEquipmentItems =
+                container.querySelectorAll('.equipment-item');
+
+            allEquipmentItems.forEach(item => {
+                item.addEventListener('click', (event) => {
+                    event.stopPropagation();
+
+                    const equipmentName =
+                        item.querySelector('.model-name')?.textContent?.trim();
+
+                    // *** תיקון: מצא את ה-rackId לפי data-rack-id על הארון ***
+                    const rackContainer = item.closest('.rack-container');
+                    const rackHeader    = rackContainer?.querySelector('.rack-header');
+                    const rackId        = rackHeader?.textContent?.trim();
+
+                    const startPosition = parseInt(
+                        item.getAttribute('data-position') ||
+                        item.classList.toString()
+                            .match(/pos-(\d+)/)?.[1] || 0
+                    );
+
+                    if (rackId && equipmentName && startPosition > 0) {
+                        this.showEquipmentConnectionsModal(
+                            equipmentName, rackId, startPosition);
+                    }
+                });
+            });
+        } catch (error) {
+            console.error('Error loading all racks:', error);
+            container.innerHTML = `<div class="error-message">שגיאה: ${error.message}</div>`;
+        }
     }
 
     showGlobalLoader(text) {
@@ -5836,87 +7670,134 @@ class DataCenterManager {
     */
     async generateStyledExcelFile() {
         try {
-            // יצירת חוברת עבודה חדשה
             const workbook = new ExcelJS.Workbook();
             workbook.creator = 'NOC Portal';
-            workbook.lastModifiedBy = 'NOC Portal';
             workbook.created = new Date();
-            workbook.modified = new Date();
 
-            // הוספת גיליון עבודה
-            const sheetName = this.currentDataCenter === 'PT' ? 'PT' : 'RMG A+B';
+            const sheetName = this._getDCDisplayName(this.currentDataCenter)
+                .substring(0, 31);
             const worksheet = workbook.addWorksheet(sheetName);
 
-            // מיון הארונות לפי מזהה
-            const rackIds = Object.keys(this.racksData[this.currentDataCenter]).sort();
+            const rackIds = Object.keys(
+                this.racksData[this.currentDataCenter]
+            ).sort();
 
-            // קבוצות ארונות לפי מקדם
+            // ── קבוצות ארונות ──
             const rackGroups = {};
-            rackIds.forEach(rackId => {
-                // חילוץ המקדם (בפתח תקווה - האות, ברמת גן - האות והמספר)
-                const prefix = this.currentDataCenter === 'PT' ?
-                    rackId.charAt(0) : // פתח תקווה: A, B, C...
-                    rackId.split('-')[0]; // רמת גן: B1, B2...
 
-                if (!rackGroups[prefix]) {
-                    rackGroups[prefix] = [];
+            const isDynamic = this.currentDataCenter?.startsWith('layout:');
+
+            if (isDynamic) {
+                // ── אתר דינמי: קבץ לפי שורות מה-layout ──
+                const roomId   = this.currentDataCenter.slice('layout:'.length);
+                const roomData = this._layoutRooms?.[roomId];
+
+                if (roomData && Array.isArray(roomData.rows)) {
+                    roomData.rows.forEach((row, rowIndex) => {
+                        const rowKey = row.name || `שורה ${rowIndex + 1}`;
+                        if (!rackGroups[rowKey]) rackGroups[rowKey] = [];
+
+                        if (Array.isArray(row.racks)) {
+                            row.racks.forEach(rack => {
+                                if (rack.id && rackIds.includes(rack.id)) {
+                                    rackGroups[rowKey].push(rack.id);
+                                }
+                            });
+                        }
+                    });
+
+                    // ארונות שלא שובצו לשורה
+                    const assigned = new Set(Object.values(rackGroups).flat());
+                    const unassigned = rackIds.filter(id => !assigned.has(id));
+                    if (unassigned.length > 0) {
+                        rackGroups['אחר'] = unassigned;
+                    }
+                } else {
+                    rackGroups['כל הארונות'] = rackIds;
                 }
-                rackGroups[prefix].push(rackId);
-            });
+            } else {
+                // ── אתר קלאסי: קבץ לפי קידומת ──
+                rackIds.forEach(rackId => {
+                    const prefix = rackId.includes('-')
+                        ? rackId.split('-')[0]
+                        : rackId.charAt(0);
+                    if (!rackGroups[prefix]) rackGroups[prefix] = [];
+                    rackGroups[prefix].push(rackId);
+                });
+            }
 
-            // הכנת הנתונים
-            const data = [];
-
-            // שורת כותרת - מזהי ארונות
-            const headerRow = []; // הסרת העמודה הראשונה הריקה
-
-            // מעבר על הקבוצות בסדר אלפביתי
             const groupPrefixes = Object.keys(rackGroups).sort();
+            // מיון אחיד של הארונות לפי שם התצוגה
+            groupPrefixes.forEach(prefix => {
+                rackGroups[prefix].sort((a, b) => {
+                    const nameA = (this.getRackName(a) || a).trim();
+                    const nameB = (this.getRackName(b) || b).trim();
+
+                    return nameA.localeCompare(nameB, 'he', {
+                        numeric: true,
+                        sensitivity: 'base'
+                    });
+                });
+            });
+            // ── שורת כותרת עם שמות תצוגה ──
+            const headerRow = [];
 
             groupPrefixes.forEach((prefix, groupIndex) => {
-                const racksInGroup = rackGroups[prefix].sort();
-
-                racksInGroup.forEach(rackId => {
-                    headerRow.push(""); // עמודת U בצד ימין של כל ארון
-                    headerRow.push(rackId);
+                const racksInGroup = rackGroups[prefix].sort((a, b) => {
+                    const nameA = (this.getRackName(a) || a).trim();
+                    const nameB = (this.getRackName(b) || b).trim();
+                    return nameA.localeCompare(nameB, 'he', {
+                        numeric: true,
+                        sensitivity: 'base'
+                    });
                 });
 
-                // הוספת עמודת רווח בין קבוצות (אם זו לא הקבוצה האחרונה)
+                racksInGroup.forEach(rackId => {
+                    // *** תיקון: שמור שם תצוגה ***
+                    const displayName = this.getRackName(rackId);
+                    const label = (displayName && displayName !== rackId)
+                        ? displayName
+                        : rackId;
+
+                    headerRow.push('');     // עמודת U
+                    headerRow.push(label);  // ← שם תצוגה במקום ID
+                });
+
                 if (groupIndex < groupPrefixes.length - 1) {
-                    headerRow.push(""); // עמודת רווח ריקה
+                    headerRow.push('');
                 }
             });
 
-            data.push(headerRow);
-
-            // יצירת מטריצה ריקה לכל המיקומים בכל הארונות
+            // ── מטריצה של ציודים ──
             const rackMatrix = {};
             rackIds.forEach(rackId => {
                 rackMatrix[rackId] = {};
-                for (let u = 1; u <= 42; u++) {
-                    rackMatrix[rackId][u] = "";
+                const uLimit = this.getRackUSize(rackId) || 42; // ← דינמי
+                for (let u = 1; u <= uLimit; u++) {
+                    rackMatrix[rackId][u] = null;
                 }
             });
 
-            // מילוי המטריצה בנתוני הציוד
             rackIds.forEach(rackId => {
-                // קבלת נתוני הציוד בארון
-                const rackData = this.racksData[this.currentDataCenter][rackId] || [];
+                const rackData =
+                    this.racksData[this.currentDataCenter][rackId] || [];
 
-                // עבור על כל פריטי הציוד בארון
                 rackData.forEach(item => {
-                    const startPosition = item.startPosition || item.StartPosition || 0; // U תחתון
-                    const equipment = item.equipment || item.Equipment || '';
-                    const sizeUnits = item.size_units || item.SizeUnits || 1;
-                    const topPosition = startPosition + sizeUnits - 1; // U עליון
+                    const uLimit = this.getRackUSize(rackId) || 42; // ← דינמי
+                    const startPosition =
+                        item.startPosition || item.StartPosition || 0;
+                    const equipment =
+                        item.equipment || item.Equipment || '';
+                    const sizeUnits =
+                        item.size_units || item.SizeUnits || 1;
+                    const topPosition = startPosition + sizeUnits - 1;
 
-                    // מילוי כל היחידות שהציוד תופס (מתחתון לעליון)
                     for (let i = 0; i < sizeUnits; i++) {
-                        const position = startPosition + i;  // מתחתון לעליון
-                        if (position > 0 && position <= 42) {
+                        const position = startPosition + i;
+                        if (position > 0 && position <= uLimit) { 
                             rackMatrix[rackId][position] = {
-                                equipment: equipment,
-                                isStart: position === topPosition,  // isStart = U העליון (מוצג ראשון בטבלה)
+                                equipment,
+                                isStart: position === topPosition,
                                 size: sizeUnits
                             };
                         }
@@ -5924,314 +7805,218 @@ class DataCenterManager {
                 });
             });
 
-            // ─── מיפוי עמודה → rackId (בנה פעם אחת לפני לולאת העיצוב) ───
-            const colToRackId = {}; // colIndex → rackId
+            // ── מיפוי עמודה → rackId ──
+            const colToRackId = {};
             let colMapIdx = 1;
 
             groupPrefixes.forEach((prefix, groupIndex) => {
-                const racksInGroup = rackGroups[prefix].sort();
+                const racksInGroup = rackGroups[prefix];
                 racksInGroup.forEach(rackId => {
-                    colMapIdx++; // עמודת U - דלג
-                    colToRackId[colMapIdx] = rackId; // עמודת ארון
-                    colMapIdx++;
+                    colMapIdx++;             // עמודת U
+                    colToRackId[colMapIdx] = rackId;
+                    colMapIdx++;             // עמודת ארון
                 });
                 if (groupIndex < groupPrefixes.length - 1) {
-                    colMapIdx++; // עמודת רווח
+                    colMapIdx++;             // עמודת רווח
                 }
             });
 
-            // יצירת שורות לכל מיקום (U)
-            for (let u = 42; u >= 1; u--) {
+            // ── נתונים ──
+            const data = [headerRow];
+
+            // חשב את ה-U המקסימלי מבין כל הארונות
+            const maxU = rackIds.reduce((max, rackId) => {
+                return Math.max(max, this.getRackUSize(rackId) || 42);
+            }, 42);
+
+            for (let u = maxU; u >= 1; u--) {
                 const row = [];
 
                 groupPrefixes.forEach((prefix, groupIndex) => {
-                    const racksInGroup = rackGroups[prefix].sort();
+                    const racksInGroup = rackGroups[prefix];
 
                     racksInGroup.forEach(rackId => {
-                        // הוספת מספר U בצד ימין של כל ארון
                         row.push(u);
-
-                        // הוספת הציוד במיקום הנוכחי
                         const cellData = rackMatrix[rackId][u];
-                        if (cellData) {
-                            row.push(cellData.equipment || "");
-                        } else {
-                            row.push("");
-                        }
+                        row.push(cellData ? (cellData.equipment || '') : '');
                     });
 
-                    // הוספת עמודת רווח בין קבוצות (אם זו לא הקבוצה האחרונה)
                     if (groupIndex < groupPrefixes.length - 1) {
-                        row.push(""); // עמודת רווח ריקה
+                        row.push('');
                     }
                 });
 
                 data.push(row);
             }
 
-            // הוספת הנתונים לגיליון
             worksheet.addRows(data);
 
-            // הגדרת גובה קבוע לכל השורות (מלבד שורת הכותרת)
-            const rowHeight = 15; // גובה קבוע בפיקסלים
+            // ── גובה שורות ──
             for (let i = 2; i <= data.length; i++) {
-                worksheet.getRow(i).height = rowHeight;
+                worksheet.getRow(i).height = 15;
             }
 
-            // מיפוי סוגי העמודות
+            // ── מיפוי סוגי עמודות ──
             const columnTypes = [];
             let colIndex = 1;
 
             groupPrefixes.forEach((prefix, groupIndex) => {
-                const racksInGroup = rackGroups[prefix].sort();
-
-                racksInGroup.forEach(rackId => {
-                    columnTypes[colIndex++] = 'unitNumber'; // עמודת U בצד ימין
-                    columnTypes[colIndex++] = 'rack'; // עמודת ארון
+                const racksInGroup = rackGroups[prefix];
+                racksInGroup.forEach(() => {
+                    columnTypes[colIndex++] = 'unitNumber';
+                    columnTypes[colIndex++] = 'rack';
                 });
-
-                // עמודת רווח בין קבוצות
                 if (groupIndex < groupPrefixes.length - 1) {
                     columnTypes[colIndex++] = 'spacer';
                 }
             });
 
-            // הגדרת רוחב עמודות לפי סוג העמודה
+            // ── רוחב עמודות ──
             for (let i = 1; i <= columnTypes.length; i++) {
-                const columnType = columnTypes[i];
-
-                if (columnType === 'unitNumber') {
-                    worksheet.getColumn(i).width = 2.5; // עמודות מספרי יחידות
-                } else if (columnType === 'rack') {
-                    worksheet.getColumn(i).width = 20; // עמודות ארונות
-                } else if (columnType === 'spacer') {
-                    worksheet.getColumn(i).width = 10; // עמודות רווח
-                }
+                const type = columnTypes[i];
+                if (type === 'unitNumber') worksheet.getColumn(i).width = 2.5;
+                else if (type === 'rack')  worksheet.getColumn(i).width = 20;
+                else if (type === 'spacer') worksheet.getColumn(i).width = 10;
             }
 
-            // הגדרת סגנונות
-            // סגנון כותרת עמודת U - לבן ללא תכלת
+            // ── עיצוב ──
             const unitHeaderStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFFFFFFF' }
-                },
-                font: {
-                    bold: true,
-                    size: 9,
-                    color: { argb: 'FF666666' }
-                },
-                alignment: {
-                    horizontal: 'center',
-                    vertical: 'middle'
-                },
-                border: {
-                    top: { style: 'none' },
-                    left: { style: 'none' },
-                    bottom: { style: 'none' },
-                    right: { style: 'none' }
-                }
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFFFFFFF' } },
+                font: { bold: true, size: 9, color: { argb: 'FF666666' } },
+                alignment: { horizontal: 'center', vertical: 'middle' }
             };
 
-            // סגנון כותרת שם ארון - תכלת
             const rackHeaderStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFBDD7EE' } // כחול בהיר
-                },
-                font: {
-                    bold: true,
-                    size: 11
-                },
-                alignment: {
-                    horizontal: 'center',
-                    vertical: 'middle'
-                },
-                border: {
-                    top: { style: 'none' },
-                    left: { style: 'none' },
-                    bottom: { style: 'none' },
-                    right: { style: 'none' }
-                }
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFBDD7EE' } },
+                font: { bold: true, size: 11 },
+                alignment: { horizontal: 'center', vertical: 'middle' }
             };
 
             const unitNumberStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFFFFFFF' } // לבן
-                },
-                alignment: {
-                    horizontal: 'center',
-                    vertical: 'middle'
-                },
-                font: {
-                    size: 8
-                },
-                border: {
-                    top: { style: 'none' },
-                    left: { style: 'none' },
-                    bottom: { style: 'none' },
-                    right: { style: 'none' }
-                }
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFFFFFFF' } },
+                alignment: { horizontal: 'center', vertical: 'middle' },
+                font: { size: 8 }
             };
 
             const lightGrayStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFD9D9D9' } // אפור בהיר
-                },
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFD9D9D9' } },
                 alignment: {
-                    horizontal: 'center',
-                    vertical: 'middle',
+                    horizontal: 'center', vertical: 'middle',
                     wrapText: true
                 },
-                font: {
-                    size: 9 // פונט קטן יותר לציודים
-                },
-                border: {
-                    top: { style: 'thin' },
-                    left: { style: 'thin' },
-                    bottom: { style: 'thin' },
-                    right: { style: 'thin' }
-                }
+                font: { size: 9 }
             };
 
             const darkGrayStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFA6A6A6' } // אפור כהה
-                },
-                // אין מסגרת לתאים ריקים
-                border: {
-                    top: { style: 'none' },
-                    left: { style: 'none' },
-                    bottom: { style: 'none' },
-                    right: { style: 'none' }
-                }
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFA6A6A6' } }
             };
 
             const spacerStyle = {
-                fill: {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFFFFFFF' } // לבן
-                },
-                border: {
-                    top: { style: 'none' },
-                    left: { style: 'none' },
-                    bottom: { style: 'none' },
-                    right: { style: 'none' }
-                }
+                fill: { type: 'pattern', pattern: 'solid',
+                    fgColor: { argb: 'FFFFFFFF' } }
             };
 
             // עיצוב שורת כותרת
             worksheet.getRow(1).eachCell((cell, colNumber) => {
-                if (columnTypes[colNumber] === 'spacer') {
-                    cell.style = spacerStyle;
-                } else if (columnTypes[colNumber] === 'unitNumber') {
-                    cell.style = unitHeaderStyle;
-                } else if (columnTypes[colNumber] === 'rack') {
-                    cell.style = rackHeaderStyle;
-                }
+                const type = columnTypes[colNumber];
+                if (type === 'spacer')     cell.style = spacerStyle;
+                else if (type === 'unitNumber') cell.style = unitHeaderStyle;
+                else if (type === 'rack')  cell.style = rackHeaderStyle;
             });
 
-            // עיצוב תאי הנתונים
-            // חישוב מיפוי: לכל עמודת rack - מה השורה הראשונה והאחרונה שלה בטבלה
-            // שורה 1 = כותרת, שורות 2...(data.length) = נתונים (U42 עד U1)
             const firstDataRow = 2;
-            const lastDataRow = data.length; // שורה אחרונה = U1
+            const lastDataRow  = data.length;
 
-            // עיצוב תאי הנתונים
+            // עיצוב שורות נתונים
             for (let row = 2; row <= data.length; row++) {
                 for (let col = 1; col <= columnTypes.length; col++) {
-                    const columnType = columnTypes[col];
+                    const type = columnTypes[col];
                     const cell = worksheet.getCell(row, col);
 
-                    if (columnType === 'unitNumber') {
-                        // עמודות מספרי יחידות
+                    if (type === 'unitNumber') {
                         cell.style = unitNumberStyle;
-
-                    } else if (columnType === 'spacer') {
-                        // עמודות רווח
+                    } else if (type === 'spacer') {
                         cell.style = spacerStyle;
-                        // מחיקת הערך בעמודת הרווח (למקרה שנשאר שם משהו)
-                        cell.value = "";
-                    } else if (columnType === 'rack') {
-                        // --- עיצוג בסיסי ---
+                        cell.value = '';
+                    } else if (type === 'rack') {
                         const isEmpty = !cell.value;
 
                         if (!isEmpty) {
-                            cell.style = JSON.parse(JSON.stringify(lightGrayStyle)); // clone
+                            cell.style = JSON.parse(
+                                JSON.stringify(lightGrayStyle));
 
-                            // *** תיקון: בדיקת גודל ציוד (1U = פונט 5) ***
-                            const uPosition = 43 - row; // המרת שורה למיקום U
+                            const uPosition  = maxU - (row - 2);
                             const currentRackId = colToRackId[col];
-                            const cellData = currentRackId
+                            const cellData   = currentRackId
                                 ? rackMatrix[currentRackId]?.[uPosition]
                                 : null;
                             const isOneU = cellData && cellData.size === 1;
 
                             if (isOneU) {
-                                // ציוד 1U - פונט קטן מאוד
-                                cell.font = { size: 5, bold: false };
+                                cell.font = { size: 5 };
                             } else {
-                                // ציוד גדול מ-1U - פונט לפי אורך טקסט
-                                const textLength = cell.value.toString().length;
-                                if (textLength > 30) {
-                                    cell.font = { size: 7, ...lightGrayStyle.font };
-                                } else if (textLength > 20) {
-                                    cell.font = { size: 8, ...lightGrayStyle.font };
-                                } else {
-                                    cell.font = { size: 9, ...lightGrayStyle.font };
-                                }
+                                const textLength =
+                                    cell.value?.toString().length || 0;
+                                if (textLength > 30)
+                                    cell.font = { size: 7 };
+                                else if (textLength > 20)
+                                    cell.font = { size: 8 };
+                                else
+                                    cell.font = { size: 9 };
                             }
                         } else {
-                            cell.style = JSON.parse(JSON.stringify(darkGrayStyle)); // clone
+                            cell.style = JSON.parse(
+                                JSON.stringify(darkGrayStyle));
                         }
 
-                        // --- מסגרת עבה לארון + מסגרת דקה פנימית בין ציודים ---
-                        const isFirstRow = (row === firstDataRow);
-                        const isLastRow = (row === lastDataRow);
-
-                        const thickSide = { style: 'medium', color: { argb: 'FF000000' } };
-                        const thinLine = { style: 'thin', color: { argb: 'FF000000' } };
+                        const thickSide = {
+                            style: 'medium',
+                            color: { argb: 'FF000000' }
+                        };
+                        const thinLine = {
+                            style: 'thin',
+                            color: { argb: 'FF000000' }
+                        };
                         const noLine = { style: 'none' };
 
                         cell.border = {
-                            left: thickSide,
-                            right: thickSide,
-                            // אם תא ריק - בלי קו דק, רק עבה בקצוות
-                            top: isFirstRow ? thickSide : (isEmpty ? noLine : thinLine),
-                            bottom: isLastRow ? thickSide : (isEmpty ? noLine : thinLine),
+                            left:   thickSide,
+                            right:  thickSide,
+                            top: row === firstDataRow ? thickSide
+                                : (isEmpty ? noLine : thinLine),
+                            bottom: row === lastDataRow ? thickSide
+                                : (isEmpty ? noLine : thinLine)
                         };
                     }
                 }
             }
 
-            // מיזוג תאים עבור ציוד שתופס מספר יחידות
+            // ── מיזוג תאים ──
             colIndex = 1;
             groupPrefixes.forEach((prefix, groupIndex) => {
-                const racksInGroup = rackGroups[prefix].sort();
+                const racksInGroup = rackGroups[prefix];
 
                 racksInGroup.forEach(rackId => {
-                    colIndex++; // דילוג על עמודת מספרי U
+                    colIndex++; // דלג על עמודת U
 
-                    // עבור על כל המיקומים בארון
-                    for (let u = 42; u >= 1; u--) {
-                        const rowIndex = 43 - u + 1; // המרה ממיקום U לאינדקס שורה (שורה 1 היא כותרת)
-                        const cellData = rackMatrix[rackId][u];
+                    const maxU = rackIds.reduce((max, rackId) => {
+                        return Math.max(max, this.getRackUSize(rackId) || 42);
+                    }, 42);
 
-                        // אם זו היחידה הראשונה של ציוד שתופס יותר מיחידה אחת
+                    for (let u = maxU; u >= 1; u--) {
+                        const rowIndex  = maxU - (u - 2);;
+                        const cellData  = rackMatrix[rackId][u];
+
                         if (cellData && cellData.isStart && cellData.size > 1) {
-                            // מיזוג התאים מלמעלה למטה
-                            worksheet.mergeCells(rowIndex, colIndex, rowIndex + cellData.size - 1, colIndex);
-
-                            // הגדרת יישור אנכי למרכז עבור התא הממוזג
+                            worksheet.mergeCells(
+                                rowIndex, colIndex,
+                                rowIndex + cellData.size - 1, colIndex
+                            );
                             const cell = worksheet.getCell(rowIndex, colIndex);
                             if (cell.style) {
                                 cell.style.alignment = {
@@ -6242,25 +8027,22 @@ class DataCenterManager {
                             }
                         }
                     }
-
-                    colIndex++; // מעבר לעמודה הבאה
+                    colIndex++;
                 });
 
-                // דילוג על עמודת רווח בין קבוצות
-                if (groupIndex < groupPrefixes.length - 1) {
-                    colIndex++;
-                }
+                if (groupIndex < groupPrefixes.length - 1) colIndex++;
             });
 
-            // שמירת הקובץ
-            const fileName = `תיעוד ציודים בחדר שרתים - ${this.currentDataCenter === 'PT' ? 'פתח תקווה' : 'רמת גן'}.xlsx`;
+            // ── שמירה ──
+            const siteName = this._getDCDisplayName(this.currentDataCenter);
+            const fileName = `תיעוד ציודים - ${siteName}.xlsx`;
 
-            // המרה לבלוב והורדה
             const buffer = await workbook.xlsx.writeBuffer();
             saveAs(new Blob([buffer]), fileName);
 
             this.hideGlobalLoader();
             this._notify('קובץ אקסל נוצר בהצלחה', 'success');
+
         } catch (error) {
             console.error('Error generating Excel file:', error);
             this.hideGlobalLoader();
@@ -6316,7 +8098,11 @@ class DataCenterManager {
         });
 
         // יצירת שורות לכל מיקום (U)
-        for (let u = 42; u >= 1; u--) {
+        const maxU = rackIds.reduce((max, rackId) => {
+            return Math.max(max, this.getRackUSize(rackId) || 42);
+        }, 42);
+
+        for (let u = maxU; u >= 1; u--) {
             const row = [u];
 
             rackIds.forEach(rackId => {
@@ -6341,7 +8127,7 @@ class DataCenterManager {
             const workbook = XLSX.utils.book_new();
 
             // יצירת גיליון נתונים
-            const sheetName = this.currentDataCenter === 'PT' ? 'פתח תקווה' : 'רמת גן';
+            const sheetName = this._getDCDisplayName(this.currentDataCenter);
 
             // הכנת מערך הנתונים
             const data = this.prepareExcelData();
@@ -6764,56 +8550,74 @@ class DataCenterManager {
             const response = await fetch('/DataCenter/EditEquipment', {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(params)
+                body: JSON.stringify({
+                    rackId:                params.rackId,
+                    dataCenterType:        params.dataCenterType,
+                    originalStartPosition: params.originalStartPosition,
+                    originalEquipment:     params.originalEquipment,
+                    newRackId:             params.newRackId || params.rackId,
+                    // הוסף תמיכה בשינוי אתר
+                    newDataCenterType:     params.newDataCenterType 
+                                        || params.dataCenterType,
+                    newStartPosition:      params.newStartPosition,
+                    newSizeUnits:          params.newSizeUnits,
+                    newEquipment:          params.newEquipment
+                })
             });
 
             const data = await response.json();
 
             if (data.success) {
-                this._notify(
-                    data.message || 'הציוד עודכן בהצלחה', 'success');
+                this._notify(data.message || 'הציוד עודכן בהצלחה', 'success');
 
+                const targetDC     = data.newDataCenterType 
+                                    || params.newDataCenterType 
+                                    || params.dataCenterType;
                 const targetRackId = params.newRackId || params.rackId;
-                const isMoving = !!(params.newRackId &&
-                    params.newRackId !== params.rackId);
+
+                const isMoving = !!(
+                    (params.newRackId && 
+                    params.newRackId !== params.rackId) ||
+                    (params.newDataCenterType &&
+                    params.newDataCenterType !== params.dataCenterType)
+                );
 
                 if (this.racksData[params.dataCenterType]) {
-
-                    // --- הסרה מהארון המקורי ---
-                    const sourceArr =
+                    // הסרה מהמקור
+                    const sourceArr = 
                         this.racksData[params.dataCenterType][params.rackId];
                     if (sourceArr) {
                         const idx = sourceArr.findIndex(item => {
-                            const pos = item.startPosition ||
-                                item.StartPosition || 0;
-                            const nm = item.equipment ||
-                                item.Equipment || '';
+                            const pos = item.startPosition 
+                                        || item.StartPosition || 0;
+                            const nm  = item.equipment 
+                                        || item.Equipment || '';
                             return pos === params.originalStartPosition &&
-                                nm.toLowerCase() ===
+                                nm.toLowerCase() === 
                                 params.originalEquipment.toLowerCase();
                         });
                         if (idx !== -1) sourceArr.splice(idx, 1);
                     }
-
-                    // --- הוספה לארון היעד ---
-                    if (!this.racksData[params.dataCenterType][targetRackId]) {
-                        this.racksData[params.dataCenterType][targetRackId] = [];
-                    }
-                    this.racksData[params.dataCenterType][targetRackId].push({
-                        startPosition: params.newStartPosition,
-                        size_units: params.newSizeUnits,
-                        equipment: params.newEquipment,
-                        type: this.determineEquipmentType(params.newEquipment)
-                    });
                 }
 
-                // סגירת פופאפ תצוגה מקדימה אם פתוח
+                // הוספה ליעד
+                if (!this.racksData[targetDC])
+                    this.racksData[targetDC] = {};
+                if (!this.racksData[targetDC][targetRackId])
+                    this.racksData[targetDC][targetRackId] = [];
+
+                this.racksData[targetDC][targetRackId].push({
+                    startPosition: params.newStartPosition,
+                    size_units:    params.newSizeUnits,
+                    equipment:     params.newEquipment,
+                    type: this.determineEquipmentType(params.newEquipment)
+                });
+
                 const preview = document.getElementById('rackPreviewPopup');
                 if (preview) preview.remove();
 
                 // רענון תצוגה
                 if (isMoving) {
-                    // הצג את הארון החדש
                     await this.showRackDetails(targetRackId);
                 } else {
                     await this.showRackDetails(params.rackId);
@@ -6957,15 +8761,10 @@ class DataCenterManager {
             document.getElementById('equipmentEditSubmitBtn').textContent =
                 'הוסף ציוד';
 
-            const newRackGroup = document.getElementById('newRackIdGroup');
-            if (newRackGroup) newRackGroup.style.display = 'none';
-
-            // שדה תצוגה בלבד - שם ידידותי
             document.getElementById('equipmentDataCenterType').value =
-                this.getDataCenterDisplayName(this.currentDataCenter, this.currentRack?.id);
+                this.getDataCenterDisplayName(
+                    this.currentDataCenter, this.currentRack?.id);
             document.getElementById('equipmentDataCenterType').readOnly = true;
-            document.getElementById('equipmentDataCenterType')
-                .classList.add('readonly-field');
             document.getElementById('equipmentStartPosition').value = '';
             document.getElementById('equipmentSizeUnits').value = '1';
             document.getElementById('equipmentName').value = '';
@@ -6975,14 +8774,11 @@ class DataCenterManager {
             document.getElementById('equipmentEditSubmitBtn').textContent =
                 'שמור שינויים';
 
-            // שדה תצוגה בלבד - שם ידידותי
             document.getElementById('equipmentDataCenterType').value =
-                this.getDataCenterDisplayName(this.currentDataCenter, this.currentRack?.id);
+                this.getDataCenterDisplayName(
+                    this.currentDataCenter, this.currentRack?.id);
             document.getElementById('equipmentDataCenterType').readOnly = true;
-            document.getElementById('equipmentDataCenterType')
-                .classList.add('readonly-field');
 
-            // מילוי שדות עריכים
             document.getElementById('equipmentStartPosition').value =
                 equipmentData.startPosition;
             document.getElementById('equipmentSizeUnits').value =
@@ -6990,18 +8786,12 @@ class DataCenterManager {
             document.getElementById('equipmentName').value =
                 equipmentData.equipment;
 
-            // שמירת ערכים מקוריים בשדות נסתרים
             document.getElementById('originalStartPosition').value =
                 equipmentData.startPosition;
             document.getElementById('originalEquipment').value =
                 equipmentData.equipment;
 
-            // הצג ארון יעד בעריכה
-            const newRackGroup = document.getElementById('newRackIdGroup');
-            if (newRackGroup) {
-                newRackGroup.style.display = 'block';
-                this.populateRackSelector();
-            }
+            // *** הוסר: populateRackSelector() ***
         }
 
         modal.style.display = 'flex';
@@ -7034,48 +8824,76 @@ class DataCenterManager {
             return 'רמת גן';
         }
 
-        return dataCenterType;
+        return this._getDCDisplayName(dataCenterType);
     }
 
     populateRackSelector() {
         const select = document.getElementById('newRackIdSelect');
-        if (!select || !this.currentDataCenter) return;
+        if (!select) return;
 
         const currentRackId = this.currentRack?.id || '';
-        const racksData = this.racksData[this.currentDataCenter] || {};
-        const rackIds = Object.keys(racksData).sort();
+        const currentDC     = this.currentDataCenter || '';
 
         select.innerHTML = '';
 
-        // אפשרות ראשונה - אותו ארון
-        const defaultOption = document.createElement('option');
-        defaultOption.value = currentRackId;
-        defaultOption.textContent = `${currentRackId} (ארון נוכחי)`;
-        defaultOption.selected = true;
-        select.appendChild(defaultOption);
+        // בנה optgroup לכל אתר
+        ['PT', 'RG'].forEach(dc => {
+            const dcName  = this.getDataCenterDisplayName(dc);
+            const racks   = this.racksData[dc] || {};
+            const rackIds = Object.keys(racks).sort();
 
-        // שאר הארונות
-        rackIds.forEach(rackId => {
-            if (rackId === currentRackId) return;
-            const option = document.createElement('option');
-            option.value = rackId;
-            option.textContent = rackId;
-            select.appendChild(option);
+            if (rackIds.length === 0) return;
+
+            const group = document.createElement('optgroup');
+            group.label = `${dcName} (${dc})`;
+
+            // ברירת מחדל - אותו ארון (ראשון ברשימה)
+            rackIds.forEach(rackId => {
+                const option = document.createElement('option');
+                // ערך מכיל גם DC וגם rackId
+                option.value = `${dc}:${rackId}`;
+                option.textContent = rackId;
+
+                // סמן את הארון הנוכחי
+                if (rackId === currentRackId && dc === currentDC) {
+                    option.textContent += ' (נוכחי)';
+                    option.selected = true;
+                }
+
+                group.appendChild(option);
+            });
+
+            select.appendChild(group);
         });
 
-        // ← הוסף מאזין לשינוי - הצג פופאפ
-        // הסרת מאזין קודם למניעת כפילויות
+        // מאזין לשינוי - חלץ DC ו-rackId
         select.removeEventListener('change', select._previewHandler);
         select._previewHandler = (e) => {
-            const selectedRackId = e.target.value;
-            if (selectedRackId && selectedRackId !== currentRackId) {
-                this.showRackPreviewPopup(selectedRackId);
+            const val = e.target.value;
+            if (!val) return;
+
+            const [dc, rackId] = val.split(':');
+
+            if (rackId && rackId !== currentRackId) {
+                this.showRackPreviewPopup(rackId);
             } else {
-                // סגור פופאפ אם חזרו לארון הנוכחי
                 const popup = document.getElementById('rackPreviewPopup');
                 if (popup) popup.remove();
             }
-            // בדיקת זמינות מיקום בארון החדש
+
+            // שמור DC ו-rackId נפרד לשדות נסתרים
+            const newRackHidden = document.getElementById('equipmentRackId');
+            // עדכן שדה נסתר של DC חדש
+            let newDCHidden = document.getElementById('newEquipmentDataCenterType');
+            if (!newDCHidden) {
+                newDCHidden = document.createElement('input');
+                newDCHidden.type = 'hidden';
+                newDCHidden.id   = 'newEquipmentDataCenterType';
+                document.getElementById('equipmentEditForm')
+                    ?.appendChild(newDCHidden);
+            }
+            newDCHidden.value = dc || currentDC;
+
             this.checkPositionAvailability();
         };
         select.addEventListener('change', select._previewHandler);
@@ -7088,82 +8906,69 @@ class DataCenterManager {
         if (document.getElementById('equipmentEditModal')) return;
 
         const modalHTML = `
-    <div id="equipmentEditModal" class="modal-overlay">
-        <div class="modal-content equipment-edit-modal">
-            <div class="modal-header">
-                <h3 id="equipmentEditTitle">הוספת/עריכת ציוד</h3>
-                <button class="modal-close" 
-                    onclick="dataCenterManager.closeEquipmentEditModal()">
-                    <i class="fas fa-times"></i>
-                </button>
-            </div>
-            <div class="modal-body">
-                <form id="equipmentEditForm">
-                    <div class="form-group">
-                        <label for="equipmentName">שם הציוד</label>
-                        <input type="text" id="equipmentName"
-                            class="form-input" required>
-                    </div>
-                    <div class="form-group">
-                        <label for="equipmentDataCenterType">חדר/אתר</label>
-                        <input type="text" id="equipmentDataCenterType" 
-                            class="form-input" readonly>
-                    </div>
-
-                   <div class="form-group">
-                        <label for="equipmentStartPosition">
-                            מיקום התחלתי (U)
-                            <span class="tooltip-wrapper">
-                                <i class="fas fa-info-circle tooltip-icon"></i>
-                                <span class="tooltip-text">
-                                    מיקום הציוד נספר <strong>מלמטה למעלה</strong>
+        <div id="equipmentEditModal" class="modal-overlay">
+            <div class="modal-content equipment-edit-modal">
+                <div class="modal-header">
+                    <h3 id="equipmentEditTitle">הוספת/עריכת ציוד</h3>
+                    <button class="modal-close" 
+                        onclick="dataCenterManager.closeEquipmentEditModal()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <form id="equipmentEditForm">
+                        <div class="form-group">
+                            <label for="equipmentName">שם הציוד</label>
+                            <input type="text" id="equipmentName"
+                                class="form-input" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="equipmentDataCenterType">חדר/אתר</label>
+                            <input type="text" id="equipmentDataCenterType" 
+                                class="form-input" readonly>
+                        </div>
+                        <div class="form-group">
+                            <label for="equipmentStartPosition">
+                                מיקום התחלתי (U)
+                                <span class="tooltip-wrapper">
+                                    <i class="fas fa-info-circle tooltip-icon"></i>
+                                    <span class="tooltip-text">
+                                        מיקום הציוד נספר <strong>מלמטה למעלה</strong>
+                                    </span>
                                 </span>
-                            </span>
-                        </label>
-                        <input type="number" id="equipmentStartPosition"
-                            class="form-input" min="1" max="42" required>
-                        <div id="positionErrorMessage"
-                            class="position-error-message"></div>
-                    </div>
-                    <div class="form-group">
-                        <label for="equipmentSizeUnits">גודל (יחידות U)</label>
-                        <input type="number" id="equipmentSizeUnits" 
-                            class="form-input" min="1" max="42" 
-                            value="1" required>
-                    </div>
-                    <div id="newRackIdGroup" class="form-group" style="display:none;">
-                        <label for="newRackIdSelect">
-                            <i class="fas fa-exchange-alt"
-                                style="color:#667eea;margin-left:6px;"></i>
-                            העבר לארון
-                        </label>
-                        <select id="newRackIdSelect" class="form-input">
-                        </select>
-                        <small style="color:#666;margin-top:4px;display:block;">
-                            <i class="fas fa-info-circle"></i>
-                            בחר ארון אחר להעברת הציוד
-                        </small>
-                    </div>
+                            </label>
+                            <input type="number" id="equipmentStartPosition"
+                                class="form-input" min="1" max="42" required>
+                            <div id="positionErrorMessage"
+                                class="position-error-message"></div>
+                        </div>
+                        <div class="form-group">
+                            <label for="equipmentSizeUnits">גודל (יחידות U)</label>
+                            <input type="number" id="equipmentSizeUnits" 
+                                class="form-input" min="1" max="42" 
+                                value="1" required>
+                        </div>
+                        <!-- *** הוסר: newRackIdGroup *** -->
 
-                    <!-- שדות נסתרים לשמירת הערכים המקוריים -->
-                    <input type="hidden" id="originalStartPosition">
-                    <input type="hidden" id="originalEquipment">
-                    <input type="hidden" id="equipmentRackId">
-                    <input type="hidden" id="equipmentDataCenterTypeInternal">
-                </form>
+                        <!-- שדות נסתרים -->
+                        <input type="hidden" id="originalStartPosition">
+                        <input type="hidden" id="originalEquipment">
+                        <input type="hidden" id="equipmentRackId">
+                        <input type="hidden" id="equipmentDataCenterTypeInternal">
+                    </form>
+                </div>
+                <div class="modal-footer">
+                    <button id="equipmentEditSubmitBtn" class="btn-primary" 
+                        onclick="dataCenterManager.submitEquipmentEdit()">
+                        הוסף ציוד
+                    </button>
+                    <button class="btn-secondary" 
+                        onclick="dataCenterManager.closeEquipmentEditModal()">
+                        ביטול
+                    </button>
+                </div>
             </div>
-            <div class="modal-footer">
-                <button id="equipmentEditSubmitBtn" class="btn-primary" 
-                    onclick="dataCenterManager.submitEquipmentEdit()">
-                    הוסף ציוד
-                </button>
-                <button class="btn-secondary" 
-                    onclick="dataCenterManager.closeEquipmentEditModal()">
-                    ביטול
-                </button>
-            </div>
-        </div>
-    </div>`;
+        </div>`;
 
         document.body.insertAdjacentHTML('beforeend', modalHTML);
 
@@ -7181,12 +8986,6 @@ class DataCenterManager {
             sizeUnitsInput.addEventListener('change',
                 () => this.checkPositionAvailability());
             sizeUnitsInput.addEventListener('input',
-                () => this.checkPositionAvailability());
-        }
-
-        const newRackSelect = document.getElementById('newRackIdSelect');
-        if (newRackSelect) {
-            newRackSelect.addEventListener('change',
                 () => this.checkPositionAvailability());
         }
     }
@@ -7731,71 +9530,1980 @@ class DataCenterManager {
     * @param {HTMLElement} equipmentElement - אלמנט הציוד
     */
     showEquipmentActions(event, equipmentElement) {
-        event.preventDefault(); // מניעת התנהגות ברירת מחדל
-        event.stopPropagation(); // מניעת התפשטות האירוע לארון
+        event.preventDefault();
+        event.stopPropagation();
 
-        // קבלת נתוני הציוד עם טיפול בערכים חסרים
-        const position = parseInt(equipmentElement.getAttribute('data-position')) || 0;
-        const equipment = equipmentElement.querySelector('.model-name')?.textContent || 'ציוד לא ידוע';
+        const position  = parseInt(equipmentElement.getAttribute('data-position')) || 0;
+        const equipment = equipmentElement.querySelector('.model-name')?.textContent || '';
 
-        // חילוץ גודל הציוד מהקלאסים
-        let sizeUnits = 1; // ברירת מחדל
-        const sizeClass = Array.from(equipmentElement.classList).find(cls => cls.startsWith('size-'));
-        if (sizeClass) {
-            sizeUnits = parseInt(sizeClass.replace('size-', '')) || 1;
-        }
+        let sizeUnits = 1;
+        const sizeClass = Array.from(equipmentElement.classList)
+            .find(cls => cls.startsWith('size-'));
+        if (sizeClass) sizeUnits = parseInt(sizeClass.replace('size-', '')) || 1;
 
-        // הסרת תפריט קודם אם קיים
         const existingMenu = document.querySelector('.equipment-actions-menu');
-        if (existingMenu) {
-            existingMenu.remove();
-        }
+        if (existingMenu) existingMenu.remove();
 
-        // יצירת תפריט פעולות
         const actionsMenu = document.createElement('div');
         actionsMenu.className = 'equipment-actions-menu';
+
+        // הוסף כפתורי העתקה והעברה
         actionsMenu.innerHTML = `
-        <button class="equipment-action-btn edit">
-            <i class="fas fa-edit"></i> ערוך
-        </button>
-        <button class="equipment-action-btn delete">
-            <i class="fas fa-trash"></i> הסר
-        </button>
-    `;
+            <button class="equipment-action-btn edit">
+                <i class="fas fa-edit"></i> ערוך
+            </button>
+            <button class="equipment-action-btn move-cross-site">
+                <i class="fas fa-exchange-alt"></i> העבר/העתק לאתר אחר
+            </button>
+            <button class="equipment-action-btn delete">
+                <i class="fas fa-trash"></i> הסר
+            </button>
+        `;
 
-        // הוספת מאזיני אירועים לכפתורים
-        const editBtn = actionsMenu.querySelector('.edit');
-        const deleteBtn = actionsMenu.querySelector('.delete');
+        actionsMenu.querySelector('.edit')
+            .addEventListener('click', e => {
+                e.stopPropagation();
+                this.editEquipmentItem(position, equipment, sizeUnits);
+                actionsMenu.remove();
+            });
 
-        editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.editEquipmentItem(position, equipment, sizeUnits);
-            actionsMenu.remove();
-        });
+        // העתקת ציוד
+        /* actionsMenu.querySelector('.copy-equipment')
+            .addEventListener('click', e => {
+                e.stopPropagation();
+                this.showCopyEquipmentModal(position, equipment, sizeUnits);
+                actionsMenu.remove();
+            });*/
 
-        deleteBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.confirmRemoveEquipment(position, equipment);
-            actionsMenu.remove();
-        });
+        // העברה/העתקה בין אתרים
+        actionsMenu.querySelector('.move-cross-site')
+            .addEventListener('click', e => {
+                e.stopPropagation();
+                this.showCrossSiteModal(position, equipment, sizeUnits);
+                actionsMenu.remove();
+            });
 
-        // מיקום התפריט - שינוי למיקום יחסי למסך במקום יחסי לאלמנט
+        actionsMenu.querySelector('.delete')
+            .addEventListener('click', e => {
+                e.stopPropagation();
+                this.confirmRemoveEquipment(position, equipment);
+                actionsMenu.remove();
+            });
+
         const rect = event.target.getBoundingClientRect();
-        actionsMenu.style.position = 'fixed';
-        actionsMenu.style.top = `${rect.bottom + 5}px`;
-        actionsMenu.style.left = `${rect.left}px`;
-        actionsMenu.style.zIndex = '10000'; // z-index גבוה יותר
+        actionsMenu.style.cssText = `
+            position:fixed; top:${rect.bottom + 5}px;
+            left:${rect.left}px; z-index:10000;`;
 
-        // הוספת התפריט לדף
         document.body.appendChild(actionsMenu);
 
-        // סגירת התפריט בלחיצה מחוץ אליו
         document.addEventListener('click', function closeMenu(e) {
             if (!actionsMenu.contains(e.target) && e.target !== event.target) {
                 actionsMenu.remove();
                 document.removeEventListener('click', closeMenu);
             }
         });
+    }
+
+    /**
+     * פתיחת מודל העתקת ציוד (בתוך אותו אתר)
+     */
+    showCopyEquipmentModal(position, equipment, sizeUnits) {
+        document.getElementById('copyEquipmentModal')?.remove();
+
+        const sourceDC = this.currentDataCenter;
+        const racksData = this.racksData[sourceDC] || {};
+        const layouts = this._layoutRooms || {};
+
+        // ── בניית רשימת ארונות כולל ריקים + שמות ידידותיים ──
+        const buildRackOptions = (dcType) => {
+            const racks = this.racksData[dcType] || {};
+
+            // ── קבל את כל ה-IDs הידועים ──
+            const knownFromData   = Object.keys(racks);
+            const knownFromLayout = [];
+
+            // הוסף ארונות מה-_sortedRackIds אם זה אתר דינמי
+            if (dcType.startsWith('layout:')) {
+                const roomId   = dcType.slice('layout:'.length);
+                const roomData = this._layoutRooms?.[roomId];
+                if (Array.isArray(roomData?._sortedRackIds)) {
+                    roomData._sortedRackIds.forEach(id => {
+                        if (!knownFromData.includes(id)) {
+                            knownFromLayout.push(id);
+                        }
+                    });
+                }
+            }
+
+            // שלב את שתי הרשימות
+            const allRackIds = [...knownFromData, ...knownFromLayout];
+
+            // ── מיון A-Z לפי שם תצוגה ──
+            allRackIds.sort((a, b) => {
+                const nameA = (this.getRackName(a) || a).trim();
+                const nameB = (this.getRackName(b) || b).trim();
+                return nameA.localeCompare(nameB, 'he', {
+                    numeric: true,
+                    sensitivity: 'base'
+                });
+            });
+
+            // ── בנה options ──
+            return allRackIds.map(id => {
+                const displayName = this.getRackName(id);
+                const uSize       = this.getRackUSize(id);
+                const count       = (racks[id] || []).length;
+
+                const label = (displayName && displayName !== id)
+                    ? `${displayName} · ${uSize}U`
+                    : id;
+
+                const countLabel = count > 0
+                    ? ` (${count} ציודים)` : ' (ריק)';
+
+                return `<option value="${dcType}:${this._escapeHtml(id, true)}">
+                    ${this._escapeHtml(label)}${countLabel}
+                </option>`;
+            }).join('');
+        };
+
+        // בניית כל האפשרויות - אתר נוכחי + אתרים אחרים
+        let allOptions = '';
+
+        // ── אתר נוכחי ──
+        const currentDCName = this._getDCDisplayName(sourceDC);
+        allOptions += `<optgroup label="${currentDCName} (נוכחי)">`;
+        allOptions += buildRackOptions(sourceDC);
+        allOptions += '</optgroup>';
+
+        // ── אתרים קלאסיים אחרים ──
+        ['PT', 'RG'].forEach(dc => {
+            if (dc === sourceDC) return;
+            const dcName = this.getDataCenterDisplayName(dc);
+            const opts = buildRackOptions(dc);
+            if (opts) {
+                allOptions += `<optgroup label="${dcName}">${opts}</optgroup>`;
+            }
+        });
+
+        // ── אתרים דינמיים ──
+        Object.entries(layouts).forEach(([roomId, roomData]) => {
+            const dcKey  = `layout:${roomId}`;
+            if (dcKey === sourceDC) return;
+            const dcName = roomData?.siteName || roomId;
+            const opts   = buildRackOptions(dcKey);
+            if (opts) {
+                allOptions += `<optgroup label="${dcName}">${opts}</optgroup>`;
+            }
+        });
+
+        const modal = document.createElement('div');
+        modal.id = 'copyEquipmentModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+        modal.innerHTML = `
+            <div class="modal-content" style="max-width:520px; width:95%; direction:rtl;">
+                <div class="modal-header" style="background:linear-gradient(135deg,#6366f1,#8b5cf6); color:white; border-radius:8px 8px 0 0;">
+                    <h3 style="color:white; margin:0;">
+                        <i class="fas fa-copy"></i>
+                        העתק ציוד: ${this._escapeHtml(equipment)}
+                    </h3>
+                    <button class="modal-close" style="color:white; filter:brightness(2);"
+                            onclick="document.getElementById('copyEquipmentModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <div class="modal-body" style="padding:20px;">
+                    <div style="background:#f0f4ff; border-radius:8px; padding:12px; margin-bottom:16px; font-size:0.88rem; color:#555;">
+                        <i class="fas fa-info-circle" style="color:#6366f1;"></i>
+                        המקור <strong>${this._escapeHtml(equipment)}</strong>
+                        ישאר במקומו. עותק חדש ייווצר בארון היעד.
+                    </div>
+
+                    <!-- בחירת ארון יעד -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            <i class="fas fa-server" style="color:#6366f1;"></i>
+                            ארון יעד:
+                        </label>
+                        <select id="copyTargetRackId" 
+                                style="width:100%; padding:8px; border:1px solid #ced4da; border-radius:4px;">
+                            <option value="">-- בחר ארון --</option>
+                            ${allOptions}
+                        </select>
+                        <small id="copyTargetDCLabel" style="color:#666; margin-top:4px; display:block;"></small>
+                    </div>
+
+                    <!-- מיקום יעד -->
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px;">
+                        <div class="form-group">
+                            <label style="font-weight:600; display:block; margin-bottom:6px;">
+                                מיקום U יעד:
+                            </label>
+                            <input type="number" id="copyTargetPosition" 
+                                min="1" max="42" value="${position}"
+                                style="width:100%; padding:8px; border:1px solid #ced4da; border-radius:4px;">
+                        </div>
+                        <div class="form-group">
+                            <label style="font-weight:600; display:block; margin-bottom:6px;">
+                                גודל (U):
+                            </label>
+                            <input type="number" id="copyTargetSize" 
+                                min="1" max="42" value="${sizeUnits}"
+                                style="width:100%; padding:8px; border:1px solid #ced4da; border-radius:4px;">
+                        </div>
+                    </div>
+
+                    <!-- שם חדש (אופציונלי) -->
+                    <div class="form-group">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            שם לציוד המועתק (ריק = אותו שם):
+                        </label>
+                        <input type="text" id="copyTargetName" 
+                            placeholder="${this._escapeHtml(equipment)}"
+                            style="width:100%; padding:8px; border:1px solid #ced4da; border-radius:4px;">
+                    </div>
+
+                    <!-- הודעת שגיאה -->
+                    <div id="copyEquipmentError" style="display:none; color:#dc2626;
+                        background:#fff5f5; border:1px solid #fca5a5;
+                        border-radius:6px; padding:10px; margin-top:12px;
+                        font-size:0.88rem;">
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById('copyEquipmentModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button class="btn-primary"
+                            onclick="dataCenterManager._executeCopyEquipmentFromModal(
+                                '${this._escapeHtml(this.currentRack?.id, true)}',
+                                '${this._escapeHtml(this.currentDataCenter, true)}',
+                                ${position},
+                                '${this._escapeHtml(equipment, true)}'
+                            )">
+                        <i class="fas fa-copy"></i> העתק
+                    </button>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+
+        // ── מאזין: עדכון label של DC בבחירת ארון ──
+        document.getElementById('copyTargetRackId')
+            ?.addEventListener('change', (e) => {
+                const selectedOption = e.target.selectedOptions[0];
+                const groupLabel = selectedOption?.closest('optgroup')?.label || '';
+                const labelEl = document.getElementById('copyTargetDCLabel');
+                if (labelEl && groupLabel) {
+                    labelEl.textContent = `אתר: ${groupLabel}`;
+                }
+                // עדכון מגבלת U
+                const rackId = e.target.value;
+                const uLimit = this.getRackUSize(rackId) || 42;
+                const posInput = document.getElementById('copyTargetPosition');
+                const sizeInput = document.getElementById('copyTargetSize');
+                if (posInput) posInput.max = String(uLimit);
+                if (sizeInput) sizeInput.max = String(uLimit);
+            });
+    }
+
+    async _executeCopyEquipmentFromModal(sourceRackId, sourceDataCenterType,
+                                        sourcePosition, sourceEquipment) {
+        const rackSelect  = document.getElementById('copyTargetRackId');
+        const targetValue = rackSelect?.value?.trim();
+
+        if (!targetValue) {
+            const errorEl = document.getElementById('copyEquipmentError');
+            if (errorEl) {
+                errorEl.textContent = 'יש לבחור ארון יעד';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        // *** תיקון: פיצול DC:RackId ישירות מהערך ***
+        let targetDC, targetRackId;
+
+        if (targetValue.startsWith('layout:')) {
+            // "layout:roomId:rackId"
+            const withoutPrefix = targetValue.slice('layout:'.length);
+            const colonIdx = withoutPrefix.indexOf(':');
+            if (colonIdx < 0) return;
+            targetDC     = `layout:${withoutPrefix.substring(0, colonIdx)}`;
+            targetRackId = withoutPrefix.substring(colonIdx + 1);
+        } else {
+            // "PT:B1" או "RG:B1-2"
+            const colonIdx = targetValue.indexOf(':');
+            if (colonIdx < 0) return;
+            targetDC     = targetValue.substring(0, colonIdx);
+            targetRackId = targetValue.substring(colonIdx + 1);
+        }
+
+        const targetPosition = parseInt(document.getElementById('copyTargetPosition')?.value);
+        const targetSize     = parseInt(document.getElementById('copyTargetSize')?.value);
+        const targetName     = document.getElementById('copyTargetName')?.value?.trim() || '';
+        const errorEl        = document.getElementById('copyEquipmentError');
+
+        if (!targetRackId || !targetPosition || !targetSize) {
+            if (errorEl) {
+                errorEl.textContent = 'יש למלא את כל השדות הנדרשים';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        // בדיקת חפיפות
+        const targetRackData = this.racksData[targetDC]?.[targetRackId] || [];
+        const targetEndPos   = targetPosition + targetSize - 1;
+
+        const conflicts = targetRackData.filter(item => {
+            const itemStart = item.startPosition || item.StartPosition || 0;
+            const itemSize  = item.size_units    || item.SizeUnits     || 1;
+            const itemEnd   = itemStart + itemSize - 1;
+            return targetPosition <= itemEnd && targetEndPos >= itemStart;
+        });
+
+        if (conflicts.length > 0) {
+            const conflictNames = conflicts
+                .map(i => i.equipment || i.Equipment || 'ציוד לא ידוע')
+                .join(', ');
+            if (errorEl) {
+                errorEl.innerHTML = `
+                    <i class="fas fa-exclamation-triangle"></i>
+                    מיקום U${targetPosition}–U${targetEndPos} תפוס בארון ${targetRackId}
+                    על ידי: <strong>${conflictNames}</strong>`;
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        document.getElementById('copyEquipmentModal')?.remove();
+
+        try {
+            const response = await fetch('/DataCenter/CopyEquipment', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sourceRackId,
+                    sourceDataCenterType,
+                    sourceStartPosition:  sourcePosition,
+                    sourceEquipment,
+                    targetRackId,
+                    targetDataCenterType: targetDC,
+                    targetStartPosition:  targetPosition,
+                    targetSizeUnits:      targetSize,
+                    targetEquipment:      targetName
+                })
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                this._notify(data.message, 'success');
+
+                if (!this.racksData[targetDC])
+                    this.racksData[targetDC] = {};
+                if (!this.racksData[targetDC][targetRackId])
+                    this.racksData[targetDC][targetRackId] = [];
+
+                this.racksData[targetDC][targetRackId].push({
+                    startPosition: targetPosition,
+                    size_units:    targetSize,
+                    equipment:     targetName || sourceEquipment,
+                    type:          this.determineEquipmentType(targetName || sourceEquipment)
+                });
+
+                await this.showRackDetails(this.currentRack?.id);
+            } else {
+                this._notify(`שגיאה: ${data.error}`, 'error');
+            }
+        } catch (error) {
+            console.error('Error copying equipment:', error);
+            this._notify(`שגיאה בהעתקת ציוד: ${error.message}`, 'error');
+        }
+    }
+
+    /**
+     * ביצוע העתקת ציוד
+     */
+    async _executeCopyEquipment(sourceRackId, sourceDataCenterType, 
+                                sourcePosition, sourceEquipment) {
+        const targetRackId   = document.getElementById('copyTargetRackId')?.value;
+        const targetPosition = parseInt(document.getElementById('copyTargetPosition')?.value);
+        const targetSize     = parseInt(document.getElementById('copyTargetSize')?.value);
+        const targetName     = document.getElementById('copyTargetName')?.value?.trim() || '';
+
+        if (!targetRackId || !targetPosition || !targetSize) {
+            this._notify('יש למלא את כל השדות הנדרשים', 'warning');
+            return;
+        }
+
+        document.getElementById('copyEquipmentModal')?.remove();
+
+        try {
+            const response = await fetch('/DataCenter/CopyEquipment', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sourceRackId,
+                    sourceDataCenterType,
+                    sourceStartPosition: sourcePosition,
+                    sourceEquipment,
+                    targetRackId,
+                    targetDataCenterType: sourceDataCenterType,
+                    targetStartPosition: targetPosition,
+                    targetSizeUnits: targetSize,
+                    targetEquipment: targetName
+                })
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                this._notify(data.message, 'success');
+
+                // עדכון קאש מקומי
+                if (!this.racksData[sourceDataCenterType]) 
+                    this.racksData[sourceDataCenterType] = {};
+                if (!this.racksData[sourceDataCenterType][targetRackId])
+                    this.racksData[sourceDataCenterType][targetRackId] = [];
+
+                this.racksData[sourceDataCenterType][targetRackId].push({
+                    startPosition: targetPosition,
+                    size_units:    targetSize,
+                    equipment:     targetName || sourceEquipment,
+                    type:          this.determineEquipmentType(targetName || sourceEquipment)
+                });
+
+                // רענון תצוגה
+                await this.showRackDetails(this.currentRack?.id);
+            } else {
+                this._notify(`שגיאה: ${data.error}`, 'error');
+            }
+        } catch (error) {
+            console.error('Error copying equipment:', error);
+            this._notify(`שגיאה בהעתקת ציוד: ${error.message}`, 'error');
+        }
+    }
+
+    /**
+     * טעינת רשימת האתרים הדינמיים מהשרת
+     * @returns {Promise<Object>} - מפה של roomId → roomData
+     */
+    async fetchLayoutRooms() {
+        try {
+            const response = await fetch('/DataCenter/GetRoomLayouts', {
+                credentials: 'include'
+            });
+            if (!response.ok) return {};
+
+            const data = await response.json();
+            if (!data.success || !Array.isArray(data.rooms)) return {};
+
+            this._layoutRooms = {};
+            if (!this._rackNameById)  this._rackNameById  = {};
+            if (!this._rackUSizeById) this._rackUSizeById = {};
+
+            data.rooms.forEach(room => {
+                if (room.id) {
+                    this._layoutRooms[room.id] = room;
+
+                    const dcKey = `layout:${room.id}`;
+                    if (!this.racksData[dcKey]) {
+                        this.racksData[dcKey] = {};
+                    }
+
+                    if (Array.isArray(room.rows)) {
+                        // ── איסוף כל הארונות מכל השורות ──
+                        const allRacks = [];
+
+                        room.rows.forEach(row => {
+                            if (Array.isArray(row.racks)) {
+                                row.racks.forEach(rack => {
+                                    if (rack.id) {
+                                        allRacks.push(rack);
+                                    }
+                                });
+                            }
+                        });
+
+                        // ── מיון A-Z לפי שם תצוגה, ואם אין - לפי ID ──
+                        allRacks.sort((a, b) => {
+                            const nameA = (a.name || a.id || '').trim();
+                            const nameB = (b.name || b.id || '').trim();
+                            return nameA.localeCompare(nameB, 'he', {
+                                numeric: true,
+                                sensitivity: 'base'
+                            });
+                        });
+
+                        // ── רישום הארונות הממוינים ──
+                        allRacks.forEach(rack => {
+                            // וודא שהארון קיים ב-racksData גם אם ריק
+                            if (!this.racksData[dcKey][rack.id]) {
+                                this.racksData[dcKey][rack.id] = [];
+                            }
+
+                            // שמור שם תצוגה
+                            if (rack.name) {
+                                this._rackNameById[rack.id] = rack.name;
+                            }
+
+                            // שמור גודל U
+                            if (rack.uSize) {
+                                this._rackUSizeById[rack.id] = rack.uSize;
+                            }
+                        });
+
+                        // ── שמור סדר מיון ב-room לשימוש עתידי ──
+                        this._layoutRooms[room.id]._sortedRackIds =
+                            allRacks.map(r => r.id);
+                    }
+                }
+            });
+
+            return this._layoutRooms;
+
+        } catch (error) {
+            console.warn('[LayoutRooms] Could not fetch:', error);
+            this._layoutRooms = {};
+            return {};
+        }
+    }
+
+    /**
+     * בניית רשימת אתרים לסלקטור - כולל אתרים דינמיים
+     * @param {string} excludeDC - אתר לא לכלול (האתר הנוכחי)
+     * @returns {string} - HTML של options
+     */
+    _buildSiteOptions(excludeDC = '') {
+        // הסר את הפרמטר excludeDC לחלוטין — אל תחריג שום אתר
+        const defaultSelected = this.currentDataCenter || '';
+        
+        let html = '';
+        const classic = [
+            { value: 'PT', label: 'פתח תקווה (PT)' },
+            { value: 'RG', label: 'רמת גן (RG)' }
+        ];
+        classic.forEach(site => {
+            html += `<option value="${site.value}"
+                ${site.value === defaultSelected ? 'selected' : ''}>
+                ${site.label}
+            </option>`;
+        });
+
+        // ── אתרים דינמיים ──
+        const layouts = this._layoutRooms;
+        if (layouts && typeof layouts === 'object') {
+            const layoutEntries = Object.entries(layouts);
+            if (layoutEntries.length > 0) {
+                html += `<option disabled>──────────────</option>`;
+                layoutEntries.forEach(([roomId, roomData]) => {
+                    const dcVal = `layout:${roomId}`;
+                    const label = roomData?.siteName || roomId;
+                    html += `<option value="${dcVal}"
+                        ${dcVal === defaultSelected ? 'selected' : ''}>
+                        ${label}
+                    </option>`;
+                });
+            }
+        }
+
+        return html;
+    }
+
+    _getRackDisplayName(dcType, rackId) {
+        if (!rackId) return '';
+
+        if (!dcType?.startsWith('layout:')) {
+            return rackId;
+        }
+
+        const layoutId = dcType.substring('layout:'.length);
+
+        const layouts = [
+            ...(Array.isArray(this.layoutRooms) ? this.layoutRooms : []),
+            ...(Array.isArray(this.layouts) ? this.layouts : [])
+        ];
+
+        const layout = layouts.find(
+            item => String(item.id) === layoutId
+        );
+
+        if (!layout) return rackId;
+
+        for (const row of (layout.rows || [])) {
+            const rack = (row.racks || []).find(
+                r => String(r.id) === String(rackId)
+            );
+
+            if (rack) {
+                return rack.label || rackId;
+            }
+        }
+
+        return rackId;
+    }
+
+    /**
+     * פתיחת מודל העברה/העתקה בין אתרים
+     * תומך: העברה (מחיקת מקור) + העתקה (שמירת מקור)
+     */
+    showCrossSiteModal(position, equipment, sizeUnits) {
+        document.getElementById('crossSiteModal')?.remove();
+
+        const currentSiteName = this._getDCDisplayName(this.currentDataCenter);
+        const currentRackName = this._getRackDisplayName(
+            this.currentDataCenter,
+            this.currentRack?.id
+        );
+        const otherSite     = currentSiteName;
+
+        // בניית רשימת ארונות שני האתרים
+        const buildRackOptions = (dcType, selectedRack = '') => {
+            const racks = this.racksData[dcType] || {};
+            return Object.keys(racks).sort()
+                .map(id => `<option value="${id}" 
+                    ${id === selectedRack ? 'selected' : ''}>${id}</option>`)
+                .join('');
+        };
+
+        const modal = document.createElement('div');
+        modal.id    = 'crossSiteModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+
+        modal.innerHTML = `
+            <div class="modal-content" 
+                style="max-width:620px; width:95%; direction:rtl;">
+
+                <!-- כותרת -->
+                <div class="modal-header" 
+                    style="background:linear-gradient(135deg,#0ea5e9,#6366f1);
+                            color:white; border-radius:8px 8px 0 0;">
+                    <h3 style="color:white; margin:0;">
+                        <i class="fas fa-exchange-alt"></i>
+                        העברה / העתקה בין אתרים
+                    </h3>
+                    <button class="modal-close" 
+                            style="color:white; filter:brightness(2);"
+                            onclick="document.getElementById('crossSiteModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <div class="modal-body" style="padding:20px;">
+
+                    <!-- פרטי ציוד מקור -->
+                    <div style="
+                        background:#f0f9ff;
+                        border:1px solid #bae6fd;
+                        border-radius:8px;
+                        padding:12px 16px;
+                        margin-bottom:18px;
+                        font-size:0.9rem;
+                    ">
+                        <div style="font-weight:700; color:#0369a1; margin-bottom:4px;">
+                            <i class="fas fa-server"></i> ציוד מקור
+                        </div>
+                        <div style="color:#0c4a6e;">
+                            <strong>${this._escapeHtml(equipment)}</strong>
+                            | אתר: <strong>${currentSiteName}</strong>
+                            | ארון: <strong>${this._escapeHtml(currentRackName)}</strong>
+                            | U${position} | ${sizeUnits}U
+                        </div>
+                    </div>
+
+                    <!-- בחירת סוג פעולה -->
+                    <div style="
+                        display:grid;
+                        grid-template-columns:1fr 1fr;
+                        gap:12px;
+                        margin-bottom:18px;
+                    ">
+                        <!-- העברה -->
+                        <label style="
+                            border:2px solid #e5e7eb;
+                            border-radius:8px;
+                            padding:14px;
+                            cursor:pointer;
+                            transition:border-color 0.2s;
+                            display:flex;
+                            flex-direction:column;
+                            gap:6px;
+                        " id="actionMoveLabel">
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <input type="radio" name="crossSiteAction" 
+                                    value="move" id="actionMove" checked
+                                    onchange="dataCenterManager
+                                        ._updateCrossSiteActionStyle()">
+                                <strong style="color:#dc2626;">
+                                    <i class="fas fa-arrow-right"></i>
+                                    העברה
+                                </strong>
+                            </div>
+                            <small style="color:#6b7280; font-size:0.8rem;">
+                                הציוד יוסר מהמקור ויועבר ליעד
+                            </small>
+                        </label>
+
+                        <!-- העתקה -->
+                        <label style="
+                            border:2px solid #e5e7eb;
+                            border-radius:8px;
+                            padding:14px;
+                            cursor:pointer;
+                            transition:border-color 0.2s;
+                            display:flex;
+                            flex-direction:column;
+                            gap:6px;
+                        " id="actionCopyLabel">
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <input type="radio" name="crossSiteAction" 
+                                    value="copy" id="actionCopy"
+                                    onchange="dataCenterManager
+                                        ._updateCrossSiteActionStyle()">
+                                <strong style="color:#16a34a;">
+                                    <i class="fas fa-copy"></i>
+                                    העתקה
+                                </strong>
+                            </div>
+                            <small style="color:#6b7280; font-size:0.8rem;">
+                                המקור נשמר, עותק חדש נוצר ביעד
+                            </small>
+                        </label>
+                    </div>
+
+                    <!-- בחירת אתר יעד -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            <i class="fas fa-building" style="color:#6366f1;"></i>
+                            אתר יעד:
+                        </label>
+                        <select id="crossSiteTargetDC" 
+                                onchange="dataCenterManager._onCrossSiteDCChange()"
+                                style="...">
+                            ${this._buildSiteOptions('')} 
+                        </select>
+                    </div>
+
+                    <!-- בחירת ארון יעד -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            <i class="fas fa-server" style="color:#6366f1;"></i>
+                            ארון יעד:
+                        </label>
+                        <select id="crossSiteTargetRack"
+                                onchange="dataCenterManager._onCrossSiteRackChange()"
+                                style="width:100%; padding:8px; 
+                                    border:1px solid #ced4da; border-radius:4px;">
+                            <option value="">טוען ארונות...</option>
+                        </select>
+                    </div>
+
+                    <!-- מיקום + גודל -->
+                    <div style="display:grid; grid-template-columns:1fr 1fr; 
+                                gap:12px; margin-bottom:14px;">
+                        <div class="form-group">
+                            <label style="font-weight:600; display:block; 
+                                        margin-bottom:6px;">
+                                מיקום U יעד:
+                            </label>
+                            <input type="number" id="crossSiteTargetPos"
+                                min="1" max="42" value="${position}"
+                                style="width:100%; padding:8px; 
+                                        border:1px solid #ced4da; border-radius:4px;">
+                        </div>
+                        <div class="form-group">
+                            <label style="font-weight:600; display:block; 
+                                        margin-bottom:6px;">
+                                גודל (U):
+                            </label>
+                            <input type="number" id="crossSiteTargetSize"
+                                min="1" max="42" value="${sizeUnits}"
+                                style="width:100%; padding:8px; 
+                                        border:1px solid #ced4da; border-radius:4px;">
+                        </div>
+                    </div>
+
+                    <!-- שם חדש (אופציונלי) -->
+                    <div class="form-group">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            שם לציוד ביעד (ריק = אותו שם):
+                        </label>
+                        <input type="text" id="crossSiteTargetName"
+                            placeholder="${this._escapeHtml(equipment)}"
+                            style="width:100%; padding:8px; 
+                                    border:1px solid #ced4da; border-radius:4px;">
+                    </div>
+
+                    <!-- הודעת שגיאה -->
+                    <div id="crossSiteError" style="
+                        display:none;
+                        color:#dc2626;
+                        background:#fff5f5;
+                        border:1px solid #fca5a5;
+                        border-radius:6px;
+                        padding:10px;
+                        margin-top:12px;
+                        font-size:0.88rem;
+                    "></div>
+                </div>
+
+                <div class="modal-footer">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById('crossSiteModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button class="btn-primary" id="crossSiteSubmitBtn"
+                            onclick="dataCenterManager._executeCrossSiteAction(
+                                '${this.currentRack?.id}',
+                                '${this.currentDataCenter}',
+                                ${position},
+                                '${this._escapeHtml(equipment, true)}',
+                                ${sizeUnits}
+                            )">
+                        <i class="fas fa-exchange-alt"></i> בצע
+                    </button>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+        
+        // *** טעינה מקדימה של אתרים דינמיים ברקע ***
+        const layouts = this._layoutRooms || {};
+        Object.entries(layouts).forEach(([roomId]) => {
+            const dcKey = `layout:${roomId}`;
+            if (!this.racksData[dcKey] || 
+                Object.keys(this.racksData[dcKey]).length === 0) {
+                this.loadRacksData(dcKey).catch(e => 
+                    console.warn(`Preload ${dcKey} failed:`, e)
+                );
+            }
+        });
+
+        // טעינת ארונות של אתר היעד הנוכחי
+        this._onCrossSiteDCChange();
+        this._updateCrossSiteActionStyle();
+    }
+
+    /**
+     * פתיחת מודל החלפת ארונות (Swap)
+     * @param {string} sourceRackId - ארון מקור
+     */
+    showSwapRackModal(sourceRackId) {
+        document.getElementById('swapRackModal')?.remove();
+
+        const sourceDC   = this.currentDataCenter;
+        const sourceDisplayName = this.getRackName(sourceRackId);
+        const uSize             = this.getRackUSize(sourceRackId);
+        const displayTitle      = (sourceDisplayName &&
+                                sourceDisplayName !== sourceRackId)
+            ? `${sourceDisplayName} · ${uSize}U`
+            : sourceRackId;
+
+        const sourceName  = this._getDCDisplayName(sourceDC);
+        const rackData    = this.racksData[sourceDC]?.[sourceRackId] || [];
+        const equipCount  = rackData.length;
+
+        const modal = document.createElement('div');
+        modal.id = 'swapRackModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+        modal.innerHTML = `
+            <div class="modal-content"
+                style="max-width:560px; width:95%; direction:rtl;">
+
+                <div class="modal-header"
+                    style="background:linear-gradient(135deg,#8b5cf6,#6366f1);
+                            color:white; border-radius:8px 8px 0 0;">
+                    <h3 style="color:white; margin:0;">
+                        <i class="fas fa-exchange-alt"></i>
+                        החלפת ארונות (Swap)
+                    </h3>
+                    <button class="modal-close"
+                            style="color:white; filter:brightness(2);"
+                            onclick="document.getElementById('swapRackModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <div class="modal-body" style="padding:20px;">
+
+                    <!-- תצוגת מקור + יעד -->
+                    <div style="background:#f5f3ff; border:1px solid #c4b5fd;
+                                border-radius:8px; padding:14px; margin-bottom:18px;
+                                text-align:center;">
+                        <div style="display:flex; align-items:center;
+                                    justify-content:center; gap:12px;
+                                    font-size:0.95rem;">
+                            <div style="background:#ede9fe; border:2px solid #7c3aed;
+                                        border-radius:6px; padding:8px 14px;
+                                        font-weight:700; color:rgb(31,41,55);">
+                                <i class="fas fa-server" style="color:#7c3aed;"></i>
+                                ${this._escapeHtml(displayTitle)}
+                                <small style="display:block; color:#7c3aed;
+                                            font-size:0.78rem;">
+                                    ${equipCount} ציודים | ${sourceName}
+                                </small>
+                            </div>
+
+                            <div style="font-size:1.5rem; color:#7c3aed;">⇄</div>
+
+                            <div id="swapTargetPreview"
+                                style="background:#f8f7ff;
+                                        border:2px dashed #c4b5fd;
+                                        border-radius:6px;
+                                        padding:8px 14px;
+                                        font-weight:700;
+                                        color:#9ca3af;
+                                        min-width:100px;">
+                                <i class="fas fa-question-circle"></i>
+                                בחר ארון ב
+                            </div>
+                        </div>
+                        <p style="margin:10px 0 0; font-size:0.82rem; color:#6b7280;">
+                            כל ציודי ארון א יעברו לארון ב,
+                            וכל ציודי ארון ב יעברו לארון א
+                        </p>
+                    </div>
+
+                    <!-- *** שלב 1: בחירת אתר יעד *** -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block;
+                                    margin-bottom:6px;">
+                            <i class="fas fa-building"
+                            style="color:#7c3aed;"></i>
+                            שלב 1 - בחר אתר יעד:
+                        </label>
+                        <select id="swapTargetDC"
+                                style="width:100%; padding:9px;
+                                    border:1px solid #ced4da;
+                                    border-radius:4px;
+                                    font-size:0.9rem;">
+                            ${this._buildSiteOptions()}
+                        </select>
+                    </div>
+
+                    <!-- *** שלב 2: בחירת ארון יעד *** -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block;
+                                    margin-bottom:6px;">
+                            <i class="fas fa-server"
+                            style="color:#7c3aed;"></i>
+                            שלב 2 - בחר ארון ב להחלפה:
+                        </label>
+                        <select id="swapTargetSelect"
+                                style="width:100%; padding:9px;
+                                    border:1px solid #ced4da;
+                                    border-radius:4px;
+                                    font-size:0.9rem;">
+                            <option value="">-- בחר ארון --</option>
+                        </select>
+                    </div>
+
+                    <div id="swapError"
+                        style="display:none;
+                                color:#dc2626;
+                                background:#fff5f5;
+                                border:1px solid #fca5a5;
+                                border-radius:6px;
+                                padding:10px;
+                                margin-top:12px;
+                                font-size:0.88rem;">
+                    </div>
+                </div>
+
+                <div class="modal-footer">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById(
+                                'swapRackModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button class="btn-primary" id="swapSubmitBtn"
+                            style="background:#7c3aed;
+                                border-color:#7c3aed;"
+                            onclick="dataCenterManager._executeSwapRacks(
+                                '${this._escapeHtml(sourceRackId, true)}',
+                                '${sourceDC}'
+                            )">
+                        <i class="fas fa-exchange-alt"></i>
+                        החלף ארונות
+                    </button>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+
+        // ── מאזין: כשמשנים אתר - טען ארונות ──
+        document.getElementById('swapTargetDC')
+            ?.addEventListener('change', async (e) => {
+                const targetDC   = e.target.value;
+                const rackSelect =
+                    document.getElementById('swapTargetSelect');
+                const preview    =
+                    document.getElementById('swapTargetPreview');
+
+                if (!rackSelect) return;
+
+                // איפוס preview
+                if (preview) {
+                    preview.innerHTML =
+                        `<i class="fas fa-question-circle"></i> בחר ארון ב`;
+                    preview.style.color       = '#9ca3af';
+                    preview.style.borderStyle = 'dashed';
+                    preview.style.background  = '#f8f7ff';
+                    preview.style.borderColor = '#c4b5fd';
+                }
+
+                rackSelect.innerHTML =
+                    '<option value="">טוען ארונות...</option>';
+
+                if (!targetDC) {
+                    rackSelect.innerHTML =
+                        '<option value="">-- בחר אתר תחילה --</option>';
+                    return;
+                }
+
+                // טען ארונות אם צריך
+                if (!this.racksData[targetDC] ||
+                    Object.keys(this.racksData[targetDC]).length === 0) {
+                    try {
+                        await this.loadRacksData(targetDC);
+                    } catch (err) {
+                        console.warn(
+                            `Could not load ${targetDC}:`, err);
+                        rackSelect.innerHTML =
+                            '<option value="">שגיאה בטעינת ארונות</option>';
+                        return;
+                    }
+                }
+
+                const racks   = this.racksData[targetDC] || {};
+                const rackIds = Object.keys(racks)
+                    .filter(id =>
+                        // הסתר את ארון המקור אם אותו אתר
+                        !(id === sourceRackId && targetDC === sourceDC)
+                    )
+                    .sort((a, b) => {
+                        const nameA = this.getRackName(a) || a;
+                        const nameB = this.getRackName(b) || b;
+                        return nameA.localeCompare(nameB, 'he', {
+                            numeric: true, sensitivity: 'base'
+                        });
+                    });
+
+                if (rackIds.length === 0) {
+                    rackSelect.innerHTML =
+                        '<option value="">אין ארונות זמינים</option>';
+                    return;
+                }
+
+                rackSelect.innerHTML =
+                    '<option value="">-- בחר ארון --</option>';
+
+                rackIds.forEach(id => {
+                    const displayName = this.getRackName(id);
+                    const rackUSize   = this.getRackUSize(id);
+                    const count       =
+                        (racks[id] || []).length;
+
+                    const label =
+                        (displayName && displayName !== id)
+                            ? `${displayName} · ${rackUSize}U`
+                            : id;
+
+                    const countLabel = count > 0
+                        ? ` (${count} ציודים)` : ' (ריק)';
+
+                    const opt = document.createElement('option');
+                    opt.value       = id;
+                    opt.textContent = label + countLabel;
+                    rackSelect.appendChild(opt);
+                });
+            });
+
+        // ── מאזין: כשמשנים ארון - עדכן preview ──
+        document.getElementById('swapTargetSelect')
+            ?.addEventListener('change', (e) => {
+                const selectedId = e.target.value;
+                const preview    =
+                    document.getElementById('swapTargetPreview');
+                const targetDCEl =
+                    document.getElementById('swapTargetDC');
+                const targetDC   =
+                    targetDCEl?.value || sourceDC;
+
+                if (!preview) return;
+
+                if (!selectedId) {
+                    preview.innerHTML =
+                        `<i class="fas fa-question-circle"></i>
+                        בחר ארון ב`;
+                    preview.style.color       = '#9ca3af';
+                    preview.style.borderStyle = 'dashed';
+                    preview.style.background  = '#f8f7ff';
+                    preview.style.borderColor = '#c4b5fd';
+                    return;
+                }
+
+                const targetDisplayName =
+                    this.getRackName(selectedId);
+                const targetUSize =
+                    this.getRackUSize(selectedId);
+                const targetLabel =
+                    (targetDisplayName &&
+                    targetDisplayName !== selectedId)
+                        ? `${targetDisplayName} · ${targetUSize}U`
+                        : selectedId;
+
+                const targetCount =
+                    (this.racksData[targetDC]?.[selectedId] || [])
+                        .length;
+
+                preview.innerHTML = `
+                    <i class="fas fa-server"
+                    style="color:#7c3aed;"></i>
+                    ${this._escapeHtml(targetLabel)}
+                    <small style="display:block;
+                                color:#7c3aed;
+                                font-size:0.78rem;">
+                        ${targetCount} ציודים
+                    </small>`;
+
+                preview.style.color       = '#1f2937';
+                preview.style.borderStyle = 'solid';
+                preview.style.borderColor = '#7c3aed';
+                preview.style.background  = '#ede9fe';
+            });
+
+        // ── טריגר ראשוני: טען ארונות של האתר הנוכחי ──
+        const dcSelect = document.getElementById('swapTargetDC');
+        if (dcSelect) {
+            dcSelect.dispatchEvent(new Event('change'));
+        }
+    }
+
+    /**
+     * ביצוע החלפת ארונות
+     */
+    async _executeSwapRacks(sourceRackId, sourceDataCenterType) {
+        // *** תיקון: DC נלקח מ-swapTargetDC במקום מהערך המשולב ***
+        const targetDCEl  =
+            document.getElementById('swapTargetDC');
+        const targetRackId =
+            document.getElementById('swapTargetSelect')?.value;
+        const targetDC    = targetDCEl?.value || sourceDataCenterType;
+
+        const errorEl   = document.getElementById('swapError');
+        const submitBtn = document.getElementById('swapSubmitBtn');
+
+        if (!targetRackId) {
+            if (errorEl) {
+                errorEl.textContent = 'יש לבחור ארון ב';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        if (!targetDC) {
+            if (errorEl) {
+                errorEl.textContent = 'יש לבחור אתר יעד';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        if (errorEl) errorEl.style.display = 'none';
+
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> מחליף...';
+        }
+
+        try {
+            const response = await fetch('/DataCenter/SwapRacks', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    rackAId:         sourceRackId,
+                    dataCenterTypeA: sourceDataCenterType,
+                    rackBId:         targetRackId,
+                    dataCenterTypeB: targetDC
+                })
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                document.getElementById('swapRackModal')?.remove();
+                this._notify(data.message, 'success');
+
+                // ── עדכון קאש מקומי ──
+                const tempA =
+                    [...(this.racksData[sourceDataCenterType]
+                        ?.[sourceRackId] || [])];
+                const tempB =
+                    [...(this.racksData[targetDC]
+                        ?.[targetRackId] || [])];
+
+                if (!this.racksData[sourceDataCenterType])
+                    this.racksData[sourceDataCenterType] = {};
+                if (!this.racksData[targetDC])
+                    this.racksData[targetDC] = {};
+
+                this.racksData[sourceDataCenterType][sourceRackId] =
+                    tempB;
+                this.racksData[targetDC][targetRackId] = tempA;
+
+                // ── רענון תצוגה ──
+                if (this.currentRack) {
+                    await this.showRackDetails(this.currentRack.id);
+                }
+
+            } else {
+                if (errorEl) {
+                    errorEl.textContent =
+                        data.error || 'שגיאה בהחלפת ארונות';
+                    errorEl.style.display = 'block';
+                }
+            }
+        } catch (error) {
+            console.error('Error swapping racks:', error);
+            if (errorEl) {
+                errorEl.textContent = `שגיאה: ${error.message}`;
+                errorEl.style.display = 'block';
+            }
+        } finally {
+            if (submitBtn && document.body.contains(submitBtn)) {
+                submitBtn.disabled = false;
+                submitBtn.innerHTML =
+                    '<i class="fas fa-exchange-alt"></i> החלף ארונות';
+            }
+        }
+    }
+
+    /**
+     * עדכון סגנון כפתורי הפעולה
+     */
+    _updateCrossSiteActionStyle() {
+        const isMove = document.getElementById('actionMove')?.checked;
+
+        const moveLabel = document.getElementById('actionMoveLabel');
+        const copyLabel = document.getElementById('actionCopyLabel');
+        const submitBtn = document.getElementById('crossSiteSubmitBtn');
+
+        if (moveLabel) {
+            moveLabel.style.borderColor = isMove ? '#dc2626' : '#e5e7eb';
+            moveLabel.style.background  = isMove ? '#fff5f5' : 'white';
+        }
+        if (copyLabel) {
+            copyLabel.style.borderColor = !isMove ? '#16a34a' : '#e5e7eb';
+            copyLabel.style.background  = !isMove ? '#f0fdf4' : 'white';
+        }
+        if (submitBtn) {
+            submitBtn.innerHTML = isMove
+                ? '<i class="fas fa-arrow-right"></i> העבר'
+                : '<i class="fas fa-copy"></i> העתק';
+            submitBtn.style.background     = isMove ? '#dc2626' : '#16a34a';
+            submitBtn.style.borderColor    = isMove ? '#dc2626' : '#16a34a';
+        }
+    }
+
+    /**
+     * עדכון רשימת ארונות כשמשנים אתר יעד
+     */
+    async _onCrossSiteDCChange() {
+        const dcSelect   = document.getElementById('crossSiteTargetDC');
+        const rackSelect = document.getElementById('crossSiteTargetRack');
+
+        if (!dcSelect || !rackSelect) return;
+
+        const targetDC = dcSelect.value;
+        rackSelect.innerHTML = '<option value="">טוען...</option>';
+
+        if (!targetDC) {
+            rackSelect.innerHTML = '<option value="">בחר אתר</option>';
+            return;
+        }
+
+        // *** תיקון: גם אם יש נתונים, בנה את הרשימה מחדש ***
+        // הסר את תנאי הבדיקה "אם כבר יש נתונים דלג"
+        if (!this.racksData[targetDC] ||
+            Object.keys(this.racksData[targetDC]).length === 0) {
+            try {
+                rackSelect.innerHTML = '<option value="">טוען ארונות מהשרת...</option>';
+                await this.loadRacksData(targetDC);
+            } catch (err) {
+                console.warn(`Could not load ${targetDC} racks:`, err);
+                rackSelect.innerHTML = '<option value="">שגיאה בטעינת ארונות</option>';
+                return;
+            }
+        }
+        // *** הוסף: גם ארונות ריקים מה-layout ***
+        const racks   = this.racksData[targetDC] || {};
+        
+        // *** תיקון: אסוף ארונות גם מה-_layoutRooms אם זה layout DC ***
+        let allRackIds = Object.keys(racks);
+        
+        if (targetDC?.startsWith('layout:')) {
+            const roomId   = targetDC.slice('layout:'.length);
+            const roomData = this._layoutRooms?.[roomId];
+            if (Array.isArray(roomData?._sortedRackIds)) {
+                roomData._sortedRackIds.forEach(id => {
+                    if (!allRackIds.includes(id)) allRackIds.push(id);
+                });
+            }
+        }
+
+        if (allRackIds.length === 0) {
+            rackSelect.innerHTML = '<option value="">אין ארונות זמינים</option>';
+            return;
+        }
+
+        rackSelect.replaceChildren();
+
+        const sortedIds = [...allRackIds].sort((a, b) => {
+            const nameA = this.getRackName(a) || a;
+            const nameB = this.getRackName(b) || b;
+            return nameA.localeCompare(nameB, 'he', {
+                numeric: true, sensitivity: 'base'
+            });
+        });
+
+        sortedIds.forEach(id => {
+            const displayName = this.getRackName(id);
+            const uSize       = this.getRackUSize(id);
+            const count       = Array.isArray(racks[id]) ? racks[id].length : 0;
+
+            const label = (displayName && displayName !== id)
+                ? `${displayName} · ${uSize}U`
+                : id;
+
+            const countLabel = count > 0
+                ? ` (${count} ציודים)` : ' (ריק)';
+
+            const option = document.createElement('option');
+            option.value       = id;
+            option.textContent = label + countLabel;
+            rackSelect.appendChild(option);
+        });
+    }
+
+    /**
+     * עדכון מגבלת U כשמשנים ארון יעד
+     */
+    _onCrossSiteRackChange() {
+        const dcSelect   = document.getElementById('crossSiteTargetDC');
+        const rackSelect = document.getElementById('crossSiteTargetRack');
+        const posInput   = document.getElementById('crossSiteTargetPos');
+        const sizeInput  = document.getElementById('crossSiteTargetSize');
+        if (!dcSelect || !rackSelect || !posInput || !sizeInput) return;
+
+        const targetDC   = dcSelect.value;
+        const targetRack = rackSelect.value;
+        const uLimit     = this.getRackUSize(targetRack) || 42;
+
+        posInput.max  = String(uLimit);
+        sizeInput.max = String(uLimit);
+    }
+
+    /**
+     * ביצוע העברה / העתקה בין אתרים
+     */
+    async _executeCrossSiteAction(sourceRackId, sourceDataCenterType,
+                                sourcePosition, sourceEquipment, sourceSizeUnits) {
+        const isMove     = document.getElementById('actionMove')?.checked ?? true;
+        const targetDC   = document.getElementById('crossSiteTargetDC')?.value;
+        const targetRack = document.getElementById('crossSiteTargetRack')?.value;
+        const targetPos  = parseInt(
+            document.getElementById('crossSiteTargetPos')?.value);
+        const targetSize = parseInt(
+            document.getElementById('crossSiteTargetSize')?.value);
+        const targetName = document.getElementById('crossSiteTargetName')
+            ?.value?.trim() || '';
+
+    
+        const errorEl  = document.getElementById('crossSiteError');
+        const submitBtn = document.getElementById('crossSiteSubmitBtn');
+
+        // ולידציה
+        if (!targetDC || !targetRack || !targetPos || !targetSize) {
+            if (errorEl) {
+                errorEl.textContent = 'יש למלא את כל השדות הנדרשים';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        if (errorEl) errorEl.style.display = 'none';
+
+        
+        // ── בדיקת זמינות U בארון היעד (בצד הלקוח) ──
+        const targetRackData = this.racksData[targetDC]?.[targetRack] || [];
+        const targetEndPos   = targetPos + targetSize - 1;
+        
+        const conflicts = targetRackData.filter(item => {
+            const itemStart = item.startPosition || item.StartPosition || 0;
+            const itemSize  = item.size_units    || item.SizeUnits     || 1;
+            const itemEnd   = itemStart + itemSize - 1;
+            return targetPos <= itemEnd && targetEndPos >= itemStart;
+        });
+        
+        if (conflicts.length > 0) {
+            const conflictNames = conflicts
+                .map(i => i.equipment || i.Equipment || 'ציוד לא ידוע')
+                .join(', ');
+            
+            const errorEl = document.getElementById('crossSiteError');
+            if (errorEl) {
+                errorEl.innerHTML = `
+                    <i class="fas fa-exclamation-triangle"></i>
+                    מיקום U${targetPos}–U${targetEndPos} תפוס בארון ${targetRack}
+                    על ידי: <strong>${conflictNames}</strong>
+                `;
+                errorEl.style.display = 'block';
+            }
+            return; // עצור - אל תשלח לשרת
+        }
+        // נעל כפתור
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = 
+                '<i class="fas fa-spinner fa-spin"></i> מבצע...';
+        }
+
+        try {
+            let response, data;
+
+            if (isMove) {
+                // העברה: EditEquipment עם NewDataCenterType
+                response = await fetch('/DataCenter/EditEquipment', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        rackId:               sourceRackId,
+                        dataCenterType:       sourceDataCenterType,
+                        originalStartPosition: sourcePosition,
+                        originalEquipment:    sourceEquipment,
+                        newRackId:            targetRack,
+                        newDataCenterType:    targetDC,       // חדש
+                        newStartPosition:     targetPos,
+                        newSizeUnits:         targetSize,
+                        newEquipment:         targetName || sourceEquipment
+                    })
+                });
+            } else {
+                // העתקה: CopyEquipment
+                response = await fetch('/DataCenter/CopyEquipment', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        sourceRackId,
+                        sourceDataCenterType,
+                        sourceStartPosition: sourcePosition,
+                        sourceEquipment,
+                        targetRackId:         targetRack,
+                        targetDataCenterType: targetDC,
+                        targetStartPosition:  targetPos,
+                        targetSizeUnits:      targetSize,
+                        targetEquipment:      targetName
+                    })
+                });
+            }
+
+            data = await response.json();
+
+            if (data.success) {
+                document.getElementById('crossSiteModal')?.remove();
+                this._notify(data.message, 'success');
+
+                // עדכון קאש מקומי - אתר יעד
+                if (!this.racksData[targetDC])
+                    this.racksData[targetDC] = {};
+                if (!this.racksData[targetDC][targetRack])
+                    this.racksData[targetDC][targetRack] = [];
+
+                this.racksData[targetDC][targetRack].push({
+                    startPosition: targetPos,
+                    size_units:    targetSize,
+                    equipment:     targetName || sourceEquipment,
+                    type: this.determineEquipmentType(
+                        targetName || sourceEquipment)
+                });
+
+                // עדכון קאש מקומי - הסרה מהמקור אם זו העברה
+                if (isMove) {
+                    const srcArr = this.racksData[sourceDataCenterType]?.[sourceRackId];
+                    if (srcArr) {
+                        const idx = srcArr.findIndex(i => {
+                            const pos = i.startPosition || i.StartPosition || 0;
+                            const nm  = i.equipment     || i.Equipment     || '';
+                            return pos === sourcePosition &&
+                                nm.toLowerCase() === sourceEquipment.toLowerCase();
+                        });
+                        if (idx !== -1) srcArr.splice(idx, 1);
+                    }
+                }
+
+                // רענון תצוגת הארון הנוכחי
+                if (this.currentRack) {
+                    await this.showRackDetails(this.currentRack.id);
+                }
+            } else {
+                if (errorEl) {
+                    errorEl.textContent = data.error || 'שגיאה בביצוע הפעולה';
+                    errorEl.style.display = 'block';
+                }
+            }
+        } catch (error) {
+            console.error('Error in cross-site action:', error);
+            if (errorEl) {
+                errorEl.textContent = `שגיאה: ${error.message}`;
+                errorEl.style.display = 'block';
+            }
+        } finally {
+            if (submitBtn && document.body.contains(submitBtn)) {
+                submitBtn.disabled = false;
+                const isMoveFinal = 
+                    document.getElementById('actionMove')?.checked ?? true;
+                submitBtn.innerHTML = isMoveFinal
+                    ? '<i class="fas fa-arrow-right"></i> העבר'
+                    : '<i class="fas fa-copy"></i> העתק';
+            }
+        }
+    }
+
+    /**
+     * פתיחת מודל העתקת ארון שלם
+     * ניתן להפעיל מתפריט הארון (כפתור בכותרת)
+     */
+    showCopyRackModal(sourceRackId) {
+        document.getElementById('copyRackModal')?.remove();
+
+        const sourceDC   = this.currentDataCenter;
+        const sourceDisplayName = this.getRackName(sourceRackId);
+        const uSize             = this.getRackUSize(sourceRackId);
+        const displayTitle      = (sourceDisplayName &&
+                                sourceDisplayName !== sourceRackId)
+            ? `${sourceDisplayName} · ${uSize}U`
+            : sourceRackId;
+
+        const sourceName  = this._getDCDisplayName(sourceDC);
+        const rackData    = this.racksData[sourceDC]?.[sourceRackId] || [];
+        const equipCount  = rackData.length;
+        const layouts     = this._layoutRooms || {};
+
+        const modal = document.createElement('div');
+        modal.id    = 'copyRackModal';
+        modal.className = 'modal-overlay';
+        modal.style.zIndex = '99999';
+        modal.innerHTML = `
+            <div class="modal-content"
+                style="max-width:560px; width:95%; direction:rtl;">
+
+                <div class="modal-header"
+                    style="background:linear-gradient(135deg,#f59e0b,#d97706);
+                            color:white; border-radius:8px 8px 0 0;">
+                    <h3 style="color:white; margin:0;">
+                        <i class="fas fa-clone"></i>
+                        העתקת ציודי הארון: ${this._escapeHtml(displayTitle)}
+                    </h3>
+                    <button class="modal-close"
+                            style="color:white; filter:brightness(2);"
+                            onclick="document.getElementById('copyRackModal').remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <div class="modal-body" style="padding:20px;">
+                    <!-- פרטי מקור -->
+                    <div style="background:#fffbeb; border:1px solid #fcd34d;
+                                border-radius:8px; padding:12px 16px;
+                                margin-bottom:18px;">
+                        <div style="font-weight:700; color:#92400e; margin-bottom:4px;">
+                            <i class="fas fa-server"></i> ארון מקור
+                        </div>
+                        <div style="color:#78350f; font-size:0.9rem;">
+                            <strong>${this._escapeHtml(displayTitle)}</strong>
+                            | אתר: <strong>${sourceName}</strong>
+                            | ${equipCount} ציודים
+                        </div>
+                        <div style="color:#92400e; font-size:0.82rem; margin-top:6px;
+                                    padding:6px; background:#fef3c7; border-radius:4px;">
+                            <i class="fas fa-info-circle"></i>
+                            כל הציודים יועתקו לאותם מיקומי U בארון היעד.
+                            הארון המקורי <strong>לא ישתנה</strong>.
+                        </div>
+                    </div>
+
+                    <!-- *** שלב 1: בחירת אתר יעד *** -->
+                    <div class="form-group" style="margin-bottom:14px;">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            <i class="fas fa-building" style="color:#d97706;"></i>
+                            שלב 1 - בחר אתר יעד:
+                        </label>
+                        <select id="copyRackTargetDC"
+                                style="width:100%; padding:9px;
+                                    border:1px solid #ced4da; border-radius:4px;
+                                    font-size:0.9rem;">
+                            ${this._buildSiteOptions()}
+                        </select>
+                    </div>
+
+                    <!-- *** שלב 2: בחירת ארון יעד *** -->
+                    <div class="form-group" style="margin-bottom:16px;">
+                        <label style="font-weight:600; display:block; margin-bottom:6px;">
+                            <i class="fas fa-server" style="color:#d97706;"></i>
+                            שלב 2 - בחר ארון יעד:
+                        </label>
+                        <select id="copyRackTargetSelect"
+                                style="width:100%; padding:9px;
+                                    border:1px solid #ced4da; border-radius:4px;
+                                    font-size:0.9rem;">
+                            <option value="">-- בחר ארון --</option>
+                        </select>
+                    </div>
+
+                    <!-- אזהרת דריסה -->
+                    <div id="copyRackOverwriteWarning" style="display:none;
+                        background:#fff5f5; border:2px solid #fca5a5;
+                        border-radius:8px; padding:14px; margin-bottom:14px;">
+                        <div style="font-weight:700; color:#dc2626; margin-bottom:8px;">
+                            <i class="fas fa-exclamation-triangle"></i>
+                            הארון הנבחר כבר מכיל ציוד!
+                        </div>
+                        <div style="color:#7f1d1d; font-size:0.88rem;
+                                    margin-bottom:10px;">
+                            <span id="copyRackExistingCount"></span>
+                            ציודים קיימים יימחקו ויוחלפו.
+                        </div>
+                        <label style="display:flex; align-items:center;
+                                    gap:8px; cursor:pointer;">
+                            <input type="checkbox" id="copyRackOverwriteConfirm"
+                                style="width:16px; height:16px;
+                                    accent-color:#dc2626;">
+                            <span style="color:#dc2626; font-weight:600;">
+                                אני מאשר/ת דריסה של הציוד הקיים
+                            </span>
+                        </label>
+                    </div>
+
+                    <div id="copyRackError" style="display:none; color:#dc2626;
+                        background:#fff5f5; border:1px solid #fca5a5;
+                        border-radius:6px; padding:10px; font-size:0.88rem;">
+                    </div>
+                </div>
+
+                <div class="modal-footer">
+                    <button class="btn-cancel"
+                            onclick="document.getElementById('copyRackModal').remove()">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button class="btn-primary" id="copyRackSubmitBtn"
+                            style="background:#d97706; border-color:#d97706;"
+                            onclick="dataCenterManager._executeCopyRack(
+                                '${this._escapeHtml(sourceRackId, true)}',
+                                '${sourceDC}'
+                            )">
+                        <i class="fas fa-clone"></i> העתק ארון
+                    </button>
+                </div>
+            </div>`;
+
+        document.body.appendChild(modal);
+        modal.style.display = 'flex';
+
+        // ── מאזין: כשמשנים אתר - טען ארונות ──
+        document.getElementById('copyRackTargetDC')
+            ?.addEventListener('change', async (e) => {
+                const targetDC = e.target.value;
+                const rackSelect = document.getElementById('copyRackTargetSelect');
+                if (!rackSelect) return;
+
+                rackSelect.innerHTML =
+                    '<option value="">טוען ארונות...</option>';
+
+                if (!targetDC) {
+                    rackSelect.innerHTML =
+                        '<option value="">-- בחר ארון --</option>';
+                    return;
+                }
+
+                // טען ארונות אם צריך
+                if (!this.racksData[targetDC] ||
+                    Object.keys(this.racksData[targetDC]).length === 0) {
+                    try {
+                        await this.loadRacksData(targetDC);
+                    } catch (err) {
+                        console.warn(`Could not load ${targetDC}:`, err);
+                        rackSelect.innerHTML =
+                            '<option value="">שגיאה בטעינת ארונות</option>';
+                        return;
+                    }
+                }
+
+                const racks = this.racksData[targetDC] || {};
+                const rackIds = Object.keys(racks).sort((a, b) => {
+                    const nameA = this.getRackName(a) || a;
+                    const nameB = this.getRackName(b) || b;
+                    return nameA.localeCompare(nameB, 'he', {
+                        numeric: true, sensitivity: 'base'
+                    });
+                });
+
+                if (rackIds.length === 0) {
+                    rackSelect.innerHTML =
+                        '<option value="">אין ארונות זמינים</option>';
+                    return;
+                }
+
+                rackSelect.innerHTML =
+                    '<option value="">-- בחר ארון --</option>';
+
+                rackIds.forEach(id => {
+                    // אל תציג את ארון המקור אם אותו אתר
+                    if (id === sourceRackId && targetDC === sourceDC) return;
+
+                    const displayName = this.getRackName(id);
+                    const uSz         = this.getRackUSize(id);
+                    const count       = (racks[id] || []).length;
+                    const label = (displayName && displayName !== id)
+                        ? `${displayName} · ${uSz}U`
+                        : id;
+                    const countLabel = count > 0
+                        ? ` (${count} ציודים)` : ' (ריק)';
+
+                    const opt = document.createElement('option');
+                    opt.value       = id;
+                    opt.textContent = label + countLabel;
+                    rackSelect.appendChild(opt);
+                });
+            });
+
+        // ── מאזין: כשמשנים ארון - בדוק דריסה ──
+        document.getElementById('copyRackTargetSelect')
+            ?.addEventListener('change', (e) => {
+                const targetDCEl =
+                    document.getElementById('copyRackTargetDC');
+                const targetDC   = targetDCEl?.value || sourceDC;
+                this._onCopyRackTargetChangeByDC(e.target.value, targetDC);
+            });
+
+        // ── טריגר ראשוני: טען ארונות של האתר הנוכחי ──
+        const dcSelect = document.getElementById('copyRackTargetDC');
+        if (dcSelect) {
+            dcSelect.dispatchEvent(new Event('change'));
+        }
+    }
+
+    _onCopyRackTargetChangeByDC(rackId, targetDC) {
+        const warningEl = document.getElementById('copyRackOverwriteWarning');
+        const countEl   = document.getElementById('copyRackExistingCount');
+        const confirmEl = document.getElementById('copyRackOverwriteConfirm');
+
+        if (!rackId || !warningEl) return;
+
+        const existingCount =
+            (this.racksData[targetDC]?.[rackId] || []).length;
+
+        if (existingCount > 0) {
+            if (countEl) countEl.textContent = existingCount;
+            warningEl.style.display = 'block';
+            if (confirmEl) confirmEl.checked = false;
+        } else {
+            warningEl.style.display = 'none';
+        }
+    }
+
+    /**
+     * עדכון אזהרת דריסה כשמשנים ארון יעד
+     */
+    _onCopyRackTargetChange(value) {
+        const warningEl = document.getElementById('copyRackOverwriteWarning');
+        const countEl   = document.getElementById('copyRackExistingCount');
+        const confirmEl = document.getElementById('copyRackOverwriteConfirm');
+
+        if (!value || !warningEl) return;
+
+        // ── פיצול נכון של הערך ──
+        let targetDC, targetRackId;
+
+        if (value.startsWith('layout:')) {
+            const withoutPrefix = value.slice('layout:'.length);
+            const colonIdx      = withoutPrefix.indexOf(':');
+            if (colonIdx < 0) return;
+            targetDC     = `layout:${withoutPrefix.substring(0, colonIdx)}`;
+            targetRackId = withoutPrefix.substring(colonIdx + 1);
+        } else {
+            const colonIdx = value.indexOf(':');
+            if (colonIdx < 0) return;
+            targetDC     = value.substring(0, colonIdx);
+            targetRackId = value.substring(colonIdx + 1);
+        }
+
+        const existingCount =
+            (this.racksData[targetDC]?.[targetRackId] || []).length;
+
+        if (existingCount > 0) {
+            if (countEl) countEl.textContent = existingCount;
+            warningEl.style.display = 'block';
+            if (confirmEl) confirmEl.checked = false;
+        } else {
+            warningEl.style.display = 'none';
+        }
+    }
+
+    /**
+     * ביצוע העתקת ארון שלם
+     */
+    async _executeCopyRack(sourceRackId, sourceDataCenterType) {
+        // *** תיקון: DC נלקח מ-copyRackTargetDC ***
+        const targetDCEl   =
+            document.getElementById('copyRackTargetDC');
+        const targetDC     = targetDCEl?.value || sourceDataCenterType;
+        const targetRackId =
+            document.getElementById('copyRackTargetSelect')?.value;
+
+        const errorEl   = document.getElementById('copyRackError');
+        const submitBtn = document.getElementById('copyRackSubmitBtn');
+
+        if (!targetDC) {
+            if (errorEl) {
+                errorEl.textContent = 'יש לבחור אתר יעד';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        if (!targetRackId) {
+            if (errorEl) {
+                errorEl.textContent = 'יש לבחור ארון יעד';
+                errorEl.style.display = 'block';
+            }
+            return;
+        }
+
+        // ── בדיקת אישור דריסה ──
+        const existingCount =
+            (this.racksData[targetDC]?.[targetRackId] || []).length;
+
+        if (existingCount > 0) {
+            const confirmed =
+                document.getElementById(
+                    'copyRackOverwriteConfirm')?.checked;
+            if (!confirmed) {
+                if (errorEl) {
+                    errorEl.textContent =
+                        'יש לאשר דריסת הציוד הקיים לפני ביצוע ההעתקה';
+                    errorEl.style.display = 'block';
+                }
+                return;
+            }
+        }
+
+        if (errorEl) errorEl.style.display = 'none';
+
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> מעתיק...';
+        }
+
+        try {
+            const response = await fetch('/DataCenter/CopyRack', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sourceRackId,
+                    sourceDataCenterType,
+                    targetRackId,
+                    targetDataCenterType: targetDC,
+                    overwriteTarget: existingCount > 0
+                })
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                document.getElementById('copyRackModal')?.remove();
+                this._notify(data.message, 'success');
+
+                // ── עדכון קאש מקומי ──
+                const sourceData =
+                    this.racksData[sourceDataCenterType]
+                        ?.[sourceRackId] || [];
+
+                if (!this.racksData[targetDC])
+                    this.racksData[targetDC] = {};
+
+                this.racksData[targetDC][targetRackId] =
+                    sourceData.map(item => ({
+                        startPosition:
+                            item.startPosition ||
+                            item.StartPosition || 0,
+                        size_units:
+                            item.size_units ||
+                            item.SizeUnits || 1,
+                        equipment:
+                            item.equipment ||
+                            item.Equipment || '',
+                        type:
+                            item.type ||
+                            item.Type || 'other'
+                    }));
+
+                if (this.currentRack) {
+                    await this.showRackDetails(
+                        this.currentRack.id);
+                }
+
+            } else {
+                if (errorEl) {
+                    errorEl.textContent =
+                        data.error || 'שגיאה בהעתקת הארון';
+                    errorEl.style.display = 'block';
+                }
+            }
+        } catch (error) {
+            console.error('Error copying rack:', error);
+            if (errorEl) {
+                errorEl.textContent = `שגיאה: ${error.message}`;
+                errorEl.style.display = 'block';
+            }
+        } finally {
+            if (submitBtn && document.body.contains(submitBtn)) {
+                submitBtn.disabled = false;
+                submitBtn.innerHTML =
+                    '<i class="fas fa-clone"></i> העתק ארון';
+            }
+        }
+    }
+
+    /**
+     * קבלת שם תצוגה של אתר לפי קוד
+     * @param {string} dcType - קוד האתר (PT, RG, layout:roomId)
+     * @returns {string} - שם תצוגה
+     */
+    _getDCDisplayName(dcType) {
+        if (!dcType) return '';
+        if (dcType === 'PT') return 'פתח תקווה';
+        if (dcType === 'RG') return 'רמת גן';
+
+        if (dcType.startsWith('layout:')) {
+            const roomId   = dcType.slice('layout:'.length);
+            const roomData = this._layoutRooms?.[roomId];
+            return roomData?.siteName || roomId;
+        }
+
+        return dcType;
     }
 
     /**
@@ -7876,7 +11584,6 @@ class DataCenterManager {
         }
 
         const rackId = document.getElementById('equipmentRackId').value;
-        // תיקון: קריאה מהשדה הנסתר שמכיל את הקוד האמיתי (PT/RG)
         const dataCenterType =
             document.getElementById('equipmentDataCenterTypeInternal').value;
         const startPosition = parseInt(
@@ -7889,27 +11596,24 @@ class DataCenterManager {
             document.getElementById('originalStartPosition').value;
         const isEdit = originalStartPositionVal !== '';
 
-        const newRackIdSelect = document.getElementById('newRackIdSelect');
-        const newRackId = (isEdit && newRackIdSelect)
-            ? newRackIdSelect.value
-            : rackId;
+        // *** הוסר: newRackIdSelect - תמיד באותו ארון/אתר ***
+        const newRackId  = rackId;
+        const newDCType  = dataCenterType;
 
         try {
-            let checkUrl = `/DataCenter/CheckUPositionsAvailability` +
-                `?rackId=${newRackId}` +
-                `&dataCenterType=${dataCenterType}` +  // כעת שולח PT/RG
+            let checkUrl =
+                `/DataCenter/CheckUPositionsAvailability` +
+                `?rackId=${encodeURIComponent(newRackId)}` +
+                `&dataCenterType=${dataCenterType}` +
                 `&startPosition=${startPosition}` +
                 `&sizeUnits=${sizeUnits}`;
 
             if (isEdit) {
                 const originalEquipment =
                     document.getElementById('originalEquipment').value;
-
-                if (newRackId === rackId) {
-                    checkUrl +=
-                        `&originalStartPosition=${originalStartPositionVal}` +
-                        `&originalEquipment=${encodeURIComponent(originalEquipment)}`;
-                }
+                checkUrl +=
+                    `&originalStartPosition=${originalStartPositionVal}` +
+                    `&originalEquipment=${encodeURIComponent(originalEquipment)}`;
             }
 
             const checkResponse = await fetch(checkUrl);
@@ -7923,7 +11627,8 @@ class DataCenterManager {
             if (!checkData.isAvailable) {
                 const topPos = startPosition + sizeUnits - 1;
                 this._notify(
-                    `שגיאה: מיקום U${startPosition}–U${topPos} בארון ${this.getRackName(newRackId)} תפוס`,
+                    `שגיאה: מיקום U${startPosition}–U${topPos} ` +
+                    `בארון ${this.getRackName(newRackId)} תפוס`,
                     'error');
                 return;
             }
@@ -7933,26 +11638,26 @@ class DataCenterManager {
             if (isEdit) {
                 const originalEquipment =
                     document.getElementById('originalEquipment').value;
-
                 await this.editEquipment({
                     rackId,
-                    dataCenterType,  // כעת שולח PT/RG
+                    dataCenterType,
                     originalStartPosition: parseInt(originalStartPositionVal),
                     originalEquipment,
                     newRackId,
+                    newDataCenterType: newDCType,
                     newStartPosition: startPosition,
                     newSizeUnits: sizeUnits,
                     newEquipment: equipment
                 });
             } else {
                 await this.addEquipment(
-                    rackId, dataCenterType, startPosition, sizeUnits, equipment);
+                    rackId, dataCenterType,
+                    startPosition, sizeUnits, equipment);
             }
 
         } catch (error) {
             console.error('Error submitting equipment edit:', error);
-            this._notify(
-                `שגיאה בשמירת הציוד: ${error.message}`, 'error');
+            this._notify(`שגיאה בשמירת הציוד: ${error.message}`, 'error');
         }
     }
 
@@ -7969,23 +11674,69 @@ class DataCenterManager {
     * הוספת כפתור להוספת ציוד חדש
     */
     addEquipmentAddButton() {
-        // 1. בדיקה אם הכפתור כבר קיים
         if (document.getElementById('addEquipmentBtn')) return;
-        const buttonsContainer = document.getElementById('headerButtonsContainer');
+        const buttonsContainer =
+            document.getElementById('headerButtonsContainer');
         if (!buttonsContainer) return;
-        // 2. יצירת הכפתור (נשתמש בשם משתנה אחד עקבי)
+
         const addButton = document.createElement('button');
         addButton.id = 'addEquipmentBtn';
         addButton.className = 'add-equipment-btn';
-        addButton.innerHTML = '<i class="fas fa-plus"></i> הוסף ציוד חדש';
+        addButton.innerHTML =
+            '<i class="fas fa-plus"></i> הוסף ציוד חדש';
         addButton.onclick = () => this.showEquipmentEditModal('add');
-        // 3. התיקון: הכנסת הכפתור שיצרנו (addButton) לתוך המיכל
         buttonsContainer.insertAdjacentElement('beforeend', addButton);
-        // 4. עיצוב ה-Container (כדי שיהיו בשורה, נשתמש ב-row ולא column)
+
+        // *** הוסף: כפתור העלאת אקסל ***
+        this.addRackExcelUploadButton(); 
+
         buttonsContainer.style.display = 'flex';
-        buttonsContainer.style.flexDirection = 'row'; // שים לב: row כדי שיהיו באותה שורה
+        buttonsContainer.style.flexDirection = 'column';
         buttonsContainer.style.alignItems = 'center';
         buttonsContainer.style.gap = '10px';
+    }
+
+    /**
+     * הוספת כפתור "העתק ארון" לכותרת מודל הארון
+     * נקרא מתוך showRackDetails אחרי addEquipmentAddButton
+     */
+    addCopyRackButton() {
+        if (document.getElementById('copyRackBtn')) return;
+
+        const buttonsContainer = 
+            document.getElementById('headerButtonsContainer');
+        if (!buttonsContainer) return;
+
+        const rackId = this.currentRack?.id;
+        if (!rackId) return;
+
+        // ── כפתור העתק ארון (קיים) ──
+        const copyBtn = document.createElement('button');
+        copyBtn.id        = 'copyRackBtn';
+        copyBtn.className = 'add-equipment-btn';
+        copyBtn.style.cssText = `
+            background: linear-gradient(135deg, rgb(22 173 110), rgb(40 153 49));
+            border-color: #d97706;
+            color: white;
+        `;
+        copyBtn.innerHTML = '<i class="fas fa-clone"></i> העתק ציודי ארון';
+        copyBtn.onclick   = () => this.showCopyRackModal(rackId);
+
+        buttonsContainer.insertAdjacentElement('beforeend', copyBtn);
+
+        // ── כפתור החלף ארון (חדש) ──
+        const swapBtn = document.createElement('button');
+        swapBtn.id        = 'swapRackBtn';
+        swapBtn.className = 'add-equipment-btn';
+        swapBtn.style.cssText = `
+            background: linear-gradient(135deg, #957108, #ffc107);
+            border-color: #6366f1;
+            color: white;
+        `;
+        swapBtn.innerHTML = '<i class="fas fa-exchange-alt"></i> החלף בין ארונות';
+        swapBtn.onclick   = () => this.showSwapRackModal(rackId);
+
+        buttonsContainer.insertAdjacentElement('beforeend', swapBtn);
     }
 
     /**
@@ -8055,7 +11806,7 @@ class DataCenterManager {
             </style>
         </head>
         <body>
-            <h1>ארון ${this.currentRack.id} - באתר ${this.currentDataCenter === 'PT' ? 'פתח תקווה' : 'רמת גן'}</h1>
+            <h1>ארון ${this.currentRack.id} - באתר ${this._getDCDisplayName(this.currentDataCenter)}</h1>
             
             <div class="rack-image-container">
                 <img src="${imgData}" alt="ארון ${this.currentRack.id}" class="rack-image">
@@ -8921,6 +12672,7 @@ class DataCenterManager {
      */
     async showDataCenter(dataCenterType) {
         if (typeof dataCenterType === 'string' && dataCenterType.startsWith('layout:')) {
+            this.addScrapListButton();
             return this.showLayoutRoom(dataCenterType.slice('layout:'.length));
         }
         this.currentDataCenter = dataCenterType;
@@ -9099,8 +12851,7 @@ class DataCenterManager {
         const existing = document.getElementById('scrapConfirmDialog');
         if (existing) existing.remove();
 
-        const siteName = this.currentDataCenter === 'PT'
-            ? 'פתח תקווה' : 'רמת גן';
+        const siteName = this.getDataCenterDisplayName(this.currentDataCenter);
 
         const div = document.createElement('div');
         div.id = 'scrapConfirmDialog';
@@ -9380,8 +13131,7 @@ class DataCenterManager {
         const contentEl = document.getElementById('scrapListContent');
 
         if (titleEl) {
-            titleEl.textContent = this.currentDataCenter === 'PT'
-                ? 'פתח תקווה' : 'רמת גן';
+            titleEl.textContent = this.getDataCenterDisplayName(this.currentDataCenter);
         }
 
         contentEl.innerHTML = `
@@ -9429,17 +13179,17 @@ class DataCenterManager {
      * @private
      */
     _renderScrapList(items, container) {
-        const addButton = `
-        <button id="addManualScrapBtn"
-                onclick="dataCenterManager._showAddManualScrapDialog()"
-                style="
-                    background:#dc3545; color:white; border:none;
-                    border-radius:4px; padding:8px 14px;
-                    cursor:pointer; font-size:0.9rem;
-                    display:flex; align-items:center; gap:6px;
-                ">
-            <i class="fas fa-plus"></i> הוסף ציוד ידנית
-        </button>`;
+        const addButton = this.canEdit ? `
+            <button id="addManualScrapBtn"
+                    onclick="dataCenterManager._showAddManualScrapDialog()"
+                    style="
+                        background:#dc3545; color:white; border:none;
+                        border-radius:4px; padding:8px 14px;
+                        cursor:pointer; font-size:0.9rem;
+                        display:flex; align-items:center; gap:6px;
+                    ">
+                <i class="fas fa-plus"></i> הוסף ציוד ידנית
+            </button>` : '';
 
         if (items.length === 0) {
             container.innerHTML = `
@@ -9501,7 +13251,7 @@ class DataCenterManager {
 
             // encode בטוח לשימוש ב-data-attribute
             const safeEquipment = this._escapeHtml(item.equipment);
-            const safeRackId = this._escapeHtml(item.rackId);
+            const safeRackId = this.getRackName(item.rackId);
             const safeRemovedAt = this._escapeHtml(item.removedAt);
 
             rows += `
@@ -9542,12 +13292,13 @@ class DataCenterManager {
                 ${this._escapeHtml(item.notes) || '-'}
             </td>
             <td style="${tdStyle}; text-align:center; white-space:nowrap;">
+                ${this.canEdit ? `
                 <button class="btn-cancel"
                         style="font-size:0.8rem; padding:4px 10px;"
                         title="הסר מרשימת הגריטה (לאחר שנשלח)"
                         onclick="dataCenterManager._confirmRemoveFromScrap(this)">
                     <i class="fas fa-check"></i> טופל
-                </button>
+                </button>` : ''}
             </td>
         </tr>`;
         });
@@ -9585,6 +13336,10 @@ class DataCenterManager {
      * @param {HTMLElement} btn - כפתור "טופל" שנלחץ
      */
     _confirmRemoveFromScrap(btn) {
+        if (!this.canEdit) {
+            this._notify('אין הרשאה לביצוע פעולה זו', 'warning');
+            return;
+        }
         const row = btn.closest('tr.scrap-row');
         const equipment = row.getAttribute('data-equipment');
         const rackId = row.getAttribute('data-rack-id');
@@ -9603,8 +13358,7 @@ class DataCenterManager {
         const existing = document.getElementById('addManualScrapDialog');
         if (existing) existing.remove();
 
-        const siteName = this.currentDataCenter === 'PT'
-            ? 'פתח תקווה' : 'רמת גן';
+        const siteName = this.getDataCenterDisplayName(this.currentDataCenter);
 
         // בניית רשימת ארונות זמינים
         const racksData = this.racksData[this.currentDataCenter] || {};
@@ -10119,8 +13873,7 @@ class DataCenterManager {
             );
 
             const workbook = new ExcelJS.Workbook();
-            const siteName = this.currentDataCenter === 'PT'
-                ? 'פתח תקווה' : 'רמת גן';
+            const siteName =this.getDataCenterDisplayName(this.currentDataCenter);
             const worksheet = workbook.addWorksheet(`רשימת ציוד לגריטה - ${siteName}`);
 
             // כותרות
@@ -10156,7 +13909,7 @@ class DataCenterManager {
                     : '';
                 worksheet.addRow({
                     equipment: item.equipment || '',
-                    rackId: item.rackId || '',
+                    rackId: this.getRackName(item.rackId) || '',
                     startPosition: item.startPosition || 0,
                     sizeUnits: item.sizeUnits || 1,
                     type: typeLabels[item.type] || 'אחר',

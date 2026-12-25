@@ -888,12 +888,19 @@ class PhoneDirectoryManager {
                 return;
             }
         }
+        
+        // ── שלוף את ה-employeeId מהאיש קשר הקיים אם בעריכה ──
+        const existingContact = this.editingContactId !== null
+            ? this.phoneData.find((p, index) =>
+                (p.id || index) === this.editingContactId)
+            : null;
 
         const contactData = {
             id: this.editingContactId,
+            employeeId: existingContact?.employeeId ?? fullName,   // ← הוסף
             fullName: fullName,
             role: role,
-            division:    division, 
+            division: division,
             domain: domain,
             department: department,
             team: team,
@@ -2404,10 +2411,12 @@ class ExcelImportManager {
             if (key.startsWith('new_')) {
                 const index = parseInt(key.replace('new_', ''));
                 const user = this.newUsersData[index];
+                const fullName = user.suggestedFullName || user.englishName;
                 if (!user) return;
 
                 contactsToSave.push({
-                    fullName: user.suggestedFullName || user.englishName,
+                    employeeId: user.employeeId || fullName,
+                    fullName: fullName,
                     role: '',
                     domain: '',
                     department: '',
@@ -2425,13 +2434,14 @@ class ExcelImportManager {
                 if (!user) return;
 
                 contactsToSave.push({
-                    // שלח id כדי לעדכן את הקיים
                     id: user.existingId || null,
+                    employeeId: user.existingEmployeeId || null,
+                    userName:   user.existingUserName   || null,
                     fullName: user.suggestedFullName || user.importedEnglishName,
-                    role: '',
-                    domain: '',
-                    department: '',
-                    team: '',
+                    role: user.existingRole || '',
+                    domain: user.existingDomain || '',
+                    department: user.existingDepartment || '',
+                    team: user.existingTeam || '',
                     phoneNumber: user.suggestedPhone || '',
                     extension: user.suggestedExtension || '',
                     email: user.suggestedEmail || ''

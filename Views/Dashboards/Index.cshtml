@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="https://cdn.menoramivt.co.il/public/fonts/fonts.css">
     <link rel="stylesheet" href="/lib/font-awesome/css/all.min.css">
     <link rel="stylesheet" href="~/css/noc-portal.css">
+    <link rel="stylesheet" href="/css/RoomLayout.css" asp-append-version="true" />
     <link rel="stylesheet" href="/lib/flatpickr-4.6.13/flatpickr.min.css">
     <script src="/lib/flatpickr-4.6.13/flatpickr.min.js"></script>
     <script src="/lib/flatpickr-4.6.13/l10n/he.js"></script>
@@ -37,10 +38,39 @@
         <div class="user-menu-section">
             <div class="user-menu-section-right">
                 <div class="user-info" id="userHi">
+
                     <i class="fas fa-user-circle"></i>
+
                     <span class="user-display-name">
                         היי, @User.FindFirst("DisplayName")?.Value
                     </span>
+
+                    @if (User.HasClaim("IsImpersonating", "true"))
+                    {
+                        <span class="impersonation-badge">
+                            <i class="fas fa-user-secret"></i>
+                            מצב התחזות
+                        </span>
+
+                        <form method="post"
+                            asp-controller="Auth"
+                            asp-action="StopImpersonation"
+                            class="stop-impersonation-form"
+                            onsubmit="clearImpersonationCache()">
+
+                            @Html.AntiForgeryToken()
+
+                            <button type="submit"
+                                    class="btn-back-to-admin"
+                                    title="סיום התחזות וחזרה לחשבון המנהל">
+
+                                <i class="fas fa-undo-alt"></i>
+                                חזור לאדמין
+
+                            </button>
+                        </form>
+                    }
+
                 </div>
                 <!-- ══ כפתור מעבר לניהול - Admin/NOC בלבד ══ -->
                 @if (User.IsInRole("Admin"))
@@ -96,7 +126,7 @@
     </div>
     <!-- תוכן הדף יוכנס דינמית על ידי DashboardsManager -->
     <script src="/js/UserSettingsManager.js"></script>
-    <script src="~/js/DashboardsManager.js" asp-append-version="true"></script>
+    <script src="~/js/DashboardsManager.js"asp-append-version="true"></script>
     <script src="~/js/message-popup.js"></script>
 </body>
 

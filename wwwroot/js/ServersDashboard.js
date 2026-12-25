@@ -20,7 +20,9 @@ class ServersDashboard {
             bootType: 'all',
             domain: 'all',
             canShutdown: 'all',
+            shutdownStatus: 'all',
             catalogNumber: 'all',
+            isHidden: 'all',
         };
         this.sortColumn = 'name'
         this.sortDirection = 'asc';
@@ -33,6 +35,11 @@ class ServersDashboard {
         this.LS_SORT = 'srvSort_v1';
         this.LS_VIEW = 'srvView_v1';
         this.LS_PAGE_SIZE = 'srvPageSize_v1';
+
+        this.LS_COL_ORDER   = 'srvColOrder_v1';
+        this.LS_COL_VISIBLE = 'srvColVisible_v1';
+
+        this._serverColDefs = null; // הגדרות עמודות מהשרת
 
         // ─── שחזר העדפות ───
         this._loadPreferences();
@@ -52,6 +59,12 @@ class ServersDashboard {
         this.bigFixError = null;
         this.BF_REFRESH_MS = 10 * 60 * 1000; // רענון כל 10 דקות
 
+        // ─── API Sync (Nutanix / OpenShift) ───
+        this.apiSyncData    = null;
+        this.apiSyncLoaded  = false;
+        this.apiSyncLoading = false;
+        this.apiSyncError   = null;
+
         this._pingCache = {};
         this._openFilterPopupKey = null;
     }
@@ -70,13 +83,15 @@ class ServersDashboard {
         this.bindEvents();
         await this.loadData();
         // ─── בדוק אם יש פילטר ממתין מקטלוג המערכות ───
-        this._applyPendingFilter()
+        this._applyPendingFilter();
 
-        // ─── טען BigFix בנפרד (לא חוסם את הטעינה הראשית) ───
-        window._srvDashboard = this; // ← נדרש לכפתורי רענון
-        this.loadBigFixData(false);  // ← טעינה ראשונית
+        // ─── טען הגדרות עמודות מהשרת ───
+        await this._loadColumnDefinitionsFromServer();
+
+        window._srvDashboard = this;
+        this.loadBigFixData(false);
+        this.loadNutanixApiSyncData(false);
         await this._loadCurrentUser();
-
     }
 
     // ══════════════════════════════════════════════════════════
@@ -185,30 +200,269 @@ class ServersDashboard {
             }
 
             this.allServers = data.servers || [];
+            await this._syncSystemStatusFromCatalog();
+
+            // ─── הצג נתונים מיד ───────────────────────────────────
             this.applyFiltersAndSort();
             this.renderContent();
             this.updateStats();
             this.showLoading(false);
 
             if (forceImport) {
-                this.showToast(
-                    `✅ יובאו ${data.count} שרתים מהקובץ`,
-                    'success'
-                );
+                this.showToast(`✅ יובאו ${data.count} שרתים מהקובץ`, 'success');
+            }
+            if (buildFromSources) {
+                this.showToast(`נבנו ${data.count} שרתים מקבצי המקור`, 'success');
             }
 
-            if (buildFromSources) {
-                this.showToast(
-                    `✅ נבנו ${data.count} שרתים מקבצי המקור`,
-                    'success'
-                );
-            }
+            // ─── מילוי ברקע - ללא חסימה ───────────────────────────
+            this._fillMissingManagersFromCatalog().then(() => {
+                this._autoFillMissingOrgInfo().then(() => {
+                    // ── רענן שקט רק אם היו שינויים ──────────────
+                    this.applyFiltersAndSort();
+                    this.renderContent();
+                    this.updateStats();
+                });
+            }).catch(err => {
+                console.warn('Background fill error:', err);
+            });
 
         } catch (err) {
             console.error('loadData error:', err);
             this.showLoading(false);
             this.showError('שגיאה בטעינת הנתונים: ' + err.message);
         }
+    }
+
+    async _getSystemStatusFromCatalog(catalogNumber) {
+        if (!catalogNumber || catalogNumber.trim() === '') return null;
+        
+        const catalog = await this._loadSystemsCatalog();
+        const match = catalog.find(s =>
+            String(s.number || '').trim() === String(catalogNumber).trim()
+        );
+        
+        return match?.status || null;
+    }
+
+    async _syncSystemStatusFromCatalog() {
+        // שלוף שרתים שיש להם catalogNumber
+        const serversWithCatalog = this.allServers.filter(s =>
+            s.catalogNumber && s.catalogNumber.trim() !== ''
+        );
+        
+        if (serversWithCatalog.length === 0) return;
+        
+        try {
+            const catalog = await this._loadSystemsCatalog();
+            
+            if (!catalog || catalog.length === 0) return;
+            
+            // בנה מפה: catalogNumber → status
+            const statusMap = {};
+            catalog.forEach(c => {
+                if (c.number) {
+                    statusMap[String(c.number).trim()] = c.status || '';
+                }
+            });
+            
+            // עדכן systemStatus לפי הקטלוג
+            serversWithCatalog.forEach(srv => {
+                const catalogNum = String(srv.catalogNumber || '').trim();
+                const catalogStatus = statusMap[catalogNum];
+                
+                if (catalogStatus !== undefined) {
+                    // עדכן רק בזיכרון - לא שמור לשרת
+                    srv._systemStatusFromCatalog = catalogStatus;
+                }
+            });
+            
+        } catch (err) {
+            console.warn('_syncSystemStatusFromCatalog error:', err);
+        }
+    }
+    async _fillMissingManagersFromCatalog() {
+        // ─── בדוק אם יש שרתים שחסר להם מנהל אך יש להם קטלוג ───
+        const needsFill = this.allServers.filter(s =>
+            s.catalogNumber &&
+            s.catalogNumber.trim() !== '' &&
+            (!s.systemManager || s.systemManager.trim() === '')
+        );
+
+        if (needsFill.length === 0) return;
+
+        try {
+            const catalog = await this._loadSystemsCatalog();
+            if (!catalog || catalog.length === 0) return;
+
+            // ─── בנה מפה: catalogNumber → systemManager ───
+            const catalogMap = {};
+            catalog.forEach(c => {
+                if (c.number && c.systemManager) {
+                    catalogMap[String(c.number).trim()] = c.systemManager;
+                }
+            });
+
+            // ─── מלא שרתים חסרים ───
+            const toUpdate = [];
+
+            needsFill.forEach(srv => {
+                const manager = catalogMap[String(srv.catalogNumber).trim()];
+                if (manager) {
+                    srv.systemManager = manager;
+                    toUpdate.push({
+                        serverName: srv.name,
+                        systemManager: manager
+                    });
+                }
+            });
+
+            if (toUpdate.length === 0) return;
+
+            // ─── שמור לשרת בבת אחת (UpdateMultipleServers) ───
+            const serverNames = toUpdate.map(u => u.serverName);
+            const firstManager = toUpdate[0].systemManager;
+
+            // אם כל השרתים קיבלו אותו מנהל - שמור בבת אחת
+            // אחרת - שמור כל אחד בנפרד
+            const byManager = {};
+            toUpdate.forEach(u => {
+                if (!byManager[u.systemManager]) {
+                    byManager[u.systemManager] = [];
+                }
+                byManager[u.systemManager].push(u.serverName);
+            });
+
+            for (const [manager, names] of Object.entries(byManager)) {
+                await fetch('/Servers/UpdateMultipleServers', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    body: JSON.stringify({
+                        serverNames: names,
+                        updates: { systemManager: manager }
+                    })
+                });
+            }
+
+            console.log(`✅ מולאו ${toUpdate.length} מנהלי מערכת לפי קטלוג`);
+
+        } catch (err) {
+            console.warn('_fillMissingManagersFromCatalog error:', err);
+        }
+    }
+
+    async _autoFillMissingOrgInfo() {
+        // מלא שיוך ארגוני רק לשרתים שיש להם catalogNumber ו-systemManager
+        // אבל חסרים team/department/domain
+        const needsFill = this.allServers.filter(s =>
+            s.systemManager &&
+            s.systemManager.trim().length >= 2 &&
+            s.catalogNumber &&
+            s.catalogNumber.trim() !== '' &&
+            (!s.team || !s.department || !s.domain)
+        );
+
+        if (needsFill.length === 0) return;
+
+        // אסוף מנהלים ייחודיים
+        uniqueManagers = [...new Set(
+            needsFill.map(s => {
+                const m = s.systemManager.trim();
+                const slashIdx = m.indexOf('/');
+                return slashIdx >= 0 ? m.substring(slashIdx + 1).trim() : m;
+            })
+        )];
+
+        const managerOrgMap = {};
+
+        // שלח בקשות מקביל עם מגבלה של 5 בו-זמנית
+        const BATCH_SIZE = 5;
+        for (let i = 0; i < uniqueManagers.length; i += BATCH_SIZE) {
+            const batch = uniqueManagers.slice(i, i + BATCH_SIZE);
+            await Promise.allSettled(batch.map(async (managerName) => {
+                try {
+                    const res = await fetch(
+                        `/PhoneDirectory/GetEmployeeOrgInfo?name=${encodeURIComponent(managerName)}`,
+                        { credentials: 'include' }
+                    );
+                    const data = await res.json();
+                    if (data.success && data.employee) {
+                        managerOrgMap[managerName] = {
+                            team: data.employee.team || '',
+                            department: data.employee.department || '',
+                            domain: data.employee.domain || '',
+                        };
+                    }
+                } catch (err) {
+                    // שגיאה שקטה - לא מפריעה לטעינה
+                }
+            }));
+        }
+
+        if (Object.keys(managerOrgMap).length === 0) return;
+
+        // עדכן שרתים חסרים
+        const toUpdate = [];
+        needsFill.forEach(srv => {
+            const orgInfo = managerOrgMap[srv.systemManager.trim()];
+            if (!orgInfo) return;
+
+            let changed = false;
+            const updates = {};
+
+            if (!srv.team && orgInfo.team) {
+                srv.team = orgInfo.team;
+                updates.team = orgInfo.team;
+                changed = true;
+            }
+            if (!srv.department && orgInfo.department) {
+                srv.department = orgInfo.department;
+                updates.department = orgInfo.department;
+                changed = true;
+            }
+            if (!srv.domain && orgInfo.domain) {
+                srv.domain = orgInfo.domain;
+                updates.domain = orgInfo.domain;
+                changed = true;
+            }
+
+            if (changed) {
+                toUpdate.push({ serverName: srv.name, updates });
+            }
+        });
+
+        if (toUpdate.length === 0) return;
+
+        // שמור לשרת בקבוצות
+        const SAVE_BATCH = 20;
+        for (let i = 0; i < toUpdate.length; i += SAVE_BATCH) {
+            const batch = toUpdate.slice(i, i + SAVE_BATCH);
+            // קבץ לפי עדכונים זהים
+            const byUpdates = {};
+            batch.forEach(item => {
+                const key = JSON.stringify(item.updates);
+                if (!byUpdates[key]) {
+                    byUpdates[key] = {
+                        serverNames: [],
+                        updates: item.updates
+                    };
+                }
+                byUpdates[key].serverNames.push(item.serverName);
+            });
+
+            await Promise.allSettled(
+                Object.values(byUpdates).map(group =>
+                    fetch('/Servers/UpdateMultipleServers', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        credentials: 'include',
+                        body: JSON.stringify(group)
+                    })
+                )
+            );
+        }
+        console.log(`מולאו נתונים ארגוניים עבור ${toUpdate.length} שרתים`);
     }
 
     // ══════════════════════════════════════════════════════════
@@ -289,7 +543,6 @@ class ServersDashboard {
         }
     }
 
-    // הוסף פונקציה חדשה לשני הקבצים:
     _normalizeDeptValue(value) {
         if (!value) return '';
         return value
@@ -333,8 +586,14 @@ class ServersDashboard {
 
         for (const managerName of managers) {
             try {
+                // ─── חלץ רק את החלק שאחרי "/" ───
+                const slashIdx = managerName.indexOf('/');
+                const cleanName = slashIdx >= 0
+                    ? managerName.substring(slashIdx + 1).trim()
+                    : managerName;
+                
                 const res = await fetch(
-                    `/PhoneDirectory/GetEmployeeOrgInfo?name=${encodeURIComponent(managerName)}`,
+                    `/PhoneDirectory/GetEmployeeOrgInfo?name=${encodeURIComponent(cleanName)}`,
                     { credentials: 'include' }
                 );
                 const data = await res.json();
@@ -400,7 +659,7 @@ class ServersDashboard {
                     plannedChanges.push({
                         serverName: srv.name,
                         field: '',
-                        fieldLabel: 'מנהל מערכת',
+                        fieldLabel: 'מנהל השרת',
                         oldVal: '',
                         newVal: 'מנהל לא נמצא',
                         manager: managerName,
@@ -760,7 +1019,7 @@ class ServersDashboard {
                 <div style="font-size:0.78rem;font-weight:600;color:#777;
                             margin-bottom:8px;display:flex;align-items:center;gap:6px">
                     <i class="fas fa-eye" style="color:#6366f1"></i>
-                    שינויים לפי מנהל מערכת (בחר אילו שינויים להחיל):
+                    שינויים לפי מנהל השרת (בחר אילו שינויים להחיל):
                 </div>
                 <div style="overflow-x:auto;border-radius:8px;
                             border:1px solid rgba(255,255,255,0.07)">
@@ -1384,7 +1643,7 @@ class ServersDashboard {
             wsAll.columns = [
                 { header: 'שם שרת', key: 'serverName', width: 28 },
                 { header: 'סביבה', key: 'environment', width: 12 },
-                { header: 'מנהל מערכת', key: 'manager', width: 22 },
+                { header: 'מנהל השרת', key: 'manager', width: 22 },
                 { header: 'מנהל נמצא', key: 'managerFound', width: 12 },
                 { header: 'שדה', key: 'field', width: 12 },
                 { header: 'ערך קיים', key: 'oldVal', width: 28 },
@@ -1531,7 +1790,7 @@ class ServersDashboard {
             wsChanges.columns = [
                 { header: 'שם שרת', key: 'serverName', width: 28 },
                 { header: 'סביבה', key: 'environment', width: 12 },
-                { header: 'מנהל מערכת', key: 'manager', width: 22 },
+                { header: 'מנהל השרת', key: 'manager', width: 22 },
                 { header: 'שדה', key: 'field', width: 12 },
                 { header: 'ערך קיים', key: 'oldVal', width: 28 },
                 { header: 'ערך חדש', key: 'newVal', width: 28 },
@@ -1645,7 +1904,7 @@ class ServersDashboard {
             });
 
             wsGrouped.columns = [
-                { header: 'מנהל מערכת', key: 'manager', width: 22 },
+                { header: 'מנהל השרת', key: 'manager', width: 22 },
                 { header: 'מספר רשומות', key: 'count', width: 14 },
                 { header: 'שדה', key: 'field', width: 12 },
                 { header: 'ערך קיים', key: 'oldVal', width: 28 },
@@ -2038,10 +2297,19 @@ class ServersDashboard {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // Auto-fill שיוך ארגוני לפי שם מנהל מערכת
+    // Auto-fill שיוך ארגוני לפי שם מנהל השרת
     // ══════════════════════════════════════════════════════════════
     async _autoFillOrgInfo(managerName, prefix = 'srvEdit') {
         if (!managerName || managerName.trim().length < 2) return;
+        
+        // ─── חלץ רק את החלק שאחרי "/" אם קיים ───
+        const slashIdx = managerName.indexOf('/');
+        const cleanManagerName = slashIdx >= 0
+            ? managerName.substring(slashIdx + 1).trim()
+            : managerName.trim();
+        
+        if (!cleanManagerName || cleanManagerName.length < 2) return;
+        managerName = cleanManagerName;
 
         const btn = document.getElementById(`${prefix}AutoFillBtn`);
         if (btn) {
@@ -2165,6 +2433,11 @@ class ServersDashboard {
             ${v || '— לא הוגדר —'}
         </option>`).join('');
 
+        const shutdownStatusOptions = ['דולק', 'כבוי', 'נמחק', '']
+            .map(v => `<option value="${v}"
+                ${server.shutdownStatus === v ? 'selected' : ''}>
+                ${v || '— לא הוגדר —'}
+            </option>`).join('');
         const modal = document.createElement('div');
         modal.id = 'srvEditModal';
         modal.className = 'srv-modal-overlay';
@@ -2317,12 +2590,14 @@ class ServersDashboard {
                         מספר קטלוג
                     </label>
                     <input type="text"
-                           id="srvEditCatalog"
-                           class="srv-edit-input"
-                           value="${this.escHtml(
-            server.catalogNumber || ''
-        )}"
-                           placeholder="מספר קטלוג..."/>
+                        id="srvEditCatalog"
+                        class="srv-edit-input"
+                        value="${this.escHtml(server.catalogNumber || '')}"
+                        placeholder="מספר קטלוג..."
+                        readonly
+                        style="opacity:0.6;cursor:not-allowed;
+                                background:rgba(255,255,255,0.02);"
+                        title="מספר קטלוג מתמלא אוטומטית לפי שם המערכת"/>
                 </div>
             </div>
 
@@ -2331,7 +2606,11 @@ class ServersDashboard {
                 <div class="srv-edit-field srv-edit-field-wide">
                     <label class="srv-edit-label">
                         <i class="fas fa-user-tie"></i>
-                        מנהל מערכת
+                        מנהל השרת
+                        <span id="srvEditManagerRequired"
+                            style="color:#ef4444;margin-right:3px;
+                                    display:${server.shutdownStatus === 'כבוי' ? 'none' : 'inline'}"
+                            title="לא ניתן לנקות אלא אם השרת כבוי">*</span>
                         <button type="button"
                                 id="srvEditAutoFillBtn"
                                 class="srv-autofill-btn"
@@ -2424,11 +2703,21 @@ class ServersDashboard {
                 <div class="srv-edit-field">
                     <label class="srv-edit-label">
                         <i class="fas fa-toggle-on"></i>
-                        ניתן לכבות
+                        האם ניתן לכבות?
                     </label>
                     <select id="srvEditShutdown"
                             class="srv-select srv-edit-select">
                         ${shutdownOptions}
+                    </select>
+                </div>
+                <div class="srv-edit-field">
+                    <label class="srv-edit-label">
+                        <i class="fas fa-power-off"></i>
+                        מצב שרת
+                    </label>
+                    <select id="srvEditShutdownStatus"
+                            class="srv-select srv-edit-select">
+                        ${shutdownStatusOptions}
                     </select>
                 </div>
             </div>
@@ -2461,16 +2750,68 @@ class ServersDashboard {
         )}</textarea>
             </div>
 
-            <!-- ── מידע על עדכון אחרון ── -->
+            <!-- ── מידע על עדכון אחרון + היסטוריית שינויים ── -->
             ${server.lastUpdated ? `
             <div class="srv-edit-last-update">
                 <i class="fas fa-clock"></i>
                 עדכון אחרון: ${this.escHtml(server.lastUpdated)}
                 ${server.updatedBy
-                    ? `על ידי <strong>
-                           ${this.escHtml(server.updatedBy)}
-                       </strong>`
+                    ? `על ידי <strong>${this.escHtml(server.updatedBy)}</strong>`
                     : ''}
+            </div>` : ''}
+
+            ${(server.editHistory && server.editHistory.length > 0) ? `
+            <div class="srv-edit-history-wrap" id="srvEditHistoryWrap">
+                <button class="srv-edit-history-toggle" id="srvEditHistoryToggle"
+                        type="button">
+                    <i class="fas fa-history"></i>
+                    היסטוריית שינויים
+                    <span class="srv-edit-history-badge">
+                        ${server.editHistory.length}
+                    </span>
+                    <i class="fas fa-chevron-down srv-edit-history-chevron"
+                    id="srvEditHistoryChevron"></i>
+                </button>
+                <div class="srv-edit-history-list" id="srvEditHistoryList"
+                    style="display:none">
+                    ${server.editHistory.slice(0, 20).map((entry, eIdx) => `
+                    <div class="srv-edit-history-entry ${eIdx === 0 ? 'srv-edit-history-entry-latest' : ''}">
+                        <div class="srv-edit-history-entry-header">
+                            <span class="srv-edit-history-ts">
+                                <i class="fas fa-clock"></i>
+                                ${this.escHtml(this._formatEditHistoryDate(entry.timestamp))}
+                            </span>
+                            <span class="srv-edit-history-user">
+                                <i class="fas fa-user"></i>
+                                ${this.escHtml(entry.user || '')}
+                            </span>
+                            <span class="srv-edit-history-count">
+                                ${entry.changes?.length || 0} שינויים
+                            </span>
+                        </div>
+                        <div class="srv-edit-history-changes">
+                            ${(entry.changes || []).map(c => `
+                            <div class="srv-edit-history-change">
+                                <span class="srv-edit-history-field">
+                                    ${this.escHtml(c.label || c.field || '')}:
+                                </span>
+                                <span class="srv-edit-history-old">
+                                    ${this.escHtml(c.oldValue || '(ריק)')}
+                                </span>
+                                <i class="fas fa-arrow-left srv-edit-history-arrow"></i>
+                                <span class="srv-edit-history-new">
+                                    ${this.escHtml(c.newValue || '(ריק)')}
+                                </span>
+                            </div>`).join('')}
+                        </div>
+                    </div>`).join('')}
+                    ${server.editHistory.length > 20 ? `
+                    <div style="text-align:center;padding:8px;
+                                font-size:0.75rem;color:#555;
+                                font-style:italic">
+                        ועוד ${server.editHistory.length - 20} רשומות...
+                    </div>` : ''}
+                </div>
             </div>` : ''}
 
         </div>
@@ -2491,6 +2832,77 @@ class ServersDashboard {
     </div>`;
 
         document.body.appendChild(modal);
+        // ─── לוגיקת ניקוי מנהל השרת לפי מצב שרת ───────────────────
+        const _updateManagerClearBtn = () => {
+            const statusSel  = document.getElementById('srvEditShutdownStatus');
+            const managerInp = document.getElementById('srvEditManager');
+            const requiredBadge = document.getElementById('srvEditManagerRequired');
+
+            console.log(statusSel)
+            if (!statusSel || !managerInp) return;
+
+            const isOff = statusSel.value === 'כבוי';
+
+            // ── הצג/הסתר כוכבית חובה ──
+            if (requiredBadge) {
+                requiredBadge.style.display = isOff ? 'none' : 'inline';
+            }
+
+            // ── הוסף/הסתר כפתור ניקוי ──
+            let clearBtn = document.getElementById('srvEditManagerClearBtn');
+
+            if (isOff) {
+                if (!clearBtn) {
+                    clearBtn = document.createElement('button');
+                    clearBtn.id        = 'srvEditManagerClearBtn';
+                    clearBtn.type      = 'button';
+                    clearBtn.className = 'srv-autofill-btn';
+                    clearBtn.style.cssText = `
+                        background: rgba(239,68,68,0.12);
+                        border-color: rgba(239,68,68,0.3);
+                        color: #fca5a5;
+                        margin-right: 3px;`;
+                    clearBtn.title     = 'נקה מנהל השרת (מותר כי השרת כבוי)';
+                    clearBtn.innerHTML = '<i class="fas fa-user-slash"></i>';
+
+                    clearBtn.addEventListener('click', () => {
+                        if (managerInp) {
+                            managerInp.value = '';
+                            managerInp.focus();
+                            this.showToast('מנהל השרת נוקה', 'info');
+                        }
+                    });
+
+                    // ─── הכנס לפני ה-input ───
+                    managerInp.parentNode?.insertBefore(clearBtn, managerInp);
+                }
+                clearBtn.style.display = 'inline-flex';
+
+            } else {
+                if (clearBtn) clearBtn.style.display = 'none';
+            }
+        };
+
+        // ─── הפעל מיד בטעינה ───
+        _updateManagerClearBtn();
+
+        // ─── הפעל בשינוי מצב שרת ───
+        document.getElementById('srvEditShutdownStatus')
+            ?.addEventListener('change', _updateManagerClearBtn);
+
+        // ─── Toggle היסטוריה ───────────────────────────────────────
+        document.getElementById('srvEditHistoryToggle')
+            ?.addEventListener('click', () => {
+                const list    = document.getElementById('srvEditHistoryList');
+                const chevron = document.getElementById('srvEditHistoryChevron');
+                if (!list) return;
+                const isOpen = list.style.display !== 'none';
+                list.style.display    = isOpen ? 'none' : 'block';
+                if (chevron) {
+                    chevron.style.transform = isOpen
+                        ? 'rotate(0deg)' : 'rotate(180deg)';
+                }
+            });
 
         // ─── אתחל combobox שם מערכת ───────────────────────────────
         this._initSystemNameCombo(
@@ -2500,6 +2912,8 @@ class ServersDashboard {
             'srvEditSystemNameLoading',
             'srvEditSystemNameChevron'
         );
+        // ─── כשבוחרים שם מערכת - מלא מנהל השרת אוטומטית ───
+        this._watchSystemNameForManager('srvEditSystemName', 'srvEditManager', 'srvEdit');
 
         // ─── אירועים ─────────────────────────────────────────
         const closeModal = () => {
@@ -2521,14 +2935,14 @@ class ServersDashboard {
                 this._saveServerEdit(serverName, modal)
             );
 
-        // ─── Auto-fill לפי מנהל מערכת ────────────────────────────────
+        // ─── Auto-fill לפי מנהל השרת ────────────────────────────────
         document.getElementById('srvEditAutoFillBtn')
             ?.addEventListener('click', () => {
                 const name = document
                     .getElementById('srvEditManager')?.value?.trim();
                 name
                     ? this._autoFillOrgInfo(name, 'srvEdit')
-                    : this.showToast('הזן שם מנהל מערכת תחילה', 'info');
+                    : this.showToast('הזן שם מנהל השרת תחילה', 'info');
             });
 
         document.getElementById('srvEditManager')
@@ -2544,6 +2958,112 @@ class ServersDashboard {
             `.srv-tr[data-name="${this.escHtml(serverName)}"]`
         );
         if (row) row.classList.add('srv-tr-editing');
+    }
+
+    // ─── פורמט תאריך היסטוריית שינויים ────────────────────────
+    // "2026-11-29 11:57" → "29/11/2026 11:57"
+    _formatEditHistoryDate(dateStr) {
+        if (!dateStr) return '';
+
+        const value = String(dateStr).trim();
+
+        const match = value.match(
+            /^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})/
+        );
+
+        if (match) {
+            const [, year, month, day, hour, minute] = match;
+            return `${day}/${month}/${year} ${hour}:${minute}`;
+        }
+
+        // fallback לתאריכים בפורמט אחר
+        const parsed = new Date(value);
+        if (isNaN(parsed.getTime())) return value;
+
+        const day = parsed.getDate().toString().padStart(2, '0');
+        const month = (parsed.getMonth() + 1).toString().padStart(2, '0');
+        const year = parsed.getFullYear();
+        const hour = parsed.getHours().toString().padStart(2, '0');
+        const minute = parsed.getMinutes().toString().padStart(2, '0');
+
+        console.log(`${day}/${month}/${year} ${hour}:${minute}`)
+        return `${day}/${month}/${year} ${hour}:${minute}`;
+    }
+
+    async _watchSystemNameForManager(systemNameInputId, managerInputId, prefix) {
+        const systemInput = document.getElementById(systemNameInputId);
+        const managerInput = document.getElementById(managerInputId);
+        if (!systemInput || !managerInput) return;
+
+        // ─── קבע את ה-modalId לפי ה-prefix ───
+        const modalId = prefix === 'srvEdit' ? 'srvEditModal' : 'srvAddModal';
+
+        let lastValue = systemInput.value;
+
+        const checkAndFill = async () => {
+            const currentValue = systemInput.value.trim();
+            if (currentValue === lastValue) return;
+            lastValue = currentValue;
+
+            if (!currentValue) return;
+
+            try {
+                const catalog = await this._loadSystemsCatalog();
+                const match = catalog.find(s =>
+                    (s.name || '').toLowerCase() === currentValue.toLowerCase()
+                );
+
+                // ─── מלא מספר קטלוג (read-only) ───
+                const catalogInput = document.getElementById(`${prefix}Catalog`);
+                if (catalogInput && match?.number) {
+                    catalogInput.value = String(match.number);
+                    catalogInput.classList.add('srv-autofilled');
+                    setTimeout(() =>
+                        catalogInput.classList.remove('srv-autofilled'), 2500);
+                }
+
+                // ─── מלא מנהל השרת אם ריק ───
+                if (match?.systemManager && managerInput) {
+                    const currentManager = managerInput.value.trim();
+                    if (!currentManager) {
+                        // ─── חלץ רק את החלק שאחרי "/" ───
+                        const rawManager = match.systemManager;
+                        const slashIdx = rawManager.indexOf('/');
+                        const cleanManager = slashIdx >= 0
+                            ? rawManager.substring(slashIdx + 1).trim()
+                            : rawManager;
+                        
+                        managerInput.value = cleanManager;
+                        managerInput.classList.add('srv-autofilled');
+                        setTimeout(() =>
+                            managerInput.classList.remove('srv-autofilled'), 2500);
+
+                        // ─── הפעל auto-fill ארגוני לפי המנהל ───
+                        await this._autoFillOrgInfo(match.systemManager, prefix);
+                    }
+                }
+            } catch (err) {
+                console.warn('_watchSystemNameForManager error:', err);
+            }
+        };
+
+        // ─── בדוק כל 300ms אם הערך השתנה ───
+        const interval = setInterval(() => {
+            if (!document.getElementById(systemNameInputId)) {
+                clearInterval(interval);
+                return;
+            }
+            checkAndFill();
+        }, 300);
+
+        // ─── נקה כשהמודל נסגר ───
+        const observer = new MutationObserver(() => {
+            if (!document.getElementById(modalId)) {
+                clearInterval(interval);
+                observer.disconnect();
+            }
+        });
+        observer.observe(document.body, { childList: true });
     }
 
     // הוסף כפונקציה חדשה בקלאס, לפני addStyles()
@@ -2592,7 +3112,7 @@ class ServersDashboard {
                         שם נוכחי:
                     </div>
                     <div style="font-size:0.9rem;font-weight:700;
-                                color:#e0e0e0;font-family:monospace">
+                                font-family:monospace">
                         ${this.escHtml(currentName)}
                     </div>
                 </div>
@@ -2957,7 +3477,7 @@ class ServersDashboard {
                         border-bottom:1px solid rgba(255,255,255,0.04);
                         transition:background 0.12s;gap:8px">
                 <div style="flex:1;min-width:0">
-                    <div style="font-size:0.82rem;color:#e0e0e0;
+                    <div style="font-size:0.82rem;
                                 white-space:nowrap;overflow:hidden;
                                 text-overflow:ellipsis">
                         ${highlight(name)}
@@ -3217,41 +3737,132 @@ class ServersDashboard {
         try {
             const payload = {
                 serverName,
-                environment: document.getElementById('srvEditEnv')
-                    ?.value ?? null,
-                isVirtual: document.getElementById('srvEditVirtual')
-                    ?.value ?? null,
-                systemStatus: document.getElementById('srvEditStatus')
-                    ?.value ?? null,
-                isHealthy: document.getElementById('srvEditHealthy')
-                    ?.value ?? null,
-                os: document.getElementById('srvEditOs')
-                    ?.value?.trim() ?? null,
-                hardwareVendor: document.getElementById('srvEditVendor')
-                    ?.value?.trim() ?? null,
-                systemName: document.getElementById('srvEditSystemName')
-                    ?.value?.trim() ?? null,
-                catalogNumber: document.getElementById('srvEditCatalog')
-                    ?.value?.trim() ?? null,
-                systemManager: document.getElementById('srvEditManager')
-                    ?.value?.trim() ?? null,
-                team: document.getElementById('srvEditTeam')
-                    ?.value?.trim() ?? null,
-                department: document.getElementById('srvEditDept')
-                    ?.value?.trim() ?? null,
-                domain: document.getElementById('srvEditDomain')
-                    ?.value?.trim() ?? null,
-                scannedVia: document.getElementById('srvEditIp')
-                    ?.value?.trim() ?? null,
-                bootType: document.getElementById('srvEditBootType')
-                    ?.value?.trim() ?? null,
-                canShutdown: document.getElementById('srvEditShutdown')
-                    ?.value ?? null,
-                notes: document.getElementById('srvEditNotes')
-                    ?.value?.trim() ?? null,
-                mappingNotes: document.getElementById('srvEditMappingNotes')
-                    ?.value?.trim() ?? null,
+                environment: document.getElementById('srvEditEnv')?.value ?? null,
+                isVirtual: document.getElementById('srvEditVirtual')?.value ?? null,
+                systemStatus: document.getElementById('srvEditStatus')?.value ?? null,
+                isHealthy: document.getElementById('srvEditHealthy')?.value ?? null,
+                os: document.getElementById('srvEditOs')?.value?.trim() ?? null,
+                hardwareVendor: document.getElementById('srvEditVendor')?.value?.trim() ?? null,
+                systemName: document.getElementById('srvEditSystemName')?.value?.trim() ?? null,
+                catalogNumber: document.getElementById('srvEditCatalog')?.value?.trim() ?? null,
+                systemManager: (() => {
+                    const val        = document.getElementById('srvEditManager')?.value?.trim() ?? '';
+                    const statusSel  = document.getElementById('srvEditShutdownStatus')?.value ?? '';
+                    const isOff      = statusSel === 'כבוי';
+
+                    // ─── אם לא כבוי ולא מנהל - שמור את הערך הקיים ───
+                    if (!isOff && val === '') {
+                        const srv = this.allServers.find(s => s.name === serverName);
+                        return srv?.systemManager ?? null;
+                    }
+                    return val || null;
+                })(),
+                team: document.getElementById('srvEditTeam')?.value?.trim() ?? null,
+                department: document.getElementById('srvEditDept')?.value?.trim() ?? null,
+                domain: document.getElementById('srvEditDomain')?.value?.trim() ?? null,
+                scannedVia: document.getElementById('srvEditIp')?.value?.trim() ?? null,
+                bootType: document.getElementById('srvEditBootType')?.value?.trim() ?? null,
+                canShutdown: document.getElementById('srvEditShutdown')?.value ?? null,
+                shutdownStatus: document.getElementById('srvEditShutdownStatus')?.value ?? null,
+                notes: document.getElementById('srvEditNotes')?.value?.trim() ?? null,
+                mappingNotes: document.getElementById('srvEditMappingNotes')?.value?.trim() ?? null,
             };
+
+            // ─── ולידציה: מנהל שרת חובה אם לא כבוי ───────────────────
+            const shutdownStatusVal = document.getElementById('srvEditShutdownStatus')
+                ?.value ?? '';
+            const managerVal = document.getElementById('srvEditManager')
+                ?.value?.trim() ?? '';
+
+            if (shutdownStatusVal !== 'כבוי' && managerVal === '') {
+                // ─── בדוק אם המנהל היה ריק מלכתחילה (לא נמחק כרגע) ───
+                const originalSrv = this.allServers.find(s => s.name === serverName);
+                const originalManager = (originalSrv?.systemManager ?? '').trim();
+
+                if (originalManager !== '' && managerVal === '') {
+                    this.showToast(
+                        '⚠️ לא ניתן לנקות מנהל השרת',
+                        'error',
+                        4000
+                    );
+                    if (saveBtn) {
+                        saveBtn.disabled = false;
+                        saveBtn.innerHTML = '<i class="fas fa-save"></i> שמור שינויים';
+                    }
+                    return;
+                }
+            }
+
+            // ─── רישום שינויים לפני שמירה ───
+            const srv = this.allServers.find(s => s.name === serverName);
+            let newHistoryEntry = null;
+            if (srv) {
+                const changes = [];
+                const fieldLabels = {
+                    environment:   'סביבה',
+                    isVirtual:     'סוג שרת',
+                    systemStatus:  'סטטוס מערכת',
+                    isHealthy:     'תקינות',
+                    os:            'מערכת הפעלה',
+                    hardwareVendor:'יצרן חומרה',
+                    systemName:    'שם מערכת',
+                    catalogNumber: 'מספר קטלוג',
+                    systemManager: 'מנהל השרת',
+                    team:          'צוות',
+                    department:    'מחלקה',
+                    domain:        'תחום',
+                    scannedVia:    'כתובת IP',
+                    bootType:      'סוג אתחול',
+                    canShutdown:   'ניתן לכבות',
+                    shutdownStatus:'מצב שרת',
+                    notes:         'הערות',
+                    mappingNotes:  'הערות מיפוי',
+                };
+
+                Object.entries(payload).forEach(([field, newVal]) => {
+                    if (field === 'serverName') return;
+                    const oldVal = srv[field] ?? '';
+                    const newValStr = newVal ?? '';
+                    if (String(oldVal).trim() !== String(newValStr).trim()) {
+                        changes.push({
+                            field,
+                            label: fieldLabels[field] || field,
+                            oldValue: oldVal,
+                            newValue: newValStr,
+                        });
+                    }
+                });
+
+                if (changes.length > 0) {
+                    console.group(`📝 שינויים בשרת: ${serverName} | ${new Date().toLocaleString('he-IL')}`);
+                    console.log('משתמש:', this.currentUser);
+                    changes.forEach(c => {
+                        console.log(`  ${c.label}: "${c.oldValue}" → "${c.newValue}"`);
+                    });
+                    console.groupEnd();
+                    newHistoryEntry = {
+                        timestamp: new Date().toISOString(),
+                        user: this.currentUser || '',
+                        changes
+                    };
+                    // ─── שמור גם ב-sessionStorage לצורך אבחון ───
+                    try {
+                        const logKey = 'srvEditLog';
+                        const existing = JSON.parse(sessionStorage.getItem(logKey) || '[]');
+                        existing.push({
+                            timestamp: new Date().toISOString(),
+                            serverName,
+                            user: this.currentUser,
+                            changes,
+                        });
+                        // שמור רק 100 אחרונים
+                        if (existing.length > 100) existing.splice(0, existing.length - 100);
+                        sessionStorage.setItem(logKey, JSON.stringify(existing));
+                    } catch (e) {}
+                } else {
+                    console.log(`ℹ️ שרת ${serverName}: לא נמצאו שינויים`);
+                }
+            }
 
             const res = await fetch('/Servers/UpdateServer', {
                 method: 'POST',
@@ -3261,65 +3872,60 @@ class ServersDashboard {
             });
 
             const data = await res.json();
+            if (!data.success) throw new Error(data.error || 'שגיאה בשמירה');
 
-            if (!data.success)
-                throw new Error(data.error || 'שגיאה בשמירה');
-
-            // ─── עדכן בזיכרון ────────────────────────────────
-            const srv = this.allServers.find(
-                s => s.name === serverName
-            );
+            // ─── עדכן בזיכרון ───
             if (srv && data.server) {
                 Object.assign(srv, {
-                    environment: data.server.environment,
-                    isVirtual: data.server.isVirtual,
-                    systemStatus: data.server.systemStatus,
-                    isHealthy: data.server.isHealthy,
-                    os: data.server.os,
+                    environment:    data.server.environment,
+                    isVirtual:      data.server.isVirtual,
+                    systemStatus:   data.server.systemStatus,
+                    isHealthy:      data.server.isHealthy,
+                    os:             data.server.os,
                     hardwareVendor: data.server.hardwareVendor,
-                    systemName: data.server.systemName,
-                    catalogNumber: data.server.catalogNumber,
-                    systemManager: data.server.systemManager,
-                    team: data.server.team,
-                    department: data.server.department,
-                    domain: data.server.domain,
-                    scannedVia: data.server.scannedVia,
-                    bootType: data.server.bootType,
-                    canShutdown: data.server.canShutdown,
-                    notes: data.server.notes,
-                    mappingNotes: data.server.mappingNotes,
-                    lastUpdated: data.server.lastUpdated,
-                    updatedBy: data.server.updatedBy,
+                    systemName:     data.server.systemName,
+                    catalogNumber:  data.server.catalogNumber,
+                    systemManager:  data.server.systemManager,
+                    team:           data.server.team,
+                    department:     data.server.department,
+                    domain:         data.server.domain,
+                    scannedVia:     data.server.scannedVia,
+                    bootType:       data.server.bootType,
+                    canShutdown:    data.server.canShutdown,
+                    shutdownStatus: data.server.shutdownStatus,
+                    notes:          data.server.notes,
+                    mappingNotes:   data.server.mappingNotes,
+                    lastUpdated:    data.server.lastUpdated,
+                    updatedBy:      data.server.updatedBy,
+                    editHistory: Array.isArray(data.server.editHistory)
+                        ? data.server.editHistory
+                        : newHistoryEntry
+                            ? [newHistoryEntry, ...(srv.editHistory || [])]
+                            : (srv.editHistory || []),
                 });
             }
 
-            // ─── השלם שם מערכת / מספר קטלוג ────────────────────────
+            // ─── השלם שם מערכת / מספר קטלוג ───
             const catalog = await this._loadSystemsCatalog();
 
-            if (srv.catalogNumber && !srv.systemName) {
+            if (srv?.catalogNumber && !srv?.systemName) {
                 const match = catalog.find(s =>
-                    String(s.number || '').trim() ===
-                    String(srv.catalogNumber).trim()
+                    String(s.number || '').trim() === String(srv.catalogNumber).trim()
                 );
                 if (match?.name) {
                     srv.systemName = match.name;
-                    // ─── שמור גם לשרת ───
                     await fetch('/Servers/UpdateServer', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         credentials: 'include',
-                        body: JSON.stringify({
-                            serverName: srv.name,
-                            systemName: match.name
-                        })
+                        body: JSON.stringify({ serverName: srv.name, systemName: match.name })
                     });
                 }
             }
 
-            if (srv.systemName && !srv.catalogNumber) {
+            if (srv?.systemName && !srv?.catalogNumber) {
                 const match = catalog.find(s =>
-                    (s.name || '').toLowerCase() ===
-                    (srv.systemName || '').toLowerCase()
+                    (s.name || '').toLowerCase() === (srv.systemName || '').toLowerCase()
                 );
                 if (match?.number) {
                     srv.catalogNumber = String(match.number);
@@ -3327,10 +3933,7 @@ class ServersDashboard {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         credentials: 'include',
-                        body: JSON.stringify({
-                            serverName: srv.name,
-                            catalogNumber: String(match.number)
-                        })
+                        body: JSON.stringify({ serverName: srv.name, catalogNumber: String(match.number) })
                     });
                 }
             }
@@ -3338,14 +3941,11 @@ class ServersDashboard {
             modal.remove();
             this.editingRow = null;
 
-            // ─── רענן תצוגה ──────────────────────────────────
             this.applyFiltersAndSort();
             this.renderContent();
             this.updateStats();
 
-            this.showToast(
-                `✅ שרת ${serverName} עודכן בהצלחה`, 'success'
-            );
+            this.showToast(`✅ שרת ${serverName} עודכן בהצלחה`, 'success');
 
         } catch (err) {
             console.error('_saveServerEdit error:', err);
@@ -3353,8 +3953,7 @@ class ServersDashboard {
 
             if (saveBtn) {
                 saveBtn.disabled = false;
-                saveBtn.innerHTML =
-                    '<i class="fas fa-save"></i> שמור שינויים';
+                saveBtn.innerHTML = '<i class="fas fa-save"></i> שמור שינויים';
             }
         }
     }
@@ -3400,14 +3999,25 @@ class ServersDashboard {
             });
 
             this.bigFixLoaded = true;
+            // ─── הסתר אוטומטית שרתים כבויים שלא ב-BigFix ───
+            await this._autoHideOfflineServers();
             this.bigFixError = null;
 
-            // ─── עדכן תאים בטבלה הקיימת ──────────────────────
-            this._updateBigFixCells();
-            this._setBigFixColumnHeader('ok', data.count);
-            this.updateStats();
+            // ─── תיקון: אם יש פילטר/מיון על BigFix - רנדר מחדש ───
+            const needsRerender = 
+                (this.filters.bigfixStatus && this.filters.bigfixStatus !== 'all') ||
+                this.sortColumn === 'bigfixStatus' ||
+                this.sortColumn === 'bigfixDate';
 
-            // ← תיקון: בנה מחדש את פילטר BigFix עם הנתונים החדשים
+            if (needsRerender) {
+                this.applyFiltersAndSort();
+                this.renderContent();
+            } else {
+                this._updateBigFixCells();
+                this._setBigFixColumnHeader('ok', data.count);
+            }
+
+            this.updateStats();
             this._populateDropdownFilters();
             this._restoreFilterSelects();
 
@@ -3418,7 +4028,6 @@ class ServersDashboard {
                 );
             }
 
-            // ─── תזמן רענון אוטומטי ──────────────────────────
             clearTimeout(this._bigFixTimer);
             this._bigFixTimer = setTimeout(
                 () => this.loadBigFixData(true),
@@ -3431,12 +4040,435 @@ class ServersDashboard {
             this._setBigFixColumnHeader('error');
 
             if (!silent) {
-                this.showToast(
-                    '⚠️ BigFix: ' + err.message, 'error'
-                );
+                this.showToast('⚠️ BigFix: ' + err.message, 'error');
             }
         } finally {
             this.bigFixLoading = false;
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // הסתרה אוטומטית: שרת כבוי + לא "לא ניתן לכבות" + לא ב-BigFix
+    // ══════════════════════════════════════════════════════════════
+    async _autoHideOfflineServers() {
+        if (!this.isAdmin) return; // רק אדמין יכול לשנות IsHidden
+        if (!this.bigFixLoaded) return;
+
+        const toHide = [];
+
+        for (const srv of this.allServers) {
+            const isOff = srv.shutdownStatus === 'כבוי';
+            const key = (srv.name || '').toLowerCase();
+            const notInBigFix = !this.bigFixData[key];
+
+            if (isOff && notInBigFix && !srv.isHidden) {
+                toHide.push(srv.name);
+            }
+        }
+
+        if (toHide.length === 0) return;
+
+        // ─── הצג Toast עם אפשרות אישור ───────────────────────
+        const confirmed = await this._showAutoHideConfirm(toHide);
+        if (!confirmed || confirmed === 'snoozed') {
+            if (confirmed === 'snoozed') {
+                this.showToast(
+                    '⏰ הסתרה אוטומטית נדחתה לשבוע', 
+                    'info', 
+                    4000
+                );
+            }
+            return;
+        }
+
+        // ─── עדכן IsHidden ───────────────────────────────────
+        const currentHidden = this.allServers
+            .filter(s => s.isHidden)
+            .map(s => s.name);
+
+        const newHiddenSet = new Set([...currentHidden, ...toHide]);
+
+        try {
+            const res = await fetch('/Servers/UpdateHiddenServers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                    hiddenNames: [...newHiddenSet]
+                })
+            });
+
+            const data = await res.json();
+            if (!data.success) throw new Error(data.error);
+
+            // ─── עדכן בזיכרון ────────────────────────────────
+            toHide.forEach(name => {
+                const srv = this.allServers.find(s => s.name === name);
+                if (srv) srv.isHidden = true;
+            });
+
+            this.applyFiltersAndSort();
+            this.renderContent();
+            this.updateStats();
+
+            this.showToast(
+                `🙈 ${toHide.length} שרתים הוסתרו אוטומטית`,
+                'success', 5000
+            );
+
+        } catch (err) {
+            console.error('_autoHideOfflineServers error:', err);
+            this.showToast('שגיאה בהסתרה אוטומטית: ' + err.message, 'error');
+        }
+    }
+
+    // ─── מודל אישור הסתרה אוטומטית ───────────────────────────────
+    _showAutoHideConfirm(serverNames) {
+        return new Promise(resolve => {
+            const existing = document.getElementById('srvAutoHideModal');
+            if (existing) existing.remove();
+
+            // ─── בדוק אם המשתמש דחה בשבוע האחרון ───
+            const SNOOZE_KEY = 'srvAutoHide_snoozedUntil';
+            try {
+                const snoozedUntil = localStorage.getItem(SNOOZE_KEY);
+                if (snoozedUntil && new Date() < new Date(snoozedUntil)) {
+                    resolve(false); // ← דחה אוטומטית בלי להציג
+                    return;
+                }
+            } catch (e) {}
+
+            // ─── אסוף פרטי שרתים ───
+            const serversInfo = serverNames.map(name => {
+                const srv = this.allServers.find(s => s.name === name) || {};
+                return {
+                    name,
+                    environment: srv.environment || '',
+                    systemName: srv.systemName || '',
+                    systemManager: srv.systemManager || '',
+                    canShutdown: srv.canShutdown || '',
+                    shutdownStatus: srv.shutdownStatus || '',
+                    os: srv.os || '',
+                };
+            });
+
+            const listHtml = serversInfo.map(srv => {
+                const envBadge = srv.environment
+                    ? `<span class="srv-badge ${srv.environment === 'PROD' 
+                        ? 'srv-badge-prod' : 'srv-badge-nonprod'}"
+                        style="font-size:0.6rem;padding:1px 5px">
+                        ${this.escHtml(srv.environment)}
+                    </span>`
+                    : '';
+
+                const osBadge = srv.os
+                    ? `<span style="font-size:0.65rem;color:#666;
+                        background:rgba(255,255,255,0.04);
+                        padding:1px 5px;border-radius:4px;
+                        border:1px solid rgba(255,255,255,0.08)">
+                        ${this.escHtml(this._simplifyOs(srv.os))}
+                    </span>`
+                    : '';
+
+                const managerBadge = srv.systemManager
+                    ? `<span style="font-size:0.65rem;color:#818cf8;
+                        display:flex;align-items:center;gap:3px">
+                        <i class="fas fa-user-tie" style="font-size:0.58rem"></i>
+                        ${this.escHtml(srv.systemManager.includes('/') 
+                            ? srv.systemManager.split('/').pop().trim()
+                            : srv.systemManager)}
+                    </span>`
+                    : '';
+
+                const systemBadge = srv.systemName
+                    ? `<span style="font-size:0.65rem;color:#a5b4fc;
+                        display:flex;align-items:center;gap:3px">
+                        <i class="fas fa-layer-group" style="font-size:0.58rem"></i>
+                        ${this.escHtml(srv.systemName)}
+                    </span>`
+                    : '';
+
+                return `
+                <div style="
+                    display:flex;align-items:center;gap:8px;
+                    padding:6px 10px;border-radius:6px;
+                    background:rgba(255,255,255,0.02);
+                    border:1px solid rgba(255,255,255,0.05);
+                    flex-wrap:wrap">
+                    <i class="fas fa-server"
+                        style="color:#555;font-size:0.65rem;flex-shrink:0"></i>
+                    <span style="font-size:0.82rem;font-family:monospace;
+                        font-weight:600;color:#e0e0e0;min-width:140px">
+                        ${this.escHtml(srv.name)}
+                    </span>
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                        ${envBadge}
+                        ${osBadge}
+                        ${systemBadge}
+                        ${managerBadge}
+                    </div>
+                </div>`;
+            }).join('');
+
+            const displayList = serversInfo;
+
+            const displayHtml = displayList.map(srv => {
+                const envColor = srv.environment === 'PROD' 
+                    ? { bg: 'rgba(239,68,68,0.12)', color: '#fca5a5', border: 'rgba(239,68,68,0.3)' }
+                    : srv.environment === 'NONPROD'
+                        ? { bg: 'rgba(245,158,11,0.12)', color: '#fcd34d', border: 'rgba(245,158,11,0.3)' }
+                        : null;
+
+                return `
+                <div class="srv-autohide-row">
+                    <i class="fas fa-server srv-autohide-row-icon"></i>
+
+                    <span class="srv-autohide-row-name">
+                        ${this.escHtml(srv.name)}
+                    </span>
+
+                    <div class="srv-autohide-row-meta">
+                        ${envColor ? `
+                        <span class="srv-autohide-pill"
+                            style="background:${envColor.bg};
+                                color:${envColor.color};
+                                border-color:${envColor.border}">
+                            ${this.escHtml(srv.environment)}
+                        </span>` : ''}
+
+                        ${srv.os ? `
+                        <span class="srv-autohide-pill srv-autohide-pill-os">
+                            <i class="fas fa-desktop"></i>
+                            ${this.escHtml(this._simplifyOs(srv.os))}
+                        </span>` : ''}
+
+                        ${srv.systemName ? `
+                        <span class="srv-autohide-pill srv-autohide-pill-system"
+                            title="${this.escHtml(srv.systemName)}">
+                            <i class="fas fa-layer-group"></i>
+                            ${this.escHtml(srv.systemName.length > 18 
+                                ? srv.systemName.substring(0, 18) + '…' 
+                                : srv.systemName)}
+                        </span>` : ''}
+
+                        ${srv.systemManager ? `
+                        <span class="srv-autohide-pill srv-autohide-pill-manager"
+                            title="${this.escHtml(srv.systemManager)}">
+                            <i class="fas fa-user-tie"></i>
+                            ${this.escHtml((() => {
+                                const m = srv.systemManager.includes('/')
+                                    ? srv.systemManager.split('/').pop().trim()
+                                    : srv.systemManager;
+                                return m.length > 14 ? m.substring(0, 14) + '…' : m;
+                            })())}
+                        </span>` : ''}
+                    </div>
+                </div>`;
+            }).join('');
+
+            const modal = document.createElement('div');
+            modal.id = 'srvAutoHideModal';
+            modal.className = 'srv-modal-overlay';
+            modal.style.zIndex = '999999';
+
+            modal.innerHTML = `
+            <div class="srv-modal" style="max-width:800px;width:95%">
+                <div class="srv-modal-header" style="
+                    border-bottom:2px solid rgba(99,102,241,0.3);
+                    background:linear-gradient(135deg,
+                        rgba(99,102,241,0.08),rgba(124,58,237,0.05))">
+                    <h3 class="srv-modal-title">
+                        <i class="fas fa-eye-slash"
+                        style="color:#818cf8"></i>
+                        הסתרה אוטומטית
+                        <span style="
+                            padding:2px 8px;
+                            background:rgba(99,102,241,0.15);
+                            border:1px solid rgba(99,102,241,0.35);
+                            border-radius:8px;color:#a5b4fc;
+                            font-size:0.75rem;font-weight:700">
+                            ${serverNames.length} שרתים
+                        </span>
+                    </h3>
+                    <button class="srv-modal-close"
+                            id="srvAutoHideClose">&times;</button>
+                </div>
+
+                <div class="srv-modal-body" style="gap:12px">
+
+                    <!-- הסבר -->
+                    <div style="
+                        display:flex;align-items:flex-start;gap:10px;
+                        padding:10px 14px;
+                        background:rgba(99,102,241,0.08);
+                        border:1px solid rgba(99,102,241,0.2);
+                        border-radius:8px;
+                        font-size:0.8rem;color:#a5b4fc;
+                        line-height:1.5">
+                        <i class="fas fa-info-circle"
+                        style="flex-shrink:0;margin-top:2px"></i>
+                        <div>
+                            נמצאו
+                            <strong style="color:#c4b5fd">
+                                ${serverNames.length}
+                            </strong>
+                            שרתים העומדים בתנאים:
+                            <br>
+                            <span style="color:#818cf8;display:flex;align-items:center;gap:5px;margin-top:3px">
+                                <i class="fas fa-power-off" style="font-size:0.65rem"></i>
+                                מצב שרת = כבוי
+                            </span>
+                            <span style="color:#818cf8;display:flex;align-items:center;gap:5px;margin-top:2px">
+                                <i class="fas fa-shield-alt" style="font-size:0.65rem"></i>
+                                לא נמצא ב-BigFix
+                            </span>
+                        </div>
+                    </div>
+
+                    <!-- רשימת שרתים עם פרטים -->
+                    <div style="
+                        background:rgba(255,255,255,0.02);
+                        border:1px solid rgba(255,255,255,0.07);
+                        border-radius:8px;
+                        padding:8px;
+                        max-height:260px;
+                        overflow-y:auto;
+                        display:flex;flex-direction:column;gap:4px">
+                        ${displayHtml}
+                    </div>
+
+                    <!-- הערה על אדמינים -->
+                    <div style="
+                        display:flex;align-items:center;gap:8px;
+                        font-size:0.75rem;color:#9ca3af">
+                        <i class="fas fa-shield-alt"
+                        style="color:#6366f1"></i>
+                        אדמינים ועורכים ימשיכו לראות שרתים אלה
+                    </div>
+
+                </div>
+
+                <div class="srv-modal-footer" style="gap:8px;flex-wrap:wrap;justify-content:space-between">
+                    <!-- שמאל: כפתור דחה -->
+                    <button id="srvAutoHideSnooze"
+                            style="padding:7px 14px;
+                                background:rgba(107,114,128,0.12);
+                                border:1px solid rgba(107,114,128,0.3);
+                                border-radius:6px;color:#9ca3af;
+                                font-size:0.82rem;font-weight:600;
+                                cursor:pointer;font-family:inherit;
+                                display:flex;align-items:center;
+                                gap:6px;transition:all 0.2s"
+                            title="אל תציג שוב למשך שבוע">
+                        <i class="fas fa-clock"></i>
+                        התעלם לשבוע
+                    </button>
+
+                    <!-- ימין: ביטול + הסתר -->
+                    <div style="display:flex;gap:8px">
+                        <button class="srv-modal-cancel-btn"
+                                id="srvAutoHideCancel">
+                            <i class="fas fa-times"></i> דלג
+                        </button>
+                        <button id="srvAutoHideConfirm"
+                                style="padding:8px 18px;
+                                    background:rgba(99,102,241,0.2);
+                                    border:1px solid rgba(99,102,241,0.5);
+                                    border-radius:6px;color:#a5b4fc;
+                                    font-size:0.85rem;font-weight:700;
+                                    cursor:pointer;font-family:inherit;
+                                    display:flex;align-items:center;
+                                    gap:6px;transition:all 0.2s">
+                            <i class="fas fa-eye-slash"></i>
+                            הסתר ${serverNames.length} שרתים
+                        </button>
+                    </div>
+                </div>
+            </div>`;
+
+            document.body.appendChild(modal);
+
+            const close = (result) => {
+                modal.remove();
+                resolve(result);
+            };
+
+            document.getElementById('srvAutoHideClose')
+                ?.addEventListener('click', () => close(false));
+            document.getElementById('srvAutoHideCancel')
+                ?.addEventListener('click', () => close(false));
+            document.getElementById('srvAutoHideConfirm')
+                ?.addEventListener('click', () => close(true));
+
+            // ─── כפתור "הסתר לשבוע" ───
+            document.getElementById('srvAutoHideSnooze')
+                ?.addEventListener('click', () => {
+                    try {
+                        const oneWeek = new Date();
+                        oneWeek.setDate(oneWeek.getDate() + 7);
+                        localStorage.setItem(SNOOZE_KEY, oneWeek.toISOString());
+                    } catch (e) {}
+                    close('snoozed');
+                });
+
+            modal.addEventListener('click', e => {
+                if (e.target === modal) close(false);
+            });
+        });
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // API Sync - טעינת סטטוס מ-Nutanix/OpenShift
+    // ══════════════════════════════════════════════════════════════
+    async loadNutanixApiSyncData(silent = false) {
+        if (this.apiSyncLoading) return;
+        this.apiSyncLoading = true;
+
+        try {
+            const res  = await fetch('/Servers/GetNutanixApiSyncStatus', {
+                method:      'GET',
+                credentials: 'include'
+            });
+
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+            const data = await res.json();
+
+            if (!data.success)
+                throw new Error(data.error || 'שגיאה בטעינת API Sync');
+
+            // ─── שמור נתונים ────────────────────────────────────
+            this.apiSyncData    = data;
+            this.apiSyncLoaded  = true;
+            this.apiSyncError   = null;
+
+            // ─── עדכן תצוגה ──────────────────────────────────────
+            this.updateStats();
+
+            if (!silent) {
+                this.showToast(
+                    `☁️ API Sync: ${data.totalApi || 0} שרתים`,
+                    'success'
+                );
+            }
+
+            // ─── תזמן רענון הבא ──────────────────────────────────
+            clearTimeout(this._apiSyncTimer);
+            this._apiSyncTimer = setTimeout(
+                () => this.loadNutanixApiSyncData(true),
+                60 * 1000   // ← כל 60 שניות
+            );
+
+        } catch (err) {
+            console.error('loadNutanixApiSyncData error:', err);
+            this.apiSyncError  = err.message;
+            this.apiSyncLoaded = false;
+
+            if (!silent) {
+                this.showToast('⚠️ API Sync: ' + err.message, 'error');
+            }
+        } finally {
+            this.apiSyncLoading = false;
         }
     }
 
@@ -3541,7 +4573,6 @@ class ServersDashboard {
 
         return `<span class="srv-bigfix-report"
                   title="דיווח אחרון: ${this.escHtml(status.lastReport || '')}">
-                <i class="fas fa-clock"></i>
                 ${this.escHtml(lastReportShort)}
             </span>`;
     }
@@ -3735,6 +4766,12 @@ class ServersDashboard {
                 result = result.filter(s =>
                     !s.os || s.os.trim() === ''
                 );
+            } else if (f.os instanceof Set) {
+                result = result.filter(s => {
+                    const simplified = this._simplifyOs(s.os);
+                    if (f.os.has('__empty__') && (!s.os || s.os.trim() === '')) return true;
+                    return f.os.has(simplified);
+                });
             } else {
                 result = result.filter(s =>
                     this._simplifyOs(s.os) === f.os
@@ -3743,7 +4780,7 @@ class ServersDashboard {
         }
 
         // ─── BigFix ───
-        if (f.bigfixStatus !== 'all') {
+        if (f.bigfixStatus !== 'all' && this.bigFixLoaded) {
             result = result.filter(s => {
                 const key = (s.name || '').toLowerCase();
                 const status = this.bigFixData[key];
@@ -3765,6 +4802,9 @@ class ServersDashboard {
                 if (!status) return false;
                 return getVal() === f.bigfixStatus;
             });
+        } else if (f.bigfixStatus !== 'all' && !this.bigFixLoaded) {
+            // BigFix לא נטען - אל תסנן, הצג הכל עם הודעה
+            // (הסינון יופעל אוטומטית אחרי loadBigFixData)
         }
 
         result = filterField(result, f.systemName,
@@ -3782,9 +4822,23 @@ class ServersDashboard {
         result = filterField(result, f.canShutdown,
             s => s.canShutdown || '');
 
+        result = filterField(result, f.shutdownStatus,
+            s => s.shutdownStatus || '');
+
+        // ─── אתר ───
+        result = filterField(result, f.site,
+            s => s.site || '');
+
         result = filterField(result, f.catalogNumber,
             s => s.catalogNumber || '');
-
+        // ─── isHidden ───
+        if (f.isHidden !== 'all') {
+            if (f.isHidden === 'hidden') {
+                result = result.filter(s => s.isHidden === true);
+            } else if (f.isHidden === 'visible') {
+                result = result.filter(s => !s.isHidden);
+            }
+        }
         // ─── מיון ───
         const col = this.sortColumn;
         const dir = this.sortDirection === 'asc' ? 1 : -1;
@@ -3903,6 +4957,9 @@ class ServersDashboard {
                                 <span id="srvFiltersBadge" class="srv-filters-badge" style="display:none">0</span>
                                 <i class="fas fa-chevron-down srv-filters-chevron" id="srvFiltersChevron"></i>
                             </button>
+                        <button id="srvClearFilters" class="srv-clear-filters-btn" title="נקה הכל">
+                            <i class="fas fa-filter-circle-xmark"></i> נקה הכל
+                        </button>
                             <!-- תגיות פילטרים פעילים - מחוץ לפופאפ -->
                             <div id="srvActiveFilterTags" class="srv-active-filter-tags"></div>
                         </div>
@@ -3913,9 +4970,6 @@ class ServersDashboard {
                                 <span class="srv-filters-popup-title">
                                     <i class="fas fa-filter"></i> סינון שרתים
                                 </span>
-                                <button id="srvClearFilters" class="srv-clear-filters-btn" title="נקה הכל">
-                                    <i class="fas fa-filter-circle-xmark"></i> נקה הכל
-                                </button>
                             </div>
 
                             <div class="srv-filters-popup-grid">
@@ -3976,7 +5030,7 @@ class ServersDashboard {
                                 <div class="srv-filter-group" data-filter-key="systemManager">
                                     <label class="srv-filter-label">
                                         <i class="fas fa-user-tie" style="color:#6366f1;font-size:0.7rem"></i>
-                                        מנהל מערכת
+                                        מנהל השרת
                                     </label>
                                     <select id="srvFltSystemManager" class="srv-select">
                                         <option value="all">כל המנהלים</option>
@@ -4025,13 +5079,39 @@ class ServersDashboard {
 
                                 <div class="srv-filter-group" data-filter-key="canShutdown">
                                     <label class="srv-filter-label">
-                                        <i class="fas fa-toggle-on" style="color:#6366f1;font-size:0.7rem"></i>
-                                        ניתן לכבות
+                                        <i class="fas fa-power-off" style="color:#6366f1;font-size:0.7rem"></i>
+                                    האם ניתן לכבות?
                                     </label>
                                     <select id="srvFltCanShutdown" class="srv-select">
-                                        <option value="all">הכל</option>
+                                        <option value="all">כל המצבים</option>
                                         <option value="כן">כן</option>
                                         <option value="לא">לא</option>
+                                    </select>
+                                </div>
+
+                                <div class="srv-filter-group" data-filter-key="shutdownStatus">
+                                    <label class="srv-filter-label">
+                                        <i class="fas fa-power-off" style="color:#6366f1;font-size:0.7rem"></i>
+                                        מצב שרת
+                                    </label>
+                                    <select id="srvFltShutdownStatus" class="srv-select">
+                                        <option value="all">כל המצבים</option>
+                                        <option value="דולק">דולק</option>
+                                        <option value="כבוי">כבוי</option>
+                                        <option value="נמחק">נמחק</option>
+                                    </select>
+                                </div>
+
+                                <div class="srv-filter-group" data-filter-key="site">
+                                    <label class="srv-filter-label">
+                                        <i class="fas fa-map-marker-alt" style="color:#6366f1;font-size:0.7rem"></i>
+                                        אתר
+                                    </label>
+                                    <select id="srvFltSite" class="srv-select">
+                                        <option value="all">כל האתרים</option>
+                                        <option value="Nutanix RG">Nutanix RG</option>
+                                        <option value="Nutanix DR">Nutanix DR</option>
+                                        <option value="OpenShift">OpenShift</option>
                                     </select>
                                 </div>
 
@@ -4052,6 +5132,18 @@ class ServersDashboard {
                                     </label>
                                     <select id="srvFltBigfix" class="srv-select">
                                         <option value="all">כל הסטטוסים</option>
+                                    </select>
+                                </div>
+
+                                <div class="srv-filter-group" data-filter-key="isHidden">
+                                    <label class="srv-filter-label">
+                                        <i class="fas fa-eye-slash" style="color:#6366f1;font-size:0.7rem"></i>
+                                        שרתים מוסתרים
+                                    </label>
+                                    <select id="srvFltIsHidden" class="srv-select">
+                                        <option value="all">הכל</option>
+                                        <option value="visible">גלויים בלבד</option>
+                                        <option value="hidden">מוסתרים בלבד</option>
                                     </select>
                                 </div>
 
@@ -4097,7 +5189,9 @@ class ServersDashboard {
                         <i class="fas fa-magic"></i>
                         Auto-fill
                     </button>
-                    <button id="srvBulkGapsBtn" class="srv-btn srv-btn-warning">
+                    <button id="srvBulkGapsBtn" 
+                            class="srv-btn srv-btn-warning srv-admin-only"
+                            style="display:none">
                         פערים
                     </button>
 
@@ -4108,11 +5202,12 @@ class ServersDashboard {
                         <i class="fas fa-heart-broken"></i>
                         איפוס תקינות
                     </button>
-                    <button id="srvPatchExcludeBtn"
-                            class="srv-patch-exclude-btn srv-admin-only"
-                            title="הוסף קידומת מוחרג לשרתים מקובץ">
-                        <i class="fas fa-ban"></i>
-                        מוחרג
+                    <button id="srvHiddenServersBtn"
+                            class="srv-hidden-servers-btn srv-admin-only"
+                            title="ניהול שרתים מוסתרים"
+                            style="display:none">
+                        <i class="fas fa-eye-slash"></i>
+                        שרתים מוסתרים
                     </button>
                     <button id="srvImportBtn" class="srv-import-btn srv-admin-only"
                             title="ייבא שרתים מקובץ אקסל"
@@ -4133,6 +5228,13 @@ class ServersDashboard {
                             style="display:none">
                         <i class="fas fa-user-shield"></i>
                     </button>
+
+                    <button id="srvColManagerBtn"
+                            class="srv-col-manager-btn"
+                            title="ניהול עמודות">
+                        <i class="fas fa-columns"></i>
+                    </button>
+
                     <!-- ייצוא -->
                     <button id="srvExportBtn" class="srv-export-btn"
                             title="ייצא לאקסל">
@@ -4386,9 +5488,13 @@ class ServersDashboard {
                         מספר קטלוג
                     </label>
                     <input type="text"
-                           id="srvAddCatalog"
-                           class="srv-edit-input"
-                           placeholder="מספר קטלוג..."/>
+                        id="srvAddCatalog"
+                        class="srv-edit-input"
+                        placeholder="מספר קטלוג..."
+                        readonly
+                        style="opacity:0.6;cursor:not-allowed;
+                                background:rgba(255,255,255,0.02);"
+                        title="מספר קטלוג מתמלא אוטומטית לפי שם המערכת"/>
                 </div>
             </div>
 
@@ -4397,7 +5503,7 @@ class ServersDashboard {
                 <div class="srv-edit-field srv-edit-field-wide">
                     <label class="srv-edit-label">
                         <i class="fas fa-user-tie"></i>
-                        מנהל מערכת
+                        מנהל השרת
                         <button type="button"
                                 id="srvAddAutoFillBtn"
                                 class="srv-autofill-btn"
@@ -4469,7 +5575,7 @@ class ServersDashboard {
                 <div class="srv-edit-field">
                     <label class="srv-edit-label">
                         <i class="fas fa-toggle-on"></i>
-                        ניתן לכבות
+                       האם ניתן לכבות?
                     </label>
                     <select id="srvAddShutdown"
                             class="srv-select srv-edit-select">
@@ -4522,6 +5628,8 @@ class ServersDashboard {
             'srvAddModal'
         );
 
+        // ─── כשבוחרים שם מערכת - מלא מנהל השרת ומספר קטלוג אוטומטית ───
+        this._watchSystemNameForManager('srvAddSystemName', 'srvAddManager', 'srvAdd');
         // ─── אירועים ─────────────────────────────────────────
         const closeModal = () => modal.remove();
 
@@ -4544,14 +5652,14 @@ class ServersDashboard {
                 this._saveNewServer(modal)
             );
 
-        // ─── Auto-fill לפי מנהל מערכת ────────────────────────────────
+        // ─── Auto-fill לפי מנהל השרת ────────────────────────────────
         document.getElementById('srvAddAutoFillBtn')
             ?.addEventListener('click', () => {
                 const name = document
                     .getElementById('srvAddManager')?.value?.trim();
                 name
                     ? this._autoFillOrgInfo(name, 'srvAdd')
-                    : this.showToast('הזן שם מנהל מערכת תחילה', 'info');
+                    : this.showToast('הזן שם מנהל השרת תחילה', 'info');
             });
 
         document.getElementById('srvAddManager')
@@ -4823,7 +5931,7 @@ class ServersDashboard {
                 <div class="srv-edit-field srv-edit-field-wide">
                     <label class="srv-edit-label">
                         <i class="fas fa-user-tie"></i>
-                        מנהל מערכת
+                        מנהל השרת
                         <button type="button"
                                 id="srvMEAutoFillBtn"
                                 class="srv-autofill-btn"
@@ -4980,7 +6088,7 @@ class ServersDashboard {
                 <div class="srv-edit-field">
                     <label class="srv-edit-label">
                         <i class="fas fa-toggle-on"></i>
-                        ניתן לכבות
+                       האם ניתן לכבות?
                     </label>
                     <select id="srvMEShutdown"
                             class="srv-select srv-edit-select">
@@ -5103,14 +6211,14 @@ class ServersDashboard {
                 this._saveMultiEdit(modal)
             );
 
-        // ─── Auto-fill לפי מנהל מערכת ───
+        // ─── Auto-fill לפי מנהל השרת ───
         document.getElementById('srvMEAutoFillBtn')
             ?.addEventListener('click', () => {
                 const name = document
                     .getElementById('srvMEManager')?.value?.trim();
                 name
                     ? this._autoFillOrgInfo(name, 'srvME')
-                    : this.showToast('הזן שם מנהל מערכת תחילה', 'info');
+                    : this.showToast('הזן שם מנהל השרת תחילה', 'info');
             });
 
         document.getElementById('srvMEManager')
@@ -5980,9 +7088,10 @@ class ServersDashboard {
         this._updateViewBtns();
         this._updateLastUpdate();
 
-        // ─── אחרי render - עדכן תאי BigFix אם הנתונים קיימים ─
+        // ─── עדכן כותרת BigFix - תמיד אחרון (מחליף innerHTML) ───
         if (this.bigFixLoaded) {
             this._updateBigFixCells();
+            // ← השתמש בפונקציה המתוקנת שמשמרת את מבנה הכותרת
             this._setBigFixColumnHeader('ok',
                 Object.keys(this.bigFixData).length);
             this._populateDropdownFilters();
@@ -5991,6 +7100,7 @@ class ServersDashboard {
         } else {
             this._setBigFixColumnHeader('loading');
         }
+
         this._restoreOpenFilterPopup();
     }
 
@@ -6027,282 +7137,1533 @@ class ServersDashboard {
         return 'ltr';
     }
 
+    _buildColsFromDefs() {
+        if (!this._serverColDefs || this._serverColDefs.length === 0) {
+            // ─── ברירת מחדל קשיחה ───
+            return [
+                ...(this.isAdmin ? [{ key: '_select', label: '', width: '36px' }] : []),
+                { key: 'name', label: 'שם שרת', width: '150px' },
+                { key: 'scannedVia',    label: 'כתובת IP',  width: '90px'  },
+                { key: 'environment',   label: 'סביבה',     width: '80px'  },
+                { key: 'isVirtual',     label: 'סוג',       width: '90px'  },
+                { key: 'os',            label: 'מ׳ הפעלה',  width: '80px'  },
+                { key: 'systemName',    label: 'שם מערכת',  width: '100px'  },
+                { key: 'catalogNumber', label: 'מס׳ קטלוג', width: '100px'  },
+                { key: 'systemStatus',  label: 'סטטוס',     width: '90px'  },
+                { key: 'systemManager', label: 'מנהל השרת',width: '100px'  },
+                { key: 'team',          label: 'צוות',      width: '80px'  },
+                { key: 'department',    label: 'מחלקה',     width: '80px'  },
+                { key: 'domain',        label: 'תחום',      width: '80px'  },
+                { key: 'bootType',      label: 'ס׳ אתחול',  width: '90px'  },
+                { key: 'canShutdown',   label: 'ניתן לכבות',       width: '80px'  },
+                { key: 'shutdownStatus',   label: 'מצב',       width: '60px'  },
+                { key: 'site',          label: 'אתר',       width: '60px'  },
+                { key: 'isHealthy',     label: 'תקינות',    width: '60px'  },
+                { key: 'notes',         label: 'הערות',     width: '80px'  },
+                { key: 'bigfixStatus',  label: 'Updates',   width: '110px'  },
+                { key: 'bigfixDate',    label: '',          width: '70px'  },
+                { key: 'ping',          label: 'PING',      width: '60px'  },
+            ];
+        }
+
+        const userVisible = this._userColVisible || {};
+
+        const cols = [
+            ...(this.isAdmin ? [{ key: '_select', label: '', width: '36px' }] : [])
+        ];
+
+        const order = this._userColOrder || 
+            this._serverColDefs.map(c => c.key);
+
+        order.forEach(key => {
+            if (key === '_select') return; // כבר נוסף
+
+            const colDef = this._serverColDefs.find(c => c.key === key);
+            if (!colDef) return;
+
+            // ─── בדוק אם גלוי ───
+            const isVisible = userVisible.hasOwnProperty(key)
+                ? userVisible[key]
+                : colDef.defaultVisible;
+
+            if (!isVisible) return;
+
+            cols.push({
+                key,
+                label: colDef.label,
+                width: colDef.width ? `${colDef.width}px` : '80px'
+            });
+        });
+
+        return cols;
+    }
+
+    openColumnManagerModal() {
+    if (this.isAdmin) {
+        this._showColumnManagerChoice();
+        return;
+    }
+    this._openUserColumnManager();
+}
+
+_showColumnManagerChoice() {
+    const existing = document.getElementById('srvColChoiceModal');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'srvColChoiceModal';
+    modal.className = 'srv-modal-overlay';
+    modal.style.zIndex = '999999';
+
+    modal.innerHTML = `
+    <div class="srv-modal" style="max-width:420px;width:95%">
+        <div class="srv-modal-header" style="
+            background:linear-gradient(135deg,#1e1b4b,#312e81);
+            border-bottom:2px solid rgba(99,102,241,0.4)">
+            <h3 class="srv-modal-title">
+                <i class="fas fa-columns" style="color:#a5b4fc"></i>
+                ניהול עמודות
+            </h3>
+            <button class="srv-modal-close"
+                    id="srvColChoiceClose">&times;</button>
+        </div>
+        <div class="srv-modal-body" style="gap:12px">
+            <button id="srvColChoicePersonal"
+                    style="display:flex;align-items:center;gap:14px;
+                           width:100%;padding:14px 16px;
+                           background:rgba(255,255,255,0.03);
+                           border:1px solid rgba(255,255,255,0.08);
+                           border-radius:10px;cursor:pointer;
+                           text-align:right;font-family:inherit;
+                           direction:rtl;transition:all 0.2s">
+                <div style="width:42px;height:42px;border-radius:10px;
+                            background:rgba(99,102,241,0.15);
+                            border:1px solid rgba(99,102,241,0.35);
+                            display:flex;align-items:center;
+                            justify-content:center;color:#a5b4fc;
+                            font-size:1.1rem;flex-shrink:0">
+                    <i class="fas fa-user"></i>
+                </div>
+                <div style="flex:1;text-align:right">
+                    <div style="font-size:0.9rem;font-weight:700;
+                                margin-bottom:3px">
+                        הגדרות אישיות
+                    </div>
+                    <div style="font-size:0.75rem;color:#666;
+                                line-height:1.4">
+                        שנה אילו עמודות מוצגות עבורך בלבד
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left"
+                   style="color:#555;font-size:0.75rem"></i>
+            </button>
+            <button id="srvColChoiceGlobal"
+                    style="display:flex;align-items:center;gap:14px;
+                           width:100%;padding:14px 16px;
+                           background:rgba(239,68,68,0.05);
+                           border:1px solid rgba(239,68,68,0.2);
+                           border-radius:10px;cursor:pointer;
+                           text-align:right;font-family:inherit;
+                           direction:rtl;transition:all 0.2s">
+                <div style="width:42px;height:42px;border-radius:10px;
+                            background:rgba(239,68,68,0.12);
+                            border:1px solid rgba(239,68,68,0.3);
+                            display:flex;align-items:center;
+                            justify-content:center;color:#fca5a5;
+                            font-size:1.1rem;flex-shrink:0">
+                    <i class="fas fa-globe"></i>
+                </div>
+                <div style="flex:1;text-align:right">
+                    <div style="font-size:0.9rem;font-weight:700;
+                                margin-bottom:3px;
+                                display:flex;align-items:center;gap:7px">
+                        ניהול גלובלי
+                        <span style="padding:1px 7px;
+                                     background:rgba(239,68,68,0.15);
+                                     border:1px solid rgba(239,68,68,0.3);
+                                     border-radius:6px;color:#fca5a5;
+                                     font-size:0.65rem;font-weight:700">
+                            Admin
+                        </span>
+                    </div>
+                    <div style="font-size:0.75rem;color:#666;
+                                line-height:1.4">
+                        הגדר עמודות וברירות מחדל לכל המשתמשים
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left"
+                   style="color:#555;font-size:0.75rem"></i>
+            </button>
+        </div>
+        <div class="srv-modal-footer"
+             style="justify-content:center">
+            <button class="srv-modal-cancel-btn"
+                    id="srvColChoiceCancel">
+                <i class="fas fa-times"></i> ביטול
+            </button>
+        </div>
+    </div>`;
+
+    document.body.appendChild(modal);
+
+    const closeModal = () => modal.remove();
+
+    document.getElementById('srvColChoiceClose')
+        ?.addEventListener('click', closeModal);
+    document.getElementById('srvColChoiceCancel')
+        ?.addEventListener('click', closeModal);
+
+    document.getElementById('srvColChoicePersonal')
+        ?.addEventListener('click', () => {
+            modal.remove();
+            this._openUserColumnManager();
+        });
+
+    document.getElementById('srvColChoiceGlobal')
+        ?.addEventListener('click', () => {
+            modal.remove();
+            this._openAdminColumnManager();
+        });
+}
+
+_openUserColumnManager() {
+    const existing = document.getElementById('srvUserColModal');
+    if (existing) existing.remove();
+
+    if (!this._serverColDefs || this._serverColDefs.length === 0) {
+        this.showToast('הגדרות עמודות לא נטענו', 'error');
+        return;
+    }
+
+    const userVisible = this._userColVisible || {};
+    const userOrder   = this._userColOrder   ||
+        this._serverColDefs.map(c => c.key);
+
+    // ─── בנה רשימת עמודות לתצוגה ───
+    const colsToShow = [...userOrder]
+        .filter(key => {
+            const def = this._serverColDefs.find(c => c.key === key);
+            return def && key !== '_select';
+        })
+        .map(key => {
+            const def = this._serverColDefs.find(c => c.key === key);
+            return { key, label: def.label, alwaysVisible: def.alwaysVisible };
+        });
+
+    const itemsHtml = colsToShow.map(col => `
+    <div class="srv-col-mgr-item"
+         data-col="${col.key}"
+         draggable="${col.alwaysVisible ? 'false' : 'true'}">
+        <i class="fas ${col.alwaysVisible 
+            ? 'fa-lock' : 'fa-grip-vertical'} srv-col-mgr-grip"
+           style="${col.alwaysVisible 
+            ? 'opacity:0.4;cursor:default;color:#6366f1' : ''}"></i>
+        <input type="checkbox"
+               id="srvUserCol-${col.key}"
+               ${(userVisible.hasOwnProperty(col.key)
+                    ? userVisible[col.key]
+                    : (this._serverColDefs.find(
+                        c => c.key === col.key)?.defaultVisible ?? true))
+                 ? 'checked' : ''}
+               ${col.alwaysVisible ? 'disabled' : ''}
+               onchange="window._srvDashboard
+                   ._toggleUserColVisibility(
+                       '${col.key}', this.checked)"
+               style="accent-color:#6366f1;width:15px;
+                      height:15px;cursor:pointer">
+        <label for="srvUserCol-${col.key}"
+               style="${col.alwaysVisible 
+                   ? 'color:#6366f1;font-weight:700' : ''}">
+            ${this.escHtml(col.label || col.key)}
+            ${col.alwaysVisible 
+                ? '<span style="font-size:0.65rem;color:#555;' +
+                  'margin-right:4px">(חובה)</span>'
+                : ''}
+        </label>
+    </div>`).join('');
+
+    const modal = document.createElement('div');
+    modal.id = 'srvUserColModal';
+    modal.className = 'srv-modal-overlay';
+
+    modal.innerHTML = `
+    <div class="srv-modal" style="max-width:420px;width:95%">
+        <div class="srv-modal-header" style="
+            background:linear-gradient(135deg,#1e1b4b,#312e81);
+            border-bottom:2px solid rgba(99,102,241,0.4)">
+            <h3 class="srv-modal-title">
+                <i class="fas fa-user-cog" style="color:#a5b4fc"></i>
+                הגדרות עמודות אישיות
+            </h3>
+            <button class="srv-modal-close"
+                    id="srvUserColClose">&times;</button>
+        </div>
+        <div style="padding:8px 20px 6px;
+                    background:rgba(99,102,241,0.06);
+                    border-bottom:1px solid rgba(99,102,241,0.15);
+                    font-size:0.78rem;color:#888;
+                    display:flex;align-items:center;gap:6px">
+            <i class="fas fa-info-circle" style="color:#6366f1"></i>
+            <span>גרור לשינוי סדר • סמן/בטל להצגה/הסתרה</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;
+                    padding:8px 18px;
+                    background:rgba(255,255,255,0.02);
+                    border-bottom:1px solid rgba(255,255,255,0.06)">
+            <button id="srvUserColSelectAll"
+                    style="padding:4px 12px;
+                           background:rgba(34,197,94,0.1);
+                           border:1px solid rgba(34,197,94,0.3);
+                           border-radius:5px;color:#86efac;
+                           font-size:0.75rem;font-weight:600;
+                           cursor:pointer;font-family:inherit;
+                           display:flex;align-items:center;gap:4px">
+                <i class="fas fa-check-double"></i> בחר הכל
+            </button>
+            <button id="srvUserColDeselectAll"
+                    style="padding:4px 12px;
+                           background:rgba(239,68,68,0.1);
+                                                      border:1px solid rgba(239,68,68,0.25);
+                           border-radius:5px;color:#fca5a5;
+                           font-size:0.75rem;font-weight:600;
+                           cursor:pointer;font-family:inherit;
+                           display:flex;align-items:center;gap:4px">
+                <i class="fas fa-times"></i> בטל הכל
+            </button>
+            <span id="srvUserColCount"
+                  style="font-size:0.75rem;color:#888;
+                         margin-right:auto"></span>
+        </div>
+        <div id="srvUserColList"
+             style="padding:14px 18px;overflow-y:auto;max-height:50vh">
+            ${itemsHtml}
+        </div>
+        <div class="srv-modal-footer"
+             style="justify-content:space-between">
+            <button id="srvUserColReset"
+                    style="padding:7px 14px;
+                           background:rgba(107,114,128,0.15);
+                           border:1px solid rgba(107,114,128,0.35);
+                           border-radius:6px;color:#9ca3af;
+                           font-size:0.82rem;font-weight:600;
+                           cursor:pointer;display:flex;
+                           align-items:center;gap:5px;
+                           font-family:inherit">
+                <i class="fas fa-undo"></i> איפוס
+            </button>
+            <div style="display:flex;gap:8px">
+                <button class="srv-modal-cancel-btn"
+                        id="srvUserColCancel">
+                    <i class="fas fa-times"></i> סגור
+                </button>
+                <button id="srvUserColApply"
+                        style="padding:7px 16px;
+                               background:linear-gradient(
+                                   135deg,#4f46e5,#7c3aed);
+                               border:none;border-radius:6px;
+                               color:white;font-size:0.82rem;
+                               font-weight:700;cursor:pointer;
+                               display:flex;align-items:center;
+                               gap:5px;font-family:inherit">
+                    <i class="fas fa-check"></i> החל
+                </button>
+            </div>
+        </div>
+    </div>`;
+
+    document.body.appendChild(modal);
+
+    // ─── עדכן מונה ───
+    const updateCount = () => {
+        const total   = modal.querySelectorAll(
+            '.srv-col-mgr-item input[type="checkbox"]:not(:disabled)').length;
+        const checked = modal.querySelectorAll(
+            '.srv-col-mgr-item input[type="checkbox"]:not(:disabled):checked').length;
+        const countEl = document.getElementById('srvUserColCount');
+        if (countEl) countEl.textContent = `${checked} / ${total} גלויות`;
+    };
+
+    updateCount();
+    modal.addEventListener('change', e => {
+        if (e.target.type === 'checkbox') updateCount();
+    });
+
+    // ─── אתחל Drag & Drop ───
+    this._initSrvColDragDrop('srvUserColList');
+
+    // ─── אירועים ───
+    const closeModal = () => modal.remove();
+
+    document.getElementById('srvUserColClose')
+        ?.addEventListener('click', closeModal);
+    document.getElementById('srvUserColCancel')
+        ?.addEventListener('click', closeModal);
+
+    document.getElementById('srvUserColSelectAll')
+        ?.addEventListener('click', () => {
+            modal.querySelectorAll(
+                '.srv-col-mgr-item input[type="checkbox"]:not(:disabled)')
+                .forEach(cb => {
+                    cb.checked = true;
+                    const key = cb.id.replace('srvUserCol-', '');
+                    if (!this._userColVisible) this._userColVisible = {};
+                    this._userColVisible[key] = true;
+                });
+            updateCount();
+        });
+
+    document.getElementById('srvUserColDeselectAll')
+        ?.addEventListener('click', () => {
+            modal.querySelectorAll(
+                '.srv-col-mgr-item input[type="checkbox"]:not(:disabled)')
+                .forEach(cb => {
+                    cb.checked = false;
+                    const key = cb.id.replace('srvUserCol-', '');
+                    if (!this._userColVisible) this._userColVisible = {};
+                    this._userColVisible[key] = false;
+                });
+            updateCount();
+        });
+
+    document.getElementById('srvUserColReset')
+        ?.addEventListener('click', () => {
+            this._resetUserColSettings();
+            modal.remove();
+        });
+
+    document.getElementById('srvUserColApply')
+        ?.addEventListener('click', () => {
+            this._applyUserColSettings(modal);
+        });
+}
+
+// ─── Toggle נראות עמודה אישית ─────────────────────────────────
+_toggleUserColVisibility(colKey, isVisible) {
+    const def = this._serverColDefs?.find(c => c.key === colKey);
+    if (def?.alwaysVisible) {
+        const cb = document.getElementById(`srvUserCol-${colKey}`);
+        if (cb) cb.checked = true;
+        this.showToast(`עמודת "${def.label}" חייבת להיות מוצגת`, 'info');
+        return;
+    }
+    if (!this._userColVisible) this._userColVisible = {};
+    this._userColVisible[colKey] = isVisible;
+}
+
+// ─── אתחל Drag & Drop לרשימת עמודות ─────────────────────────
+_initSrvColDragDrop(listId) {
+    const list = document.getElementById(listId);
+    if (!list) return;
+
+    let draggedItem = null;
+
+    list.querySelectorAll('.srv-col-mgr-item').forEach(item => {
+        if (item.getAttribute('draggable') === 'false') return;
+
+        item.addEventListener('dragstart', e => {
+            draggedItem = item;
+            item.style.opacity = '0.5';
+            e.dataTransfer.effectAllowed = 'move';
+        });
+
+        item.addEventListener('dragend', () => {
+            item.style.opacity = '1';
+            draggedItem = null;
+            list.querySelectorAll('.srv-col-mgr-item').forEach(i => {
+                i.style.borderColor = '';
+                i.style.background  = '';
+            });
+        });
+
+        item.addEventListener('dragover', e => {
+            e.preventDefault();
+            if (item !== draggedItem) {
+                item.style.borderColor = '#6366f1';
+                item.style.background  = 'rgba(99,102,241,0.1)';
+            }
+        });
+
+        item.addEventListener('dragleave', () => {
+            item.style.borderColor = '';
+            item.style.background  = '';
+        });
+
+        item.addEventListener('drop', e => {
+            e.preventDefault();
+            if (draggedItem && item !== draggedItem) {
+                const all   = [...list.querySelectorAll('.srv-col-mgr-item')];
+                const fromI = all.indexOf(draggedItem);
+                const toI   = all.indexOf(item);
+                if (fromI < toI)
+                    list.insertBefore(draggedItem, item.nextSibling);
+                else
+                    list.insertBefore(draggedItem, item);
+            }
+            item.style.borderColor = '';
+            item.style.background  = '';
+        });
+    });
+}
+
+// ─── החל הגדרות עמודות אישיות ────────────────────────────────
+_applyUserColSettings(modal) {
+    const list = document.getElementById('srvUserColList');
+    if (!list) return;
+
+    // ─── קרא סדר חדש מה-DOM ───
+    const newOrder = ['_select',
+        ...[...list.querySelectorAll('.srv-col-mgr-item')]
+            .map(item => item.getAttribute('data-col'))
+            .filter(Boolean)
+    ];
+
+    // ─── קרא נראות מה-checkboxes ───
+    const newVisible = {};
+    list.querySelectorAll('.srv-col-mgr-item input[type="checkbox"]')
+        .forEach(cb => {
+            const key = cb.id.replace('srvUserCol-', '');
+            newVisible[key] = cb.checked;
+        });
+
+    // ─── שמור ב-localStorage ───
+    try {
+        userSettings.setItem(this.LS_COL_ORDER,
+            JSON.stringify(newOrder));
+        userSettings.setItem(this.LS_COL_VISIBLE,
+            JSON.stringify(newVisible));
+    } catch(e) {}
+
+    this._userColOrder   = newOrder;
+    this._userColVisible = newVisible;
+
+    modal.remove();
+    this.renderContent();
+    this.showToast('✅ הגדרות עמודות נשמרו', 'success');
+}
+
+// ─── איפוס הגדרות עמודות אישיות ──────────────────────────────
+_resetUserColSettings() {
+    try {
+        userSettings.removeItem(this.LS_COL_ORDER);
+        userSettings.removeItem(this.LS_COL_VISIBLE);
+    } catch(e) {}
+
+    // ─── חזור לברירת מחדל מהשרת ───
+    if (this._serverColDefs) {
+        const defaultVisible = {};
+        const defaultOrder   = ['_select'];
+
+        this._serverColDefs
+            .sort((a, b) => (a.sortOrder ?? 50) - (b.sortOrder ?? 50))
+            .forEach(col => {
+                defaultVisible[col.key] = col.defaultVisible;
+                defaultOrder.push(col.key);
+            });
+
+        this._userColVisible = defaultVisible;
+        this._userColOrder   = defaultOrder;
+    }
+
+    this.renderContent();
+    this.showToast('✅ עמודות אופסו לברירת מחדל', 'success');
+}
+
+// ─── מודל ניהול עמודות גלובלי (אדמין) ───────────────────────
+async _openAdminColumnManager() {
+    if (!this.isAdmin) {
+        this.showToast('אין הרשאה', 'error');
+        return;
+    }
+
+    const existing = document.getElementById('srvAdminColModal');
+    if (existing) existing.remove();
+
+    // ─── הצג loading ───
+    const modal = document.createElement('div');
+    modal.id = 'srvAdminColModal';
+    modal.className = 'srv-modal-overlay';
+    modal.innerHTML = `
+    <div class="srv-modal" style="max-width:900px;width:96%">
+        <div class="srv-modal-header" style="
+            background:linear-gradient(135deg,#1e1b4b,#312e81);
+            border-bottom:2px solid rgba(99,102,241,0.4)">
+            <h3 class="srv-modal-title">
+                <i class="fas fa-columns" style="color:#a5b4fc"></i>
+                ניהול עמודות גלובלי - שרתים
+                <span style="padding:2px 10px;
+                             background:rgba(239,68,68,0.15);
+                             border:1px solid rgba(239,68,68,0.35);
+                             border-radius:8px;color:#fca5a5;
+                             font-size:0.72rem;font-weight:700">
+                    Admin Only
+                </span>
+            </h3>
+            <button class="srv-modal-close"
+                    id="srvAdminColClose">&times;</button>
+        </div>
+        <div style="display:flex;align-items:center;
+                    justify-content:center;
+                    padding:60px;gap:12px;color:#666">
+            <i class="fas fa-spinner fa-spin"
+               style="color:#6366f1;font-size:1.2rem"></i>
+            <span>טוען הגדרות...</span>
+        </div>
+    </div>`;
+
+    document.body.appendChild(modal);
+
+    document.getElementById('srvAdminColClose')
+        ?.addEventListener('click', () => modal.remove());
+
+    try {
+        const res  = await fetch('/Servers/GetColumnDefinitions',
+            { credentials: 'include' });
+        const data = await res.json();
+
+        if (!data.success)
+            throw new Error(data.error || 'שגיאה בטעינה');
+
+        this._renderAdminColModal(modal, data.definitions);
+
+    } catch (err) {
+        const modalEl = modal.querySelector('.srv-modal');
+        if (modalEl) {
+            modalEl.innerHTML += `
+            <div style="padding:20px;color:#f87171;text-align:center">
+                שגיאה: ${this.escHtml(err.message)}
+            </div>`;
+        }
+    }
+}
+
+// ─── רנדר תוכן מודל אדמין ────────────────────────────────────
+_renderAdminColModal(modalEl, defs) {
+    const columns    = defs.columns || [];
+    const lastUpd    = defs.lastUpdated || '—';
+    const updatedBy  = defs.updatedBy   || '—';
+
+    const sorted = [...columns].sort(
+        (a, b) => (a.sortOrder ?? 50) - (b.sortOrder ?? 50)
+    );
+
+    const rowsHtml = sorted.map(col => {
+        const isFixed = col.alwaysVisible;
+
+        return `
+        <div class="srv-col-mgr-item
+                    ${isFixed ? 'srv-col-mgr-item-fixed' : ''}"
+             data-key="${col.key}"
+             data-sort="${col.sortOrder ?? 50}"
+             draggable="${isFixed ? 'false' : 'true'}">
+
+            <div style="display:flex;flex-direction:column;
+                        align-items:center;gap:1px;width:60px;
+                        flex-shrink:0">
+                ${isFixed
+                    ? `<span style="color:#6366f1;font-size:0.65rem">
+                           <i class="fas fa-lock"></i>
+                       </span>`
+                    : `<button class="srv-col-order-btn"
+                               onclick="window._srvDashboard
+                                   ._moveSrvAdminRow('${col.key}', -1)"
+                               style="background:rgba(99,102,241,0.1);
+                                      border:1px solid rgba(99,102,241,0.2);
+                                      border-radius:3px;color:#6366f1;
+                                      cursor:pointer;padding:2px 6px;
+                                      font-size:0.55rem;line-height:1">
+                           <i class="fas fa-chevron-up"></i>
+                       </button>
+                       <span style="font-size:0.62rem;color:#555;
+                                    font-family:monospace">
+                           ${col.sortOrder ?? 50}
+                       </span>
+                       <button class="srv-col-order-btn"
+                               onclick="window._srvDashboard
+                                   ._moveSrvAdminRow('${col.key}', 1)"
+                               style="background:rgba(99,102,241,0.1);
+                                      border:1px solid rgba(99,102,241,0.2);
+                                      border-radius:3px;color:#6366f1;
+                                      cursor:pointer;padding:2px 6px;
+                                      font-size:0.55rem;line-height:1">
+                           <i class="fas fa-chevron-down"></i>
+                       </button>`
+                }
+            </div>
+
+            <div style="font-family:monospace;font-size:0.72rem;
+                        color:#6366f1;background:rgba(99,102,241,0.1);
+                        border:1px solid rgba(99,102,241,0.2);
+                        border-radius:4px;padding:2px 7px;
+                        white-space:nowrap;width:130px;
+                        flex-shrink:0;overflow:hidden;
+                        text-overflow:ellipsis">
+                ${col.key}
+            </div>
+
+            <div style="flex:1;min-width:0">
+                ${isFixed
+                    ? `<span style="font-size:0.82rem;color:#ccc;
+                                   font-weight:600">
+                           ${this.escHtml(col.label || col.key)}
+                       </span>`
+                    : `<input type="text"
+                               class="srv-edit-input srv-admin-col-label"
+                               data-key="${col.key}"
+                               value="${this.escHtml(col.label || col.key)}"
+                               style="padding:5px 8px !important;
+                                      font-size:0.82rem !important"/>`
+                }
+            </div>
+
+            <div style="display:flex;align-items:center;gap:6px;
+                        flex-shrink:0">
+                <label style="display:flex;align-items:center;
+                               gap:5px;cursor:pointer;
+                               font-size:0.75rem;color:#888">
+                    <input type="checkbox"
+                           class="srv-admin-col-default-cb"
+                           data-key="${col.key}"
+                           ${col.defaultVisible ? 'checked' : ''}
+                           ${isFixed ? 'disabled' : ''}
+                           style="accent-color:#6366f1;
+                                  width:13px;height:13px">
+                    ברירת מחדל
+                </label>
+                <label style="display:flex;align-items:center;
+                               gap:5px;cursor:pointer;
+                               font-size:0.75rem;color:#888">
+                    <input type="checkbox"
+                           class="srv-admin-col-always-cb"
+                           data-key="${col.key}"
+                           ${col.alwaysVisible ? 'checked' : ''}
+                           ${isFixed ? 'disabled' : ''}
+                           style="accent-color:#f59e0b;
+                                  width:13px;height:13px">
+                    חובה
+                </label>
+            </div>
+
+            <div style="width:36px;flex-shrink:0;text-align:center">
+                ${isFixed
+                    ? `<span style="color:#333;font-size:0.65rem">
+                           <i class="fas fa-lock"></i>
+                       </span>`
+                    : `<button onclick="window._srvDashboard
+                                   ._deleteSrvAdminCol('${col.key}')"
+                               style="background:none;
+                                      border:1px solid transparent;
+                                      border-radius:5px;color:#444;
+                                      cursor:pointer;font-size:0.7rem;
+                                      padding:4px 6px;transition:all 0.15s"
+                               onmouseover="this.style.background='rgba(239,68,68,0.15)';
+                                            this.style.color='#fca5a5'"
+                               onmouseout="this.style.background='none';
+                                           this.style.color='#444'">
+                           <i class="fas fa-trash-alt"></i>
+                       </button>`
+                }
+            </div>
+        </div>`;
+    }).join('');
+
+    const modal = modalEl.querySelector('.srv-modal');
+    modal.innerHTML = `
+    <div class="srv-modal-header" style="
+        background:linear-gradient(135deg,#1e1b4b,#312e81);
+        border-bottom:2px solid rgba(99,102,241,0.4)">
+        <h3 class="srv-modal-title">
+            <i class="fas fa-columns" style="color:#a5b4fc"></i>
+            ניהול עמודות גלובלי - שרתים
+            <span style="padding:2px 10px;
+                         background:rgba(239,68,68,0.15);
+                         border:1px solid rgba(239,68,68,0.35);
+                         border-radius:8px;color:#fca5a5;
+                         font-size:0.72rem;font-weight:700">
+                Admin Only
+            </span>
+        </h3>
+        <button class="srv-modal-close"
+                id="srvAdminColClose2">&times;</button>
+    </div>
+
+    <div style="display:flex;align-items:center;gap:10px;
+                padding:8px 20px;
+                background:rgba(99,102,241,0.06);
+                border-bottom:1px solid rgba(99,102,241,0.15);
+                font-size:0.78rem;color:#888">
+        <i class="fas fa-info-circle" style="color:#6366f1"></i>
+        <span>
+            עדכון אחרון:
+            <strong style="color:#a5b4fc">${lastUpd}</strong>
+            על ידי
+            <strong style="color:#a5b4fc">${updatedBy}</strong>
+        </span>
+        <span style="margin-right:auto;color:#555">
+            שינויים ישפיעו על
+            <strong style="color:#fcd34d">כל המשתמשים</strong>
+        </span>
+    </div>
+
+    <div style="display:grid;
+                grid-template-columns:70px 140px 1fr 200px 36px;
+                align-items:center;gap:8px;
+                padding:6px 20px;
+                background:#0f0f1e;
+                border-bottom:2px solid rgba(99,102,241,0.25);
+                font-size:0.68rem;font-weight:700;
+                color:#555;text-transform:uppercase">
+        <div style="color:#6366f1;text-align:center">סדר</div>
+        <div style="color:#6366f1">מפתח</div>
+        <div>תווית</div>
+        <div>הגדרות</div>
+        <div></div>
+    </div>
+
+    <div id="srvAdminColBody"
+         style="overflow-y:auto;max-height:55vh;padding:8px 16px;
+                display:flex;flex-direction:column;gap:6px">
+        ${rowsHtml}
+    </div>
+
+    <div style="padding:12px 20px;
+                background:rgba(34,197,94,0.04);
+                border-top:1px solid rgba(34,197,94,0.15)">
+        <div style="font-size:0.78rem;font-weight:600;
+                    color:#86efac;margin-bottom:8px;
+                    display:flex;align-items:center;gap:6px">
+            <i class="fas fa-plus-circle" style="color:#22c55e"></i>
+            הוסף עמודה חדשה
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="text"
+                   id="srvNewColKey"
+                   class="srv-edit-input"
+                   placeholder="מפתח (camelCase)"
+                   style="flex:1;min-width:120px;padding:6px 10px !important;
+                          font-size:0.8rem !important;direction:ltr"/>
+            <input type="text"
+                   id="srvNewColLabel"
+                   class="srv-edit-input"
+                   placeholder="תווית בעברית"
+                   style="flex:1;min-width:120px;padding:6px 10px !important;
+                          font-size:0.8rem !important"/>
+            <label style="display:flex;align-items:center;gap:5px;
+                           font-size:0.78rem;color:#aaa;
+                           cursor:pointer;white-space:nowrap">
+                <input type="checkbox" id="srvNewColDefault"
+                       style="accent-color:#6366f1;width:14px;height:14px">
+                ברירת מחדל
+            </label>
+            <button id="srvNewColAdd"
+                    style="padding:6px 14px;
+                           background:rgba(34,197,94,0.15);
+                           border:1px solid rgba(34,197,94,0.4);
+                           border-radius:6px;color:#86efac;
+                           font-size:0.8rem;font-weight:600;
+                           cursor:pointer;font-family:inherit;
+                           white-space:nowrap">
+                <i class="fas fa-plus"></i> הוסף
+            </button>
+        </div>
+    </div>
+
+    <div class="srv-modal-footer"
+         style="justify-content:space-between;
+                background:#13132a;
+                border-top:1px solid #2a2a4e">
+        <span style="font-size:0.75rem;color:#555">
+            <i class="fas fa-server" style="color:#6366f1"></i>
+            <span id="srvAdminColCount">${columns.length} עמודות</span>
+        </span>
+        <div style="display:flex;gap:8px">
+            <button class="srv-modal-cancel-btn"
+                    id="srvAdminColCancel">
+                <i class="fas fa-times"></i> ביטול
+            </button>
+            <button id="srvAdminColSave"
+                    style="padding:8px 20px;
+                           background:linear-gradient(
+                               135deg,#4f46e5,#7c3aed);
+                           border:none;border-radius:6px;
+                           color:white;font-size:0.85rem;
+                           font-weight:700;cursor:pointer;
+                           display:flex;align-items:center;
+                           gap:6px;font-family:inherit">
+                <i class="fas fa-globe"></i>
+                שמור לכל המשתמשים
+            </button>
+        </div>
+    </div>`;
+
+    window._srvDashboard = this;
+
+    document.getElementById('srvAdminColClose2')
+        ?.addEventListener('click', () => modalEl.remove());
+    document.getElementById('srvAdminColCancel')
+        ?.addEventListener('click', () => modalEl.remove());
+    document.getElementById('srvAdminColSave')
+        ?.addEventListener('click', () =>
+            this._saveAdminColDefs(modalEl));
+    document.getElementById('srvNewColAdd')
+        ?.addEventListener('click', () =>
+            this._addSrvAdminCol(modalEl));
+
+    this._initSrvColDragDrop('srvAdminColBody');
+}
+
+// ─── הזז שורה למעלה/למטה ─────────────────────────────────────
+_moveSrvAdminRow(key, direction) {
+    const body = document.getElementById('srvAdminColBody');
+    if (!body) return;
+
+    const rows    = [...body.querySelectorAll('.srv-col-mgr-item')];
+    const movable = rows.filter(r =>
+        r.getAttribute('draggable') !== 'false');
+    const cur     = body.querySelector(
+        `.srv-col-mgr-item[data-key="${key}"]`);
+    if (!cur) return;
+
+    const idx    = movable.indexOf(cur);
+    const target = movable[idx + direction];
+    if (!target) return;
+
+    if (direction === -1)
+        target.parentNode.insertBefore(cur, target);
+    else
+        target.parentNode.insertBefore(cur, target.nextSibling);
+
+    // ─── עדכן מספרי סדר ───
+    let order = 0;
+    rows.forEach(row => {
+        const numEl = row.querySelector('span[style*="font-family:monospace"]');
+        if (numEl) numEl.textContent = order;
+        row.dataset.sort = order++;
+    });
+
+    cur.style.transition = 'background 0.3s';
+    cur.style.background = 'rgba(99,102,241,0.15)';
+    setTimeout(() => { cur.style.background = ''; }, 400);
+}
+
+// ─── מחק עמודה ───────────────────────────────────────────────
+_deleteSrvAdminCol(key) {
+    const row = document.querySelector(
+        `#srvAdminColBody .srv-col-mgr-item[data-key="${key}"]`);
+    if (!row) return;
+
+    const labelInput = row.querySelector('.srv-admin-col-label');
+    const label      = labelInput?.value || key;
+
+    if (!confirm(`למחוק את העמודה "${label}" (${key})?`)) return;
+
+    row.style.transition = 'opacity 0.3s, transform 0.3s';
+    row.style.opacity    = '0';
+    row.style.transform  = 'translateX(20px)';
+
+    setTimeout(() => {
+        row.remove();
+        this._updateSrvAdminColCount();
+        this.showToast(`🗑️ עמודה "${label}" הוסרה`, 'info');
+    }, 300);
+}
+
+// ─── הוסף עמודה חדשה ─────────────────────────────────────────
+_addSrvAdminCol(modalEl) {
+    const keyInput   = document.getElementById('srvNewColKey');
+    const labelInput = document.getElementById('srvNewColLabel');
+    const defCb      = document.getElementById('srvNewColDefault');
+
+    const key   = (keyInput?.value   || '').trim();
+    const label = (labelInput?.value || '').trim();
+    const isDef = defCb?.checked ?? false;
+
+    if (!key) {
+        this.showToast('מפתח נדרש', 'error');
+        keyInput?.focus();
+        return;
+    }
+
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(key)) {
+        this.showToast('מפתח חייב להתחיל באות ולהכיל רק אותיות/מספרים', 'error');
+        keyInput?.focus();
+        return;
+    }
+
+    if (!label) {
+        this.showToast('תווית נדרשת', 'error');
+        labelInput?.focus();
+        return;
+    }
+
+    const existing = document.querySelector(
+        `#srvAdminColBody .srv-col-mgr-item[data-key="${key}"]`);
+    if (existing) {
+        this.showToast(`עמודה "${key}" כבר קיימת`, 'error');
+        return;
+    }
+
+    const body     = document.getElementById('srvAdminColBody');
+    const allRows  = body?.querySelectorAll('.srv-col-mgr-item') || [];
+    const maxOrder = Math.max(0, ...[...allRows].map(r =>
+        parseInt(r.dataset.sort || '0')));
+    const newOrder = maxOrder + 1;
+
+    const newRow = document.createElement('div');
+    newRow.className    = 'srv-col-mgr-item';
+    newRow.dataset.key  = key;
+    newRow.dataset.sort = String(newOrder);
+        newRow.setAttribute('draggable', 'true');
+    newRow.style.opacity   = '0';
+    newRow.style.transform = 'translateX(-10px)';
+
+    newRow.innerHTML = `
+        <div style="display:flex;flex-direction:column;
+                    align-items:center;gap:1px;width:60px;flex-shrink:0">
+            <button class="srv-col-order-btn"
+                    onclick="window._srvDashboard
+                        ._moveSrvAdminRow('${key}', -1)"
+                    style="background:rgba(99,102,241,0.1);
+                           border:1px solid rgba(99,102,241,0.2);
+                           border-radius:3px;color:#6366f1;
+                           cursor:pointer;padding:2px 6px;
+                           font-size:0.55rem;line-height:1">
+                <i class="fas fa-chevron-up"></i>
+            </button>
+            <span style="font-size:0.62rem;color:#555;
+                         font-family:monospace">${newOrder}</span>
+            <button class="srv-col-order-btn"
+                    onclick="window._srvDashboard
+                        ._moveSrvAdminRow('${key}', 1)"
+                    style="background:rgba(99,102,241,0.1);
+                           border:1px solid rgba(99,102,241,0.2);
+                           border-radius:3px;color:#6366f1;
+                           cursor:pointer;padding:2px 6px;
+                           font-size:0.55rem;line-height:1">
+                <i class="fas fa-chevron-down"></i>
+            </button>
+        </div>
+        <div style="font-family:monospace;font-size:0.72rem;
+                    color:#6366f1;background:rgba(99,102,241,0.1);
+                    border:1px solid rgba(99,102,241,0.2);
+                    border-radius:4px;padding:2px 7px;
+                    white-space:nowrap;width:130px;flex-shrink:0;
+                    overflow:hidden;text-overflow:ellipsis">
+            ${key}
+        </div>
+        <div style="flex:1;min-width:0">
+            <input type="text"
+                   class="srv-edit-input srv-admin-col-label"
+                   data-key="${key}"
+                   value="${this.escHtml(label)}"
+                   style="padding:5px 8px !important;
+                          font-size:0.82rem !important"/>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+            <label style="display:flex;align-items:center;gap:5px;
+                           cursor:pointer;font-size:0.75rem;color:#888">
+                <input type="checkbox"
+                       class="srv-admin-col-default-cb"
+                       data-key="${key}"
+                       ${isDef ? 'checked' : ''}
+                       style="accent-color:#6366f1;
+                              width:13px;height:13px">
+                ברירת מחדל
+            </label>
+            <label style="display:flex;align-items:center;gap:5px;
+                           cursor:pointer;font-size:0.75rem;color:#888">
+                <input type="checkbox"
+                       class="srv-admin-col-always-cb"
+                       data-key="${key}"
+                       style="accent-color:#f59e0b;
+                              width:13px;height:13px">
+                חובה
+            </label>
+        </div>
+        <div style="width:36px;flex-shrink:0;text-align:center">
+            <button onclick="window._srvDashboard
+                        ._deleteSrvAdminCol('${key}')"
+                    style="background:none;
+                           border:1px solid transparent;
+                           border-radius:5px;color:#444;
+                           cursor:pointer;font-size:0.7rem;
+                           padding:4px 6px;transition:all 0.15s"
+                    onmouseover="this.style.background='rgba(239,68,68,0.15)';
+                                 this.style.color='#fca5a5'"
+                    onmouseout="this.style.background='none';
+                                this.style.color='#444'">
+                <i class="fas fa-trash-alt"></i>
+            </button>
+        </div>`;
+
+    if (body) body.appendChild(newRow);
+
+    // ─── אנימציה כניסה ───
+    requestAnimationFrame(() => {
+        newRow.style.transition = 'opacity 0.3s, transform 0.3s';
+        newRow.style.opacity    = '1';
+        newRow.style.transform  = 'translateX(0)';
+    });
+
+    // ─── אתחל drag & drop לשורה החדשה ───
+    this._initSrvColDragDrop('srvAdminColBody');
+
+    // ─── נקה שדות ───
+    if (keyInput)   keyInput.value   = '';
+    if (labelInput) labelInput.value = '';
+    if (defCb)      defCb.checked    = false;
+
+    this._updateSrvAdminColCount();
+    this.showToast(`✅ עמודה "${label}" נוספה`, 'success');
+}
+
+// ─── עדכן מונה עמודות ────────────────────────────────────────
+_updateSrvAdminColCount() {
+    const countEl = document.getElementById('srvAdminColCount');
+    if (!countEl) return;
+    const total = document.querySelectorAll(
+        '#srvAdminColBody .srv-col-mgr-item').length;
+    countEl.textContent = `${total} עמודות`;
+}
+
+// ─── שמור הגדרות גלובליות לשרת ──────────────────────────────
+async _saveAdminColDefs(modalEl) {
+    const saveBtn = document.getElementById('srvAdminColSave');
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML =
+            '<i class="fas fa-spinner fa-spin"></i> שומר...';
+    }
+
+    try {
+        const body = document.getElementById('srvAdminColBody');
+        if (!body) throw new Error('לא נמצא גוף הטבלה');
+
+        const columns = [];
+        let   sortOrder = 0;
+
+        [...body.querySelectorAll('.srv-col-mgr-item')].forEach(row => {
+            const key = row.dataset.key;
+            if (!key) return;
+
+            const labelInput = row.querySelector('.srv-admin-col-label');
+            const labelText  = row.querySelector(
+                'span[style*="font-weight:600"]');
+            const label      = labelInput?.value?.trim()
+                             || labelText?.textContent?.trim()
+                             || key;
+
+            const defaultCb = row.querySelector(
+                `.srv-admin-col-default-cb[data-key="${key}"]`);
+            const alwaysCb  = row.querySelector(
+                `.srv-admin-col-always-cb[data-key="${key}"]`);
+
+            columns.push({
+                key,
+                label,
+                defaultVisible: defaultCb?.checked ?? true,
+                alwaysVisible:  alwaysCb?.checked  ?? false,
+                canReorder:     true,
+                sortOrder:      sortOrder++
+            });
+        });
+
+        if (columns.length === 0)
+            throw new Error('לא נמצאו עמודות לשמירה');
+
+        const res  = await fetch('/Servers/SaveColumnDefinitions', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ columns })
+        });
+        const data = await res.json();
+
+        if (!data.success)
+            throw new Error(data.error || 'שגיאה בשמירה');
+
+        // ─── עדכן הגדרות מקומיות ───
+        await this._loadColumnDefinitionsFromServer();
+
+        modalEl.remove();
+        this.renderContent();
+
+        this.showToast(
+            `✅ ${data.message} — יחול על כל המשתמשים`,
+            'success', 5000
+        );
+
+    } catch (err) {
+        console.error('_saveAdminColDefs error:', err);
+        this.showToast('שגיאה: ' + err.message, 'error');
+
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.innerHTML =
+                '<i class="fas fa-globe"></i> שמור לכל המשתמשים';
+        }
+    }
+}
+
     // ─── תצוגת טבלה ──────────────────────────────────────────
     renderTable() {
         const content = document.getElementById('srvContent');
         if (!content) return;
 
-        // ─── אפס דגל הרחבת עמודת PING ────────────────────────────
         this._pingColumnExpanded = false;
 
         const { page, total, pages } = this._getPaginationInfo();
 
         if (this.filteredServers.length === 0) {
             content.innerHTML = `
-        <div class="srv-empty">
-            <i class="fas fa-server"></i>
-            <p>לא נמצאו שרתים</p>
-        </div>`;
+            <div class="srv-empty">
+                <i class="fas fa-server"></i>
+                <p>לא נמצאו שרתים</p>
+            </div>`;
             this.renderPagination(0, 0);
             return;
         }
 
-        // ← עמודות מעודכנות - תואמות לייצוא האקסל
-        const cols = [
-            ...(this.isAdmin ? [{ key: '_select', label: '', width: '36px' }] : []),
-            { key: 'name', label: 'שם שרת', width: '110px' },
-            { key: 'scannedVia', label: 'כתובת IP', width: '90px' },
-            { key: 'environment', label: 'סביבה', width: '70px' },
-            { key: 'isVirtual', label: 'סוג', width: '70px' },
-            { key: 'os', label: 'מ׳ הפעלה', width: '75px' },
-            { key: 'systemName', label: 'שם מערכת', width: '80px' },
-            { key: 'catalogNumber', label: 'מס׳ קטלוג', width: '80px' },
-            { key: 'systemStatus', label: 'סטטוס', width: '60px' },
-            { key: 'systemManager', label: 'מנהל מערכת', width: '80px' },
-            { key: 'team', label: 'צוות', width: '80px' },
-            { key: 'department', label: 'מחלקה', width: '80px' },
-            { key: 'domain', label: 'תחום', width: '80px' },
-            { key: 'bootType', label: 'ס׳ אתחול', width: '65px' },
-            { key: 'canShutdown', label: 'כיבוי', width: '55px' },
-            { key: 'isHealthy', label: 'תקינות', width: '55px' },
-            { key: 'notes', label: 'הערות', width: '80px' },
-            { key: 'bigfixStatus', label: 'Updates', width: '80px' },
-            { key: 'bigfixDate', label: '', width: '70px' },
-            { key: 'ping', label: 'PING', width: '70px' },
-        ];
+        // ─── בנה עמודות לפי הגדרות דינמיות ───
+        const cols = this._buildColsFromDefs();
+
         const allSelected = page.length > 0 &&
             page.every(s => this.selectedServers.has(s.name));
 
+        // ─── בנה כותרות ───
         const headerHtml = cols.map(c => {
-            // ─── עמודת checkbox ───
             if (c.key === '_select') {
-                // ← הוסף בדיקת isAdmin לפני הצגת checkbox
                 if (this.isAdmin) {
                     return `
-            <th class="srv-th srv-th-select"
-                style="min-width:${c.width};width:${c.width}">
-                <input type="checkbox"
-                    class="srv-cb srv-cb-all"
-                    ${allSelected ? 'checked' : ''}
-                    title="בחר הכל">
-            </th>`;
+                    <th class="srv-th srv-th-select"
+                        style="min-width:${c.width};width:${c.width}">
+                        <input type="checkbox"
+                            class="srv-cb srv-cb-all"
+                            ${allSelected ? 'checked' : ''}
+                            title="בחר הכל">
+                    </th>`;
                 }
+                return `<th style="min-width:0;width:0"></th>`;
             }
 
-            // ── עמודות שתומכות בסינון מהכותרת ──
             const filterableColumns = {
-                'environment': { filterId: 'srvFltEnv', type: 'select' },
-                'isVirtual': { filterId: 'srvFltVirtual', type: 'select' },
-                'systemStatus': { filterId: 'srvFltStatus', type: 'select' },
-                'isHealthy': { filterId: 'srvFltHealthy', type: 'select' },
-                'department': { filterId: 'srvFltDept', type: 'search' },
-                'team': { filterId: 'srvFltTeam', type: 'search' },
-                'os': { filterId: 'srvFltOs', type: 'select' },
-                'systemName': { filterId: 'srvFltSystemName', type: 'search' },
-                'systemManager': { filterId: 'srvFltSystemManager', type: 'search' },
-                'bootType': { filterId: 'srvFltBootType', type: 'select' },
-                'bigfixStatus': { filterId: 'srvFltBigfix', type: 'select' },
-                'domain': { filterId: 'srvFltDomain', type: 'search' },
-                'canShutdown': { filterId: 'srvFltCanShutdown', type: 'select' },
+                'environment': true, 'isVirtual': true,
+                'systemStatus': true, 'isHealthy': true,
+                'department': true, 'team': true, 'os': true,
+                'systemName': true, 'systemManager': true,
+                'bootType': true, 'bigfixStatus': true,
+                'domain': true, 'canShutdown': true, 'shutdownStatus': true, 'site': true,
             };
 
-            const filterInfo = filterableColumns[c.key];
-            const isFiltered = filterInfo &&
+            const isFilterable = !!filterableColumns[c.key];
+            const isFiltered   = isFilterable &&
                 this.filters[c.key] && this.filters[c.key] !== 'all';
+            const isSortable   = c.key !== 'ping';
 
-            // ── בנה אינדיקטור פילטר פעיל ──
             const filterIndicator = isFiltered
-                ? `<span class="srv-th-filter-dot" 
-                    title="פילטר פעיל: ${this.escHtml(this._filterValToString(this.filters[c.key]))}">
-                </span>`
+                ? `<span class="srv-th-filter-dot"
+                    title="פילטר פעיל"></span>`
                 : '';
 
-            // ── בנה כפתור פילטר בכותרת ──
-            const filterBtn = filterInfo
+            const filterBtn = isFilterable
                 ? `<button class="srv-th-filter-btn
-                             ${isFiltered ? 'srv-th-filter-active' : ''}"
-                       data-col="${c.key}"
-                       title="${isFiltered
-                    ? 'פילטר פעיל - לחץ לניקוי/שינוי'
-                    : 'לחץ לסינון עמודה זו'}"
-                       onclick="event.stopPropagation();
+                            ${isFiltered ? 'srv-th-filter-active' : ''}"
+                    data-col="${c.key}"
+                    onclick="event.stopPropagation();
                                 window._srvDashboard
                                     ._toggleColumnFilter('${c.key}')">
-                   <i class="fas fa-filter"></i>
-               </button>`
+                <i class="fas fa-filter"></i>
+            </button>`
+                : '';
+
+            const sortIcon = isSortable
+                ? (this.sortColumn === c.key
+                    ? `<i class="fas fa-sort-${
+                        this.sortDirection === 'asc' ? 'up' : 'down'
+                    } srv-th-sort-icon"></i>`
+                    : '<i class="fas fa-sort srv-sort-icon-dim"></i>')
                 : '';
 
             return `
-        <th class="srv-th ${this.sortColumn === c.key ? 'sorted' : ''}
-                   ${isFiltered ? 'srv-th-filtered' : ''}"
-            data-col="${c.key}"
-            style="min-width:${c.width}">
-            <div class="srv-th-content">
-                <span class="srv-th-label">${c.label}</span>
-                ${filterIndicator}
-                <div class="srv-th-actions">
-                    ${filterBtn}
-                    ${this.sortColumn === c.key
-                    ? `<i class="fas fa-sort-${this.sortDirection === 'asc' ? 'up' : 'down'
-                    } srv-th-sort-icon"></i>`
-                    : '<i class="fas fa-sort srv-sort-icon-dim"></i>'}
+            <th class="srv-th ${this.sortColumn === c.key ? 'sorted' : ''}
+                    ${isFiltered ? 'srv-th-filtered' : ''}"
+                ${isSortable ? `data-col="${c.key}"` : ''}
+                style="min-width:${c.width}">
+                <div class="srv-th-content">
+                    <span class="srv-th-label">${c.label}</span>
+                    ${filterIndicator}
+                    <div class="srv-th-actions">
+                        ${filterBtn}
+                        ${sortIcon}
+                    </div>
                 </div>
-            </div>
-            <!-- ── Inline Filter Popup ── -->
-            <div class="srv-th-filter-popup"
-                 id="srvThFilter_${c.key}"
-                 style="display:none"
-                 onclick="event.stopPropagation()">
-            </div>
-        </th>`;
+                <div class="srv-th-filter-popup"
+                    id="srvThFilter_${c.key}"
+                    style="display:none"
+                    onclick="event.stopPropagation()">
+                </div>
+            </th>`;
         }).join('');
 
+        // ─── בנה שורות נתונים ───
         const rowsHtml = page.map(s => {
-            const envClass = s.environment === 'PROD'
-                ? 'srv-badge-prod' : 'srv-badge-nonprod';
-            const virtNorm = this._normalizeVirtual(s.isVirtual);
-            const virtClass = virtNorm === 'TRUE'
-                ? 'srv-badge-virtual'
-                : virtNorm === 'FALSE'
-                    ? 'srv-badge-physical'
-                    : 'srv-badge-neutral';
-            const statusClass = this._getStatusClass(s.systemStatus);
-            const healthClass = this._getHealthClass(s.isHealthy);
-            const osShort = this._simplifyOs(s.os);
-
             const isSelected = this.selectedServers.has(s.name);
+            const isAnomalous = this._isAnomalousShutdown(s);
+            const cells = cols.map(c => this._buildCell(s, c)).join('');
 
             return `
-        <tr class="srv-tr ${isSelected ? 'srv-tr-selected' : ''}"
-            data-name="${this.escHtml(s.name)}">
+            <tr class="srv-tr 
+                    ${isSelected ? 'srv-tr-selected' : ''} 
+                    ${isAnomalous ? 'srv-tr-anomalous-shutdown' : ''}"
+                data-name="${this.escHtml(s.name)}"
+                ${isAnomalous ? 'title="⚠️ שרת זה כבוי אך מסומן כ-לא ניתן לכיבוי!"' : ''}>
+                ${cells}
+            </tr>`;
+        }).join('');
 
-            <!-- Checkbox -->
-             ${this.isAdmin ? `
-            <td class="srv-td srv-td-select">
-               <input type="checkbox"
-                    class="srv-cb srv-cb-row"
-                    data-name="${this.escHtml(s.name)}"
-                    ${isSelected ? 'checked' : ''}>
-            </td>` : ''}
+        // ─── בנה colgroup ───
+        const colgroupHtml = cols.map(c => {
+            if (c.key === 'name') {
+                return `<col style="width:150px;min-width:150px;max-width:150px">`;
+            }
+            return `<col style="width:${c.width};min-width:${c.width}">`;
+        }).join('');
 
-            <!-- שם שרת -->
-            <td class="srv-td srv-td-name">
-                <span class="srv-server-name"
-                    title="${this.escHtml(s.name)}">
-                    ${this.escHtml(s.name)}
-                </span>
-            </td>
+        content.innerHTML = `
+        <table class="srv-table">
+            <colgroup>${colgroupHtml}</colgroup>
+            <thead>
+                <tr>${headerHtml}</tr>
+            </thead>
+            <tbody id="srvTbody">
+                ${rowsHtml}
+            </tbody>
+        </table>`;
 
-           <!-- כתובת IP -->
-            <td class="srv-td srv-td-ip"
-                title="${this.escHtml(s.scannedVia || '')}">
-                ${this.escHtml(this._extractPrimaryIp(s.scannedVia))}
-            </td>
+        this.renderPagination(total, pages);
+    }
 
-            <!-- סביבה -->
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${envClass}">
-                    ${this.escHtml(s.environment || '')}
-                </span>
-            </td>
+    _isAnomalousShutdown(server) {
+        return server.canShutdown === 'לא' && 
+            server.shutdownStatus === 'כבוי';
+    }
 
-            <!-- סוג -->
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${virtClass}">
-                    ${virtNorm === 'TRUE'
-                    ? '☁️ וירטואלי'
-                    : virtNorm === 'FALSE'
-                        ? '🖥️ פיזי'
-                        : '❓ לא ידוע'}
-                </span>
-            </td>
+    _buildCell(s, col) {
+        const envClass    = s.environment === 'PROD'
+            ? 'srv-badge-prod' : 'srv-badge-nonprod';
+        const virtNorm    = this._normalizeVirtual(s.isVirtual);
+        const virtClass   = virtNorm === 'TRUE'
+            ? 'srv-badge-virtual'
+            : virtNorm === 'FALSE'
+                ? 'srv-badge-physical'
+                : 'srv-badge-neutral';
+        const statusClass = this._getStatusClass(s.systemStatus);
+        const healthClass = this._getHealthClass(s.isHealthy);
+        const osShort     = this._simplifyOs(s.os);
+        const isSelected  = this.selectedServers.has(s.name);
 
-            <!-- מערכת הפעלה -->
-            <td class="srv-td srv-td-os"
-                title="${this.escHtml(s.os || '')}">
-                ${this.escHtml(osShort)}
-            </td>
+        switch (col.key) {
 
-            <!-- שם מערכת -->
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.systemName || '')}">
-                ${this.escHtml(s.systemName || '')}
-            </td>
+            case '_select':
+                if (!this.isAdmin) return `<td style="width:0;padding:0"></td>`;
+                return `
+                <td class="srv-td srv-td-select">
+                    <input type="checkbox"
+                        class="srv-cb srv-cb-row"
+                        data-name="${this.escHtml(s.name)}"
+                        ${isSelected ? 'checked' : ''}>
+                </td>`;
 
-            <!-- מספר קטלוג -->
-            <td class="srv-td srv-td-catalog"
-                title="${this.escHtml(s.catalogNumber || '')}">
-                ${s.catalogNumber
-                    ? `<span class="srv-system-name-link"
-                            data-system-name="${this.escHtml(s.systemName)}"
-                            title="לחץ לפרטי מערכת: ${this.escHtml(s.systemName)} (#${this.escHtml(s.catalogNumber)})">
-                        ${this.escHtml(s.catalogNumber)}
-                    </span>`
-                    : this.escHtml(s.catalogNumber || '')}
-            </td>
+            case 'name':
+                return `
+                <td class="srv-td srv-td-name">
+                    <span class="srv-server-name"
+                        title="${this.escHtml(s.name)}">
+                        ${this.escHtml(s.name)}
+                    </span>
+                    ${s.isHidden ? `
+                    <span class="srv-hidden-badge"
+                        title="שרת מוסתר - גלוי לאדמינים בלבד">
+                        <i class="fas fa-eye-slash"></i>
+                    </span>` : ''}
+                </td>`;
 
-            <!-- סטטוס מערכת -->
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${statusClass}">
-                    ${this.escHtml(s.systemStatus || '')}
-                </span>
-            </td>
+            case 'scannedVia':
+                return `
+                <td class="srv-td srv-td-ip"
+                    title="${this.escHtml(s.scannedVia || '')}">
+                    ${this.escHtml(
+                        this._extractPrimaryIp(s.scannedVia))}
+                </td>`;
 
-            <!-- מנהל מערכת -->
-            <td class="srv-td srv-td-truncate"
-            dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.systemManager || '')}">
-                ${this.escHtml(s.systemManager || '')}
-            </td>
+            case 'environment':
+                return `
+                <td class="srv-td srv-td-center">
+                    <span class="srv-badge ${envClass}">
+                        ${this.escHtml(s.environment || '')}
+                    </span>
+                </td>`;
 
-            <!-- צוות -->
-            <td class="srv-td srv-td-truncate"
-            dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.team || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.team))}
-            </td>
+            case 'isVirtual':
+                return `
+                <td class="srv-td srv-td-center">
+                    <span class="srv-badge ${virtClass}">
+                        ${virtNorm === 'TRUE'
+                            ? '☁️ וירטואלי'
+                            : virtNorm === 'FALSE'
+                                ? '🖥️ פיזי'
+                                : '❓ לא ידוע'}
+                    </span>
+                </td>`;
 
-            <!-- מחלקה -->
-            <td class="srv-td srv-td-truncate"
-            dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.department || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.department))}
-            </td>
-            <!-- תחום -->
-            <td class="srv-td srv-td-truncate"
-            dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.domain || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.domain))}
-            </td>
+            case 'os':
+                return `
+                <td class="srv-td srv-td-os"
+                    title="${this.escHtml(s.os || '')}">
+                    ${this.escHtml(osShort)}
+                </td>`;
 
-            <!-- סוג אתחול -->
-            <td class="srv-td srv-td-truncate"
-            dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.bootType || '')}">
-                ${this.escHtml(s.bootType || '')}
-            </td>
+            case 'systemName':
+                return `
+                <td class="srv-td srv-td-truncate"
+                    dir="${this._detectTextDir(s.systemName)}"
+                    title="${this.escHtml(s.systemName || '')}">
+                    ${this.escHtml(s.systemName || '')}
+                </td>`;
 
-            <!-- ניתן לכבות -->
-            <td class="srv-td srv-td-center srv-td-inline-select">
-                ${this._buildInlineSelect(
-                        s.name,
-                        'canShutdown',
-                        s.canShutdown || '',
+            case 'catalogNumber':
+                return `
+                <td class="sc-td srv-td-catalog"
+                    style="white-space:nowrap; min-width:120px;"
+                    title="${this.escHtml(s.catalogNumber || '')}">
+                    ${s.catalogNumber
+                        ? `<span class="srv-system-name-link"
+                                data-system-name="${this.escHtml(s.systemName)}"
+                                title="לחץ לפרטי מערכת">
+                            ${this.escHtml(s.catalogNumber)}
+                        </span>`
+                        : ''}
+                </td>`;
+
+            case 'systemStatus':
+                // שים לב: השתמש בסטטוס מהקטלוג אם קיים
+                const displayStatus = s._systemStatusFromCatalog !== undefined
+                    ? s._systemStatusFromCatalog
+                    : (s.systemStatus || '');
+                
+                const statusClass = this._getStatusClass(displayStatus);
+                
+                return `
+                <td class="sc-td sc-td-center">
+                    <span class="srv-badge ${statusClass}"
+                        title="${s._systemStatusFromCatalog !== undefined
+                            ? 'מהקטלוג: ' + this.escHtml(displayStatus)
+                            : this.escHtml(displayStatus)}">
+                        ${this.escHtml(displayStatus)}
+                    </span>
+                </td>`;
+
+            case 'systemManager': {
+                const fullManager = s.systemManager || '';
+                // ─── אם יש "/" - קח רק את החלק שאחריו ───
+                const slashIdx = fullManager.indexOf('/');
+                const displayManager = slashIdx >= 0
+                    ? fullManager.substring(slashIdx + 1).trim()
+                    : fullManager;
+
+                return `
+                <td class="srv-td srv-td-truncate"
+                    title="${this.escHtml(fullManager)}">
+                    ${this.escHtml(displayManager)}
+                </td>`;
+            }
+
+            case 'team':
+                return `
+                <td class="srv-td srv-td-truncate"
+                    dir="${this._detectTextDir(s.team)}"
+                    title="${this.escHtml(s.team || '')}">
+                    ${this.escHtml(
+                        this._shortenDeptTeam(s.team))}
+                </td>`;
+
+            case 'department':
+                return `
+                <td class="srv-td srv-td-truncate"
+                    dir="${this._detectTextDir(s.department)}"
+                    title="${this.escHtml(s.department || '')}">
+                    ${this.escHtml(
+                        this._shortenDeptTeam(s.department))}
+                </td>`;
+
+            case 'domain':
+                return `
+                <td class="srv-td srv-td-truncate"
+                    dir="${this._detectTextDir(s.domain)}"
+                    title="${this.escHtml(s.domain || '')}">
+                    ${this.escHtml(
+                        this._shortenDeptTeam(s.domain))}
+                </td>`;
+
+            case 'bootType':
+                return `
+                <td class="srv-td srv-td-center srv-td-inline-select">
+                    ${this._buildInlineSelect(
+                        s.name, 'bootType', s.bootType || '',
                         [
                             { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
-                            { value: 'כן', label: '<span class="srv-badge srv-badge-yes"><i class="fas fa-check"></i> כן</span>' },
-                            { value: 'לא', label: '<span class="srv-badge srv-badge-no"><i class="fas fa-times"></i> לא</span>' },
+                            { value: 'ידני', label: '<span class="srv-badge srv-badge-neutral">ידני</span>' },
+                            { value: 'אוטומטי', label: '<span class="srv-badge srv-badge-active">אוטומטי</span>' },
+                            { value: 'מוחרג - ידני', label: '<span class="srv-badge srv-badge-inactive">מוחרג - ידני</span>' },
+                            { value: 'מוחרג - אוטומטי', label: '<span class="srv-badge srv-badge-inactive">מוחרג - אוטומטי</span>' },
                         ]
                     )}
-            </td>
+                </td>`;
 
-            <!-- תקינות -->
-            <td class="srv-td srv-td-center srv-td-inline-select">
-                ${this._buildInlineSelect(
-                        s.name,
-                        'isHealthy',
-                        s.isHealthy || '',
+            case 'canShutdown':
+                return `
+                <td class="srv-td srv-td-center srv-td-inline-select">
+                    ${this._buildInlineSelect(
+                        s.name, 'canShutdown', s.canShutdown || '',
+                        [
+                            { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
+                            { value: 'כן', label: '<span class="srv-badge srv-badge-yes">כן</span>' },
+                            { value: 'לא', label: '<span class="srv-badge srv-badge-no">לא</span>' },
+                        ]
+                    )}
+                </td>`;
+
+            case 'shutdownStatus':
+                const isAnomalous = this._isAnomalousShutdown(s);
+                return `
+               
+                <td class="srv-td srv-td-center srv-td-inline-select">
+                ${isAnomalous ? `<div class="srv-anomalous-wrap">
+                    <span class="srv-anomalous-warning"
+                        title="שרת מסומן כלא ניתן לכיבוי אך כבוי">
+                        <i class="fas fa-exclamation-triangle"></i>
+                    </span>` : ''}
+                    ${this._buildInlineSelect(
+                        s.name, 'shutdownStatus', s.shutdownStatus || '',
+                        [
+                            { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
+                            { value: 'דולק', label: '<span class="srv-badge srv-badge-yes">דולק</span>' },
+                            { value: 'כבוי', label: '<span class="srv-badge srv-badge-no">כבוי</span>' },
+                        ]
+                    )}
+                    ${isAnomalous ? `</div>` : ''}
+                </td>`;
+
+            case 'site':
+                return `
+                <td class="srv-td srv-td-center">
+                    ${this._buildSiteBadge(s.site, s.apiSource)}
+                </td>`;
+
+            case 'isHealthy':
+                return `
+                <td class="srv-td srv-td-center srv-td-inline-select">
+                    ${this._buildInlineSelect(
+                        s.name, 'isHealthy', s.isHealthy || '',
                         [
                             { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
                             { value: 'תקין', label: '<span class="srv-badge srv-badge-healthy"><i class="fas fa-heart"></i> תקין</span>' },
@@ -6310,69 +8671,108 @@ class ServersDashboard {
                             { value: 'בבדיקה', label: '<span class="srv-badge srv-badge-neutral"><i class="fas fa-search"></i> בבדיקה</span>' },
                         ]
                     )}
-            </td>
+                </td>`;
 
-            <!-- הערות -->
-            <td class="srv-td srv-td-notes">
-                <span class="srv-notes-text"
+                case 'isHidden':
+                    if (!this.isAdmin) return `<td class="srv-td"></td>`;
+                    return `
+                    <td class="srv-td srv-td-center">
+                        <button class="srv-toggle-hidden-btn
+                                        ${s.isHidden ? 'srv-hidden-active' : ''}"
+                                data-name="${this.escHtml(s.name)}"
+                                data-hidden="${s.isHidden ? '1' : '0'}"
+                                title="${s.isHidden ? 'לחץ להציג' : 'לחץ להסתיר'}">
+                            <i class="fas fa-${s.isHidden ? 'eye-slash' : 'eye'}"></i>
+                        </button>
+                    </td>`;
+
+            case 'notes':
+                return `
+                <td class="srv-td srv-td-notes">
+                    <span class="srv-notes-text"
+                        title="${this.escHtml(
+                            [s.mappingNotes, s.notes]
+                                .filter(Boolean).join(' | ')
+                        )}">
+                        ${this.escHtml(
+                            [s.mappingNotes, s.notes]
+                                .filter(Boolean).join(' | ')
+                        )}
+                    </span>
+                    ${(this.isAdmin || this.isEditor) ? `
+                    <button class="srv-edit-note-btn"
+                            data-name="${this.escHtml(s.name)}"
+                            title="ערוך הערה">
+                        <i class="fas fa-pen"></i>
+                    </button>` : ''}
+                    ${(this.isAdmin || this.isEditor) ? `
+                    <button class="srv-row-edit-btn"
+                            data-name="${this.escHtml(s.name)}"
+                            title="ערוך שרת">
+                        <i class="fas fa-edit"></i>
+                    </button>` : ''}
+                </td>`;
+
+            case 'bigfixStatus':
+                return `
+                <td class="srv-td srv-td-bigfix" data-bigfix="1">
+                    ${this._buildBigFixCell(s.name)}
+                </td>`;
+
+            case 'bigfixDate':
+                return `
+                <td class="srv-td srv-td-bigfix-date" data-bigfix-date="1">
+                    ${this._buildBigFixDateCell(s.name)}
+                </td>`;
+
+            case 'ping':
+                return `
+                <td class="srv-td srv-td-ping" data-ping-cell="1">
+                    ${this._buildPingCell(s.name)}
+                </td>`;
+
+            default:
+                // ─── עמודה דינמית לא מוכרת ───
+                return `
+                <td class="srv-td srv-td-truncate"
                     title="${this.escHtml(
-                        [s.mappingNotes, s.notes].filter(Boolean).join(' | ')
-                    )}">
-                    ${this.escHtml(
-                        [s.mappingNotes, s.notes].filter(Boolean).join(' | ')
-                    )}
-                </span>
-                <!-- ─── כפתור עריכת הערה - לעורכים ─── -->
-                ${(this.isAdmin || this.isEditor) ? `
-                <button class="srv-edit-note-btn"
-                        data-name="${this.escHtml(s.name)}"
-                        title="ערוך הערה">
-                    <i class="fas fa-pen"></i>
-                </button>` : ''}
+                        String(s[col.key] || ''))}">
+                    ${this.escHtml(String(s[col.key] || ''))}
+                </td>`;
+        }
+    }
 
-                <!-- ─── כפתור עריכה מלאה - אדמין בלבד ─── -->
-                ${this.isAdmin || this.isEditor ? `
-                <button class="srv-row-edit-btn"
-                        data-name="${this.escHtml(s.name)}"
-                        title="ערוך שרת (Admin)">
-                    <i class="fas fa-edit"></i>
-                </button>` : ''}
-            </td>
-
-            <!-- BigFix Updates -->
-            <td class="srv-td srv-td-bigfix" data-bigfix="1">
-                ${this._buildBigFixCell(s.name)}
-            </td>
-
-            <!-- BigFix Date -->
-            <td class="srv-td srv-td-bigfix-date" data-bigfix-date="1">
-                ${this._buildBigFixDateCell(s.name)}
-            </td>
-
-            <!-- PING -->
-            <td class="srv-td srv-td-ping" data-ping-cell="1">
-                ${this._buildPingCell(s.name)}
-            </td>
-        </tr>`;
-        }).join('');
-
-        // ─── בנה colgroup לשליטה אמיתית ברוחב עמודות ───
-        const colgroupHtml = cols.map(c =>
-            `<col style="width:${c.width};min-width:${c.width}">`
-        ).join('');
-
-        content.innerHTML = `
-<table class="srv-table">
-    <colgroup>${colgroupHtml}</colgroup>
-    <thead>
-        <tr>${headerHtml}</tr>
-    </thead>
-    <tbody id="srvTbody">
-        ${rowsHtml}
-    </tbody>
-</table>`;
-
-        this.renderPagination(total, pages);
+    async _toggleServerHidden(serverName) {
+        const srv = this.allServers.find(s => s.name === serverName);
+        if (!srv) return;
+        
+        const newHidden = !srv.isHidden;
+        srv.isHidden = newHidden;
+        
+        const hiddenNames = this.allServers
+            .filter(s => s.isHidden)
+            .map(s => s.name);
+        
+        try {
+            const res = await fetch('/Servers/UpdateHiddenServers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ hiddenNames })
+            });
+            const data = await res.json();
+            if (!data.success) throw new Error(data.error);
+            
+            this.renderContent();
+            this.updateStats();
+            this.showToast(
+                `${newHidden ? '🙈 הוסתר' : '👁️ הוצג'}: ${serverName}`,
+                'success'
+            );
+        } catch (err) {
+            srv.isHidden = !newHidden; // rollback
+            this.showToast('שגיאה: ' + err.message, 'error');
+        }
     }
 
     // הוסף פונקציה חדשה:
@@ -6537,7 +8937,7 @@ class ServersDashboard {
                     <i class="fas fa-layer-group"></i>
                 </div>
                 <div style="flex:1;min-width:0;">
-                    <div style="font-size:1rem;font-weight:700;color:#e0e0e0;
+                    <div style="font-size:1rem;font-weight:700;
                                 white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                         ${this.escHtml(s.name || '')}
                     </div>
@@ -6579,7 +8979,7 @@ class ServersDashboard {
 
             <!-- ── גריד פרטים מלא ── -->
             <div class="srv-system-info-grid">
-                ${infoRow('מנהל מערכת', s.systemManager)}
+                ${infoRow('מנהל השרת', s.systemManager)}
                 ${infoRow('צוות', s.team)}
                 ${infoRow('מחלקה', s.department)}
                 ${infoRow('תחום', s.domain)}
@@ -7218,7 +9618,6 @@ class ServersDashboard {
     _updateTableRowsOnly() {
         const tbody = document.getElementById('srvTbody');
         if (!tbody) {
-            // אם אין tbody - בנה מחדש את הכל (תצוגת כרטיסים/סטטיסטיקות)
             this.renderContent();
             return;
         }
@@ -7226,156 +9625,37 @@ class ServersDashboard {
         const { page, total, pages } = this._getPaginationInfo();
 
         if (this.filteredServers.length === 0) {
-            tbody.innerHTML = `
-            <tr>
-                <td colspan="20" style="text-align:center;padding:40px;color:#555">
-                    <i class="fas fa-server" style="font-size:2rem;display:block;margin-bottom:10px"></i>
-                    לא נמצאו שרתים
-                </td>
-            </tr>`;
+            const content = document.getElementById('srvContent');
+            if (content) {
+                content.innerHTML = `
+                <div class="srv-empty">
+                    <i class="fas fa-server"></i>
+                    <p>לא נמצאו שרתים</p>
+                </div>`;
+            }
             this.renderPagination(0, 0);
             return;
         }
 
-        // ── בנה שורות מחדש ──
+        // ─── השתמש באותן עמודות כמו renderTable ───
+        const cols = this._buildColsFromDefs();
+
         const rowsHtml = page.map(s => {
-            const envClass = s.environment === 'PROD'
-                ? 'srv-badge-prod' : 'srv-badge-nonprod';
-            const virtNorm = this._normalizeVirtual(s.isVirtual);
-            const virtClass = virtNorm === 'TRUE'
-                ? 'srv-badge-virtual'
-                : virtNorm === 'FALSE'
-                    ? 'srv-badge-physical'
-                    : 'srv-badge-neutral';
-            const statusClass = this._getStatusClass(s.systemStatus);
-            const healthClass = this._getHealthClass(s.isHealthy);
-            const osShort = this._simplifyOs(s.os);
             const isSelected = this.selectedServers.has(s.name);
+            const cells = cols.map(c => this._buildCell(s, c)).join('');
 
             return `
-        <tr class="srv-tr ${isSelected ? 'srv-tr-selected' : ''}"
-            data-name="${this.escHtml(s.name)}">
-
-            ${this.isAdmin ? `
-            <td class="srv-td srv-td-select">
-               <input type="checkbox"
-                    class="srv-cb srv-cb-row"
-                    data-name="${this.escHtml(s.name)}"
-                    ${isSelected ? 'checked' : ''}>
-            </td>` : ''}
-
-            <td class="srv-td srv-td-name">
-                <span class="srv-server-name" title="${this.escHtml(s.name)}">
-                    ${this.escHtml(s.name)}
-                </span>
-            </td>
-            <td class="srv-td srv-td-ip" title="${this.escHtml(s.scannedVia || '')}">
-                ${this.escHtml(this._extractPrimaryIp(s.scannedVia))}
-            </td>
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${envClass}">
-                    ${this.escHtml(s.environment || '')}
-                </span>
-            </td>
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${virtClass}">
-                    ${virtNorm === 'TRUE' ? '☁️ וירטואלי'
-                    : virtNorm === 'FALSE' ? '🖥️ פיזי'
-                        : '❓ לא ידוע'}
-                </span>
-            </td>
-            <td class="srv-td srv-td-os" title="${this.escHtml(s.os || '')}">
-                ${this.escHtml(osShort)}
-            </td>
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.systemName)}"
-                title="${this.escHtml(s.systemName || '')}">
-                ${this.escHtml(s.systemName || '')}
-            </td>
-            <td class="srv-td srv-td-catalog" title="${this.escHtml(s.catalogNumber || '')}">
-                ${s.catalogNumber
-                    ? `<span class="srv-system-name-link"
-                            data-system-name="${this.escHtml(s.systemName)}"
-                            title="לחץ לפרטי מערכת">
-                        ${this.escHtml(s.catalogNumber)}
-                       </span>`
-                    : this.escHtml(s.catalogNumber || '')}
-            </td>
-            <td class="srv-td srv-td-center">
-                <span class="srv-badge ${statusClass}">
-                    ${this.escHtml(s.systemStatus || '')}
-                </span>
-            </td>
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.systemManager)}"
-                title="${this.escHtml(s.systemManager || '')}">
-                ${this.escHtml(s.systemManager || '')}
-            </td>
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.team)}"
-                title="${this.escHtml(s.team || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.team))}
-            </td>
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.department)}"
-                title="${this.escHtml(s.department || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.department))}
-            </td>
-            <td class="srv-td srv-td-truncate"
-                dir="${this._detectTextDir(s.domain)}"
-                title="${this.escHtml(s.domain || '')}">
-                ${this.escHtml(this._shortenDeptTeam(s.domain))}
-            </td>
-            <td class="srv-td srv-td-truncate"
-                title="${this.escHtml(s.bootType || '')}">
-                ${this.escHtml(s.bootType || '')}
-            </td>
-            <td class="srv-td srv-td-center srv-td-inline-select">
-                ${this._buildInlineSelect(s.name, 'canShutdown', s.canShutdown || '', [
-                        { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
-                        { value: 'כן', label: '<span class="srv-badge srv-badge-yes"><i class="fas fa-check"></i> כן</span>' },
-                        { value: 'לא', label: '<span class="srv-badge srv-badge-no"><i class="fas fa-times"></i> לא</span>' },
-                    ])}
-            </td>
-            <td class="srv-td srv-td-center srv-td-inline-select">
-                ${this._buildInlineSelect(s.name, 'isHealthy', s.isHealthy || '', [
-                        { value: '', label: '<span class="srv-inline-opt-empty">— ריק —</span>' },
-                        { value: 'תקין', label: '<span class="srv-badge srv-badge-healthy"><i class="fas fa-heart"></i> תקין</span>' },
-                        { value: 'לא תקין', label: '<span class="srv-badge srv-badge-unhealthy"><i class="fas fa-heart-broken"></i> לא תקין</span>' },
-                        { value: 'בבדיקה', label: '<span class="srv-badge srv-badge-neutral"><i class="fas fa-search"></i> בבדיקה</span>' },
-                    ])}
-            </td>
-            <td class="srv-td srv-td-notes">
-                <span class="srv-notes-text"
-                    title="${this.escHtml([s.mappingNotes, s.notes].filter(Boolean).join(' | '))}">
-                    ${this.escHtml([s.mappingNotes, s.notes].filter(Boolean).join(' | '))}
-                </span>
-                <button class="srv-edit-note-btn" data-name="${this.escHtml(s.name)}" title="ערוך הערה">
-                    <i class="fas fa-pen"></i>
-                </button>
-                ${this.isAdmin || this.isEditor ? `
-                <button class="srv-row-edit-btn" data-name="${this.escHtml(s.name)}" title="ערוך שרת">
-                    <i class="fas fa-edit"></i>
-                </button>` : ''}
-            </td>
-            <td class="srv-td srv-td-bigfix" data-bigfix="1">
-                ${this._buildBigFixCell(s.name)}
-            </td>
-            <td class="srv-td srv-td-bigfix-date" data-bigfix-date="1">
-                ${this._buildBigFixDateCell(s.name)}
-            </td>
-            <td class="srv-td srv-td-ping" data-ping-cell="1">
-                ${this._buildPingCell(s.name)}
-            </td>
-        </tr>`;
+            <tr class="srv-tr ${isSelected ? 'srv-tr-selected' : ''}"
+                data-name="${this.escHtml(s.name)}">
+                ${cells}
+            </tr>`;
         }).join('');
 
         tbody.innerHTML = rowsHtml;
 
-        // ── עדכן pagination ──
         this.renderPagination(total, pages);
 
-        // ── עדכן header checkbox ──
+        // ─── עדכן header checkbox ───
         const cbAll = document.querySelector('.srv-cb-all');
         if (cbAll) {
             const allSelected = page.length > 0 &&
@@ -7383,10 +9663,68 @@ class ServersDashboard {
             cbAll.checked = allSelected;
         }
 
-        // ── עדכן תאי BigFix אם נטענו ──
+        // ─── עדכן BigFix ───
         if (this.bigFixLoaded) {
             this._updateBigFixCells();
         }
+    }
+
+    _buildStatusBadge(status) {
+        if (!status) return '<span class="srv-badge srv-badge-neutral">—</span>';
+
+        switch(status) {
+            case 'דולק':
+                return `<span class="srv-badge srv-badge-status-on">
+                    <i class="fas fa-circle" style="font-size:0.5rem"></i>
+                    דולק
+                </span>`;
+            case 'כבוי':
+                return `<span class="srv-badge srv-badge-status-off">
+                    <i class="fas fa-power-off"></i>
+                    כבוי
+                </span>`;
+            case 'נמחק':
+                return `<span class="srv-badge srv-badge-status-deleted">
+                    <i class="fas fa-trash-alt"></i>
+                    נמחק
+                </span>`;
+            default:
+                return `<span class="srv-badge srv-badge-neutral">
+                    ${this.escHtml(status)}
+                </span>`;
+        }
+    }
+
+    _buildSiteBadge(site, apiSource) {
+        if (!site && !apiSource) return '—';
+
+        const siteColors = {
+            'Nutanix RG': { bg: 'rgba(99,102,241,0.15)', color: '#a5b4fc', border: 'rgba(99,102,241,0.35)' },
+            'Nutanix DR':   { bg: 'rgba(245,158,11,0.15)', color: '#fcd34d', border: 'rgba(245,158,11,0.35)' },
+            'OpenShift':  { bg: 'rgb(219 60 185 / 15%)',  color: '#d14663', border: 'rgba(217, 20, 65, 0.35)'  },
+        };
+
+        const cfg = siteColors[site] || {
+            bg: 'rgba(107,114,128,0.1)',
+            color: '#9ca3af',
+            border: 'rgba(107,114,128,0.25)'
+        };
+
+        const sourceIcon = apiSource?.startsWith('nutanix') 
+            ? '<i class="fas fa-cloud" style="font-size:0.6rem"></i>' 
+            : apiSource === 'openshift'
+                ? '<i class="fas fa-dharmachakra" style="font-size:0.6rem"></i>'
+                : '';
+
+        return `<span style="
+            display:inline-flex;align-items:center;gap:4px;
+            padding:2px 7px;border-radius:8px;font-size:0.68rem;
+            font-weight:700;white-space:nowrap;
+            background:${cfg.bg};color:${cfg.color};
+            border:1px solid ${cfg.border}"
+            title="${this.escHtml(apiSource || '')}">
+            ${this.escHtml(site || '—')}
+        </span>`;
     }
 
     // ── עדכן מצב checkbox "הכל" (checked / indeterminate / unchecked) ──
@@ -7791,7 +10129,10 @@ class ServersDashboard {
 
             // ─── הוסף מידע על IPs שנוסו ──────────────────────────
             if (!data.isAlive && data.allIps?.length > 1) {
-                toastMsg += ` | נוסו: ${data.allIps.join(', ')}`;
+                // ← הצג רק 3 ראשונות
+                const triedIps = data.allIps.slice(0, 3);
+                const moreCount = data.allIps.length - 3;
+                toastMsg += ` | נוסו: ${triedIps.join(', ')}${moreCount > 0 ? ` (+${moreCount} נוספות)` : ''}`;
             }
 
             // ─── הוסף מידע DNS ────────────────────────────────────
@@ -8513,21 +10854,21 @@ class ServersDashboard {
         // ─── עדכן colgroup ────────────────────────────────────────
         const cols = table.querySelectorAll('colgroup col');
         if (cols[pingColIndex]) {
-            cols[pingColIndex].style.width = '140px';
-            cols[pingColIndex].style.minWidth = '140px';
+            cols[pingColIndex].style.width = '110px';
+            cols[pingColIndex].style.minWidth = '110px';
         }
 
         // ─── עדכן th ──────────────────────────────────────────────
         const pingTh = headers[pingColIndex];
         if (pingTh) {
-            pingTh.style.minWidth = '140px';
-            pingTh.style.width = '140px';
+            pingTh.style.minWidth = '110px';
+            pingTh.style.width = '110px';
         }
 
         // ─── עדכן כל תאי PING בשורות ─────────────────────────────
         table.querySelectorAll('td[data-ping-cell="1"]').forEach(td => {
-            td.style.minWidth = '140px';
-            td.style.width = '140px';
+            td.style.minWidth = '110px';
+            td.style.width = '110px';
         });
     }
 
@@ -8575,7 +10916,7 @@ class ServersDashboard {
                 </span>`;
         }
 
-        if (field === 'canShutdown') {
+        if (field === 'shutdownStatus') {
             if (value === 'כן') {
                 return `<span class="srv-badge srv-badge-yes">
                         <i class="fas fa-check"></i> כן
@@ -8593,6 +10934,24 @@ class ServersDashboard {
             return `<span class="srv-badge ${cls}">
                     ${this.escHtml(value)}
                 </span>`;
+        }
+
+        if (field === 'bootType') {
+            if (value.startsWith('מוחרג')) {
+                return `<span class="srv-badge srv-badge-inactive">
+                 ${this.escHtml(value).replace("מוחרג","מ'")}
+                    </span>`;
+            }
+            if (value === 'ידני') {
+                return `<span class="srv-badge srv-badge-neutral">
+                        ידני
+                    </span>`;
+            }
+            if (value === 'אוטומטי') {
+                return `<span class="srv-badge srv-badge-active">
+                       אוטומטי
+                    </span>`;
+            }
         }
 
         return `<span class="srv-badge srv-badge-neutral">
@@ -8693,6 +11052,7 @@ class ServersDashboard {
     _getFieldLabel(field) {
         const labels = {
             canShutdown: 'ניתן לכבות',
+            shutdownStatus: 'מצב שרת',
             isHealthy: 'תקינות',
             environment: 'סביבה',
             isVirtual: 'סוג שרת',
@@ -8700,7 +11060,7 @@ class ServersDashboard {
             systemName: 'שם מערכת',
             catalogNumber: 'מספר קטלוג',
             systemStatus: 'סטטוס מערכת',
-            systemManager: 'מנהל מערכת',
+            systemManager: 'מנהל השרת',
             bootType: 'סוג אתחול',
             domain: 'תחום',
             department: 'מחלקה',
@@ -8805,8 +11165,8 @@ class ServersDashboard {
                     <span class="srv-badge ${healthClass}">
                         ${this.escHtml(s.isHealthy || 'לא ידוע')}
                     </span>
-                    ${s.canShutdown === 'כן'
-                    ? '<span class="srv-badge srv-badge-yes">ניתן לכבות</span>'
+                    ${s.status === 'כן'
+                    ? '<span class="srv-badge srv-badge-yes">מצב שרת</span>'
                     : ''}
                     <button class="srv-edit-note-btn srv-card-edit-btn"
                             data-name="${this.escHtml(s.name)}"
@@ -8835,7 +11195,7 @@ class ServersDashboard {
         const content = document.getElementById('srvContent');
         if (!content) return;
 
-        const s = this.allServers;
+        const s = this.filteredServers;
         const total = s.length;
         const prod = s.filter(x => x.environment === 'PROD').length;
         const nonProd = s.filter(x => x.environment === 'NONPROD').length;
@@ -8961,67 +11321,282 @@ class ServersDashboard {
         }).join('');
     }
 
+    // ══════════════════════════════════════════════════════════════
+    // API Status Pill לstats bar
+    // ══════════════════════════════════════════════════════════════
+    _buildApiStatusPill() {
+        // ─── אם עדיין טוען ──────────────────────────────────────
+        if (this.apiSyncLoading && !this.apiSyncLoaded) {
+            return `
+            <div class="srv-stat-pill srv-stat-api"
+                style="opacity:0.7">
+                <i class="fas fa-spinner fa-spin"
+                style="font-size:0.65rem"></i>
+                <span>API: טוען...</span>
+            </div>`;
+        }
+
+        // ─── אם שגיאה ───────────────────────────────────────────
+        if (this.apiSyncError && !this.apiSyncLoaded) {
+            return `
+            <div class="srv-stat-pill srv-stat-api"
+                style="color:#fca5a5;border-color:rgba(239,68,68,0.3);
+                        cursor:pointer"
+                title="${this.escHtml(this.apiSyncError)}"
+                onclick="window._srvDashboard.loadNutanixApiSyncData(false)">
+                <i class="fas fa-exclamation-triangle"
+                style="font-size:0.65rem"></i>
+                <span>API: שגיאה</span>
+            </div>`;
+        }
+
+        // ─── חשב מ-allServers (תמיד עדכני) ─────────────────────
+        const servers    = this.filteredServers;
+        const apiServers = servers.filter(s => s.apiSource);
+        if (apiServers.length === 0) return '';
+
+        const on      = apiServers.filter(s => s.status === 'דולק').length;
+        const off     = apiServers.filter(s => s.status === 'כבוי').length;
+        const deleted = apiServers.filter(s => s.status === 'נמחק').length;
+
+        // ─── זמן סנכרון מ-apiSyncData ───────────────────────────
+        const lastSync = this.apiSyncData?.lastSync || '';
+        let syncFresh  = false;
+        let syncTimeShort = '—';
+
+        if (lastSync) {
+            try {
+                const diff = (Date.now() - new Date(lastSync).getTime()) / 1000;
+                syncFresh  = diff < 120;
+
+                const d = new Date(lastSync);
+                const h = d.getHours().toString().padStart(2, '0');
+                const m = d.getMinutes().toString().padStart(2, '0');
+                const s = d.getSeconds().toString().padStart(2, '0');
+                syncTimeShort = `${h}:${m}:${s}`;
+            } catch(e) {}
+        }
+
+        const isExpanded = this._apiStatusExpanded || false;
+
+        // ─── בנה sub-pills לפי מקור מ-apiSyncData ───────────────
+        const sourceLabels = {
+            'nutanix-a': { label: 'Nutanix Main', icon: 'fa-cloud',        color: '#a5b4fc' },
+            'nutanix-b': { label: 'Nutanix DR',   icon: 'fa-cloud',        color: '#fcd34d' },
+            'openshift':  { label: 'OpenShift',   icon: 'fa-dharmachakra', color: '#b31839' },
+        };
+
+        // ─── השתמש ב-bySource מ-apiSyncData אם זמין ─────────────
+        const bySourceData = this.apiSyncData?.bySource || [];
+
+        const subPillsHtml = bySourceData.map(src => {
+            const cfg   = sourceLabels[src.source]
+                    || { label: src.source, icon: 'fa-server', color: '#aaa' };
+            return `
+            <div class="srv-stat-pill srv-api-sub-pill"
+                style="color:${cfg.color};
+                        border-color:${cfg.color}33;
+                        background:${cfg.color}11;
+                        font-size:0.74rem;gap:5px">
+                <i class="fas ${cfg.icon}"
+                style="font-size:0.65rem"></i>
+                <span>${cfg.label}</span>
+                <span style="display:flex;gap:4px;align-items:center">
+                    ${src.on > 0 ? `
+                    <span style="color:#86efac;font-size:0.68rem;font-weight:700"
+                        title="דולק">▶ ${src.on}</span>` : ''}
+                    ${src.off > 0 ? `
+                    <span style="color:#fca5a5;font-size:0.68rem;font-weight:700"
+                        title="כבוי">■ ${src.off}</span>` : ''}
+                    ${src.deleted > 0 ? `
+                    <span style="color:#6b7280;font-size:0.68rem;font-weight:700"
+                        title="נמחק">✕ ${src.deleted}</span>` : ''}
+                </span>
+            </div>`;
+        }).join('');
+
+        return `
+        <div class="srv-api-pill-group" id="srvApiPillGroup">
+
+            <!-- ── Pill ראשי ── -->
+            <div class="srv-stat-pill srv-stat-pill-clickable srv-stat-api
+                        ${isExpanded ? 'srv-api-main-expanded' : ''}"
+                id="srvApiMainPill"
+                onclick="window._srvDashboard._toggleApiStatus()"
+                title="${isExpanded
+                    ? 'לחץ לסגירה'
+                    : 'לחץ לפירוט לפי מקור'}">
+                <i class="fas fa-cloud" style="font-size:0.7rem"></i>
+                <span>API: ${apiServers.length}</span>
+                <span style="display:flex;gap:5px;align-items:center;
+                            margin-right:2px">
+                    ${on      > 0 ? `<span style="color:#86efac;font-weight:700;
+                        font-size:0.72rem">▶${on}</span>`      : ''}
+                    ${off     > 0 ? `<span style="color:#fca5a5;font-weight:700;
+                        font-size:0.72rem">■${off}</span>`     : ''}
+                    ${deleted > 0 ? `<span style="color:#6b7280;font-weight:700;
+                        font-size:0.72rem">✕${deleted}</span>` : ''}
+                </span>
+                <!-- ── אינדיקטור סנכרון ── -->
+                <span class="srv-api-sync-dot
+                            ${syncFresh
+                                ? 'srv-api-sync-fresh'
+                                : 'srv-api-sync-stale'}"
+                    title="סנכרון אחרון: ${this.escHtml(syncTimeShort)}">
+                </span>
+                <span style="font-size:0.65rem;color:#555;margin-right:1px">
+                    ${syncTimeShort}
+                </span>
+                <i class="fas fa-chevron-${isExpanded ? 'up' : 'down'}"
+                style="font-size:0.58rem;opacity:0.6;margin-right:2px"></i>
+                <!-- ── כפתור רענון ידני ── -->
+                <button class="srv-api-refresh-btn"
+                        title="רענן עכשיו מה-API"
+                        onclick="event.stopPropagation();
+                                window._srvDashboard._manualApiRefresh()">
+                    <i class="fas fa-sync-alt"></i>
+                </button>
+            </div>
+
+            <!-- ── Sub Pills ── -->
+            <div class="srv-api-sub-pills
+                        ${isExpanded ? 'srv-api-sub-open' : ''}"
+                id="srvApiSubPills">
+                ${subPillsHtml}
+                ${this._buildBigFixVsApiPill()}
+            </div>
+
+        </div>`;
+    }
+
+    _manualApiRefresh() {
+        this.loadNutanixApiSyncData(false);
+    }
+
+    // ──────────────────────────────────────────────────────────────
+    // פתח/סגור API sub pills
+    // ──────────────────────────────────────────────────────────────
+    _toggleApiStatus() {
+        this._apiStatusExpanded = !this._apiStatusExpanded;
+
+        const subPills = document.getElementById('srvApiSubPills');
+        const mainPill = document.getElementById('srvApiMainPill');
+
+        if (!subPills) {
+            this.updateStats();
+            return;
+        }
+
+        if (this._apiStatusExpanded) {
+            subPills.classList.add('srv-api-sub-open');
+            mainPill?.classList.add('srv-api-main-expanded');
+        } else {
+            subPills.classList.remove('srv-api-sub-open');
+            mainPill?.classList.remove('srv-api-main-expanded');
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────
+    // BigFix vs API - השוואת שמות שרתים
+    // ──────────────────────────────────────────────────────────────
+    _buildBigFixVsApiPill() {
+        if (!this.bigFixLoaded) return '';
+
+        const apiServers = this.filteredServers.filter(s => s.apiSource);
+        if (apiServers.length === 0) return '';
+
+        // ─── שרתים שב-BigFix אך לא ב-API ───────────────────────
+        const apiNames = new Set(
+            apiServers.map(s => (s.name || '').toLowerCase())
+        );
+
+        const inBigFixNotApi = Object.keys(this.bigFixData).filter(
+            bfName => !apiNames.has(bfName)
+        );
+
+        // ─── שרתים שב-API אך לא ב-BigFix ───────────────────────
+        const bigfixNames = new Set(Object.keys(this.bigFixData));
+        const inApiNotBigFix = apiServers.filter(
+            s => !bigfixNames.has((s.name || '').toLowerCase())
+        );
+
+        if (inBigFixNotApi.length === 0 && inApiNotBigFix.length === 0)
+            return '';
+
+        return `
+        <div class="srv-stat-pill"
+            style="color:#f59e0b;
+                    border-color:rgba(245,158,11,0.3);
+                    background:rgba(245,158,11,0.08);
+                    font-size:0.72rem;gap:5px;cursor:help"
+            title="ב-BigFix לא ב-API: ${inBigFixNotApi.length} | ב-API לא ב-BigFix: ${inApiNotBigFix.length}">
+            <i class="fas fa-not-equal" style="font-size:0.65rem"></i>
+            <span>BigFix↔API</span>
+            ${inBigFixNotApi.length > 0 ? `
+            <span style="color:#fca5a5;font-weight:700"
+                title="ב-BigFix, לא ב-Nutanix/OpenShift: ${inBigFixNotApi.slice(0,5).join(', ')}${inBigFixNotApi.length > 5 ? '...' : ''}">
+                BF:${inBigFixNotApi.length}
+            </span>` : ''}
+            ${inApiNotBigFix.length > 0 ? `
+            <span style="color:#fcd34d;font-weight:700"
+                title="ב-Nutanix/OpenShift, לא ב-BigFix: ${inApiNotBigFix.slice(0,5).map(s=>s.name).join(', ')}${inApiNotBigFix.length > 5 ? '...' : ''}">
+                API:${inApiNotBigFix.length}
+            </span>` : ''}
+        </div>`;
+    }
+
     // ══════════════════════════════════════════════════════════
     // BigFix Pill ל-Stats Bar
     // ══════════════════════════════════════════════════════════
     _buildBigFixStatPill() {
 
-        // ─── טוען ───
         if (this.bigFixLoading && !this.bigFixLoaded) {
             return `
-        <div class="srv-stat-pill srv-stat-bigfix-loading">
-            <i class="fas fa-spinner fa-spin"></i>
-            <span>Updates: טוען...</span>
-        </div>`;
+            <div class="srv-stat-pill srv-stat-bigfix-loading">
+                <i class="fas fa-spinner fa-spin"></i>
+                <span>Updates: טוען...</span>
+            </div>`;
         }
 
-        // ─── שגיאה ───
         if (this.bigFixError && !this.bigFixLoaded) {
             return `
-        <div class="srv-stat-pill srv-stat-bigfix-error"
-             title="${this.escHtml(this.bigFixError)}"
-             style="cursor:pointer"
-             onclick="window._srvDashboard.loadBigFixData(false)">
-            <i class="fas fa-exclamation-triangle"></i>
-            <span>Updates: שגיאה</span>
-        </div>`;
+            <div class="srv-stat-pill srv-stat-bigfix-error"
+                title="${this.escHtml(this.bigFixError)}"
+                style="cursor:pointer"
+                onclick="window._srvDashboard.loadBigFixData(false)">
+                <i class="fas fa-exclamation-triangle"></i>
+                <span>Updates: שגיאה</span>
+            </div>`;
         }
 
-        // ─── לא נטען עדיין ───
         if (!this.bigFixLoaded) {
             return `
-        <div class="srv-stat-pill srv-stat-bigfix-loading">
-            <i class="fas fa-shield-alt"></i>
-            <span>Updates: ממתין...</span>
-        </div>`;
+            <div class="srv-stat-pill srv-stat-bigfix-loading">
+                <i class="fas fa-shield-alt"></i>
+                <span>Updates: ממתין...</span>
+            </div>`;
         }
 
         // ─── חשב סטטיסטיקות ───
-        const total = this.allServers.length;
-        const counted = Object.keys(this.bigFixData).length;
-
-        // ספור לפי סטטוס
         let needRestart = 0;
         let pendingRestart = 0;
         let completed = 0;
         let notCompleted = 0;
         let notReboot = 0;
         let notFound = 0;
+        let total = 0;
 
-        this.allServers.forEach(s => {
+        this.filteredServers.forEach(s => {
+            total++;
             const key = (s.name || '').toLowerCase();
             const status = this.bigFixData[key];
 
-            if (!status) {
-                notFound++;
-                return;
-            }
+            if (!status) { notFound++; return; }
 
             const raw = (
                 status.pendingRestart ||
                 status.PendingRestart || ''
             ).trim();
-
             let normalized = raw;
             if (raw === 'True' || raw === 'TRUE') normalized = 'Need Restart';
             if (raw === 'False' || raw === 'FALSE') normalized = 'Completed';
@@ -9035,26 +11610,127 @@ class ServersDashboard {
             }
         });
 
-        // ─── בנה pill ראשי + פירוט ───
-        const hasIssues = needRestart + pendingRestart +
-            notCompleted + notReboot > 0;
+        const hasIssues = needRestart + pendingRestart + notCompleted + notReboot > 0;
+        const counted = total - notFound;
+        const isExpanded = this._bigfixStatsExpanded || false;
+
+        // ─── האם יש פילטר BigFix פעיל ───
+        const currentFilter = this.filters.bigfixStatus;
+        const hasActiveFilter = currentFilter && currentFilter !== 'all';
+
+        // ─── בנה pill בודד לסטטוס ───
+        const makePill = (value, label, count, colorClass, icon) => {
+            if (count === 0) return '';
+            const isActive = currentFilter === value ||
+                (currentFilter instanceof Set && currentFilter.has(value));
+
+            return `
+            <div class="srv-stat-pill srv-stat-pill-clickable srv-bigfix-sub-pill ${colorClass}
+                        ${isActive ? 'srv-stat-pill-active' : ''}"
+                data-bigfix-filter="${this.escHtml(value)}"
+                title="${label}: ${count} שרתים${isActive ? ' — פילטר פעיל, לחץ לניקוי' : ''}">
+                <i class="fas ${icon}"></i>
+                <span>${label}</span>
+                <span class="srv-bigfix-sub-count">${count}</span>
+                ${isActive ? `
+                <i class="fas fa-times srv-bigfix-sub-clear"
+                title="נקה פילטר"
+                data-bigfix-clear="1"></i>` : ''}
+            </div>`;
+        };
+
+        // ─── Pill ראשי ───
+        const mainPillClass = hasIssues
+            ? 'srv-stat-bigfix-issues'
+            : 'srv-stat-bigfix-ok';
+
+        const mainLabel = hasIssues
+            ? `⚠️ ${needRestart + pendingRestart + notCompleted + notReboot} בעיות`
+            : `✅ ${counted}`;
 
         return `
-    <div class="srv-stat-pill srv-stat-bigfix ${hasIssues
-                ? 'srv-stat-bigfix-issues' : 'srv-stat-bigfix-ok'}"
-         title="לחץ לרענון BigFix"
-         style="cursor:pointer">
-        <i class="fas fa-shield-alt"></i>
-        <span>Updates: ${counted}</span>
+        <div class="srv-bigfix-pill-group" id="srvBigfixPillGroup">
 
-            <button class="srv-bigfix-refresh-btn"
-                    title="רענן BigFix"
-                    onclick="event.stopPropagation();
-                             window._srvDashboard
-                                 .loadBigFixData(false)">
-                <i class="fas fa-sync-alt"></i>
-            </button>
-    </div>`;
+            <!-- ── Pill ראשי (לחיצה לפתיחה/סגירה) ── -->
+            <div class="srv-stat-pill srv-stat-pill-clickable srv-stat-bigfix ${mainPillClass}
+                        ${isExpanded ? 'srv-bigfix-main-expanded' : ''}"
+                id="srvBigfixMainPill"
+                onclick="window._srvDashboard._toggleBigfixStats()"
+                title="${isExpanded ? 'לחץ לסגירה' : 'לחץ לפירוט סטטוסים'}">
+                <i class="fas fa-shield-alt"></i>
+                <span>Updates: ${counted}/${total}</span>
+                ${hasActiveFilter ? `
+                <span class="srv-bigfix-active-filter-badge"
+                    title="פילטר פעיל: ${this.escHtml(String(currentFilter))}">
+                    <i class="fas fa-filter"></i>
+                </span>` : ''}
+                <i class="fas fa-chevron-${isExpanded ? 'up' : 'down'} srv-bigfix-chevron"></i>
+                <button class="srv-bigfix-refresh-btn"
+                        title="רענן BigFix"
+                        onclick="event.stopPropagation();
+                                window._srvDashboard.loadBigFixData(false)">
+                    <i class="fas fa-sync-alt"></i>
+                </button>
+            </div>
+
+            <!-- ── Sub Pills (מוצגים רק כשפתוח) ── -->
+            <div class="srv-bigfix-sub-pills ${isExpanded ? 'srv-bigfix-sub-open' : ''}"
+                id="srvBigfixSubPills">
+                ${makePill('Completed', 'Completed', completed, 'srv-stat-bigfix-completed', 'fa-check-circle')}
+                ${makePill('Need Restart', 'Restart', needRestart, 'srv-stat-bigfix-need-restart', 'fa-redo-alt')}
+                ${makePill('Pending Restart', 'Pending', pendingRestart, 'srv-stat-bigfix-pending', 'fa-hourglass-half')}
+                ${makePill('Not Completed', 'Install', notCompleted, 'srv-stat-bigfix-not-completed', 'fa-times-circle')}
+                ${makePill('Not Reboot 120 day', '120 day', notReboot, 'srv-stat-bigfix-not-reboot', 'fa-exclamation-triangle')}
+                ${notFound > 0 ? makePill('notfound', 'לא ב-BigFix', notFound, 'srv-stat-bigfix-notfound', 'fa-minus-circle') : ''}
+            </div>
+
+        </div>`;
+    }
+
+
+    // ══════════════════════════════════════════════════════════════
+    // פונקציות עזר - BigFix Pills
+    // ══════════════════════════════════════════════════════════════
+
+    // ─── פתח/סגור sub pills ───────────────────────────────────────
+    _toggleBigfixStats() {
+        this._bigfixStatsExpanded = !this._bigfixStatsExpanded;
+
+        const subPills = document.getElementById('srvBigfixSubPills');
+        const mainPill = document.getElementById('srvBigfixMainPill');
+        const chevron = mainPill?.querySelector('.srv-bigfix-chevron');
+
+        if (!subPills) {
+            // אם האלמנטים לא קיימים - רנדר מחדש
+            this.updateStats();
+            return;
+        }
+
+        if (this._bigfixStatsExpanded) {
+            subPills.classList.add('srv-bigfix-sub-open');
+            mainPill?.classList.add('srv-bigfix-main-expanded');
+            if (chevron) {
+                chevron.classList.remove('fa-chevron-down');
+                chevron.classList.add('fa-chevron-up');
+            }
+        } else {
+            subPills.classList.remove('srv-bigfix-sub-open');
+            mainPill?.classList.remove('srv-bigfix-main-expanded');
+            if (chevron) {
+                chevron.classList.remove('fa-chevron-up');
+                chevron.classList.add('fa-chevron-down');
+            }
+        }
+    }
+
+    // ─── נקה פילטר BigFix ────────────────────────────────────────
+    _clearBigfixFilter() {
+        this.filters.bigfixStatus = 'all';
+        this._savePreferences();
+        this._restoreFilterSelects();
+        this.applyFiltersAndSort();
+        this.renderContent();
+        this.updateStats();
     }
 
     // ══════════════════════════════════════════════════════════
@@ -9064,7 +11740,7 @@ class ServersDashboard {
         const bar = document.getElementById('srvStatsBar');
         if (!bar) return;
 
-        const s = this.allServers;
+        const s = this.filteredServers;
         const total = s.length;
         const prod = s.filter(x => x.environment === 'PROD').length;
         const nonProd = s.filter(x => x.environment === 'NONPROD').length;
@@ -9076,9 +11752,13 @@ class ServersDashboard {
         const inactive = s.filter(x => x.systemStatus === 'לא פעילה').length;
         const healthy = s.filter(x => x.isHealthy === 'תקין').length;
         const bad = s.filter(x => x.isHealthy === 'לא תקין').length;
+        const anomalous = s.filter(x => 
+                this._isAnomalousShutdown(x)
+            ).length;
 
         // ─── BigFix pill ───
         const bigfixPill = this._buildBigFixStatPill();
+        const apiStatusPill = this._buildApiStatusPill();
 
         // ─── בדוק אילו פילטרים פעילים ───
         const f = this.filters;
@@ -9128,6 +11808,15 @@ class ServersDashboard {
             { value: 'לא פעילה', label: `❌ לא פעילה: ${inactive}` },
         ];
 
+        // Hidden-server filter is available only to administrators who can view hidden servers.
+        const hiddenCount = this.allServers.filter(x => x.isHidden === true).length;
+        const visibleCount = this.allServers.length - hiddenCount;
+        const hiddenStates = [
+            { value: 'all', label: `כל השרתים: ${this.allServers.length}` },
+            { value: 'visible', label: `גלויים: ${visibleCount}` },
+            { value: 'hidden', label: `מוסתרים: ${hiddenCount}` },
+        ];
+
         const healthStates = [
             { value: 'all', label: `תקינים: ${healthy}` },
             { value: 'תקין', label: `💚 תקין: ${healthy}` },
@@ -9147,6 +11836,14 @@ class ServersDashboard {
         <i class="fas fa-exclamation-triangle"></i>
         <span>לא תקינים: ${bad}</span>
     </div>` : ''}
+    ${this.isAdmin && anomalous > 0 ? `
+    <div class="srv-stat-pill srv-stat-anomalous srv-stat-pill-clickable"
+        data-action="anomalous-shutdown"
+        title="שרתים כבויים שלא אמורים להיות כבויים - לחץ לסינון">
+        <i class="fas fa-exclamation-triangle"></i>
+        <span>כבויים חריגים: ${anomalous}</span>
+    </div>` : ''}
+    ${this.isAdmin ? cyclePill('isHidden', hiddenStates, f.isHidden, 'fas fa-eye-slash', 'srv-stat-hidden') : ''}
     ${bigfixPill}`;
 
         // עדכן פילטרי dropdown
@@ -9224,6 +11921,18 @@ class ServersDashboard {
                         <i class="fas fa-shield-alt"></i>
                         Check updates
         </button>
+        <button id="srvMultiHideInline"
+                style="padding:3px 10px;
+                    background:rgba(107,114,128,0.12);
+                    border:1px solid rgba(107,114,128,0.35);
+                    border-radius:5px;color:#9ca3af;
+                    font-size:0.75rem;font-weight:600;
+                    cursor:pointer;font-family:inherit;
+                    display:flex;align-items:center;gap:4px"
+                title="הסתר שרתים נבחרים">
+            <i class="fas fa-eye-slash"></i>
+            הסתר נבחרים
+        </button>
     `;
 
         bar.appendChild(multiEl);
@@ -9250,6 +11959,41 @@ class ServersDashboard {
 
         document.getElementById('srvMultiBigFixInline')?.addEventListener('click', () => {
             this.openMultiBigFixModal();
+        });
+
+        document.getElementById('srvMultiHideInline')?.addEventListener('click', async () => {
+            if (this.selectedServers.size === 0) return;
+            
+            const toHide = [...this.selectedServers];
+            const hiddenNames = this.allServers
+                .filter(s => s.isHidden)
+                .map(s => s.name);
+            
+            const newHiddenSet = new Set([...hiddenNames, ...toHide]);
+            
+            try {
+                const res = await fetch('/Servers/UpdateHiddenServers', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    body: JSON.stringify({ hiddenNames: [...newHiddenSet] })
+                });
+                const data = await res.json();
+                if (!data.success) throw new Error(data.error);
+                
+                toHide.forEach(name => {
+                    const srv = this.allServers.find(s => s.name === name);
+                    if (srv) srv.isHidden = true;
+                });
+                
+                this.selectedServers.clear();
+                this.applyFiltersAndSort();
+                this.renderContent();
+                this.updateStats();
+                this.showToast(`🙈 ${toHide.length} שרתים הוסתרו`, 'success');
+            } catch (err) {
+                this.showToast('שגיאה: ' + err.message, 'error');
+            }
         });
     }
 
@@ -9594,7 +12338,7 @@ class ServersDashboard {
                     ${this._infoRow('יצרן', server.hardwareVendor)}
                     ${this._infoRow('סביבה', server.environment)}
                     ${this._infoRow('סטטוס', server.systemStatus)}
-                    ${this._infoRow('מנהל מערכת', server.systemManager)}
+                    ${this._infoRow('מנהל השרת', server.systemManager)}
                     ${this._infoRow('מחלקה', server.department)}
                     ${this._infoRow('צוות', server.team)}
                     ${this._infoRow('כתובת IP',
@@ -9605,7 +12349,8 @@ class ServersDashboard {
         )}
                     ${this._infoRow('מספר קטלוג', server.catalogNumber)}
                     ${this._infoRow('תקינות', server.isHealthy)}
-                    ${this._infoRow('ניתן לכבות', server.canShutdown)}
+                    ${this._infoRow('האם ניתן לכבות', server.canShutdown)}
+                    ${this._infoRow('מצב שרת', server.shutdownStatus)}
                 </div>
 
                 <!-- ← שינוי: הערות מיפוי בנפרד (read-only אם קיים) -->
@@ -9785,12 +12530,15 @@ class ServersDashboard {
                 { header: 'שם מערכת', key: 'systemName', width: 22 },
                 { header: 'מספר קטלוג', key: 'catalogNumber', width: 16 },
                 { header: 'סטטוס מערכת', key: 'systemStatus', width: 14 },
-                { header: 'מנהל מערכת', key: 'systemManager', width: 20 },
+                { header: 'מנהל השרת', key: 'systemManager', width: 20 },
                 { header: 'צוות', key: 'team', width: 20 },
                 { header: 'מחלקה', key: 'department', width: 25 },
                 { header: 'תחום', key: 'domain', width: 20 },
-                { header: 'סוג אתחול', key: 'bootType', width: 14 },
-                { header: 'ניתן לכבות', key: 'canShutdown', width: 12 },
+                { header: 'סוג אתחול', key: 'bootType', width: 16 },
+                { header: 'האם ניתן לכבות', key: 'canShutdown',    width: 12 },
+                { header: 'מצב שרת', key: 'shutdownStatus',    width: 12 },
+                { header: 'אתר',     key: 'site',      width: 12 },
+                { header: 'מקור API', key: 'apiSource', width: 16 },
                 { header: 'תקינות', key: 'isHealthy', width: 12 },
                 { header: 'הערות מיפוי', key: 'mappingNotes', width: 30 },
                 { header: 'הערות', key: 'notes', width: 35 },
@@ -9863,6 +12611,9 @@ class ServersDashboard {
                     domain: this._sanitizeForExcel(s.domain),
                     bootType: this._sanitizeForExcel(s.bootType),
                     canShutdown: this._sanitizeForExcel(s.canShutdown),
+                    shutdownStatus: this._sanitizeForExcel(s.shutdownStatus),
+                    site:      this._sanitizeForExcel(s.site),
+                    apiSource: this._sanitizeForExcel(s.apiSource),
                     isHealthy: this._sanitizeForExcel(s.isHealthy),
                     mappingNotes: this._sanitizeForExcel(s.mappingNotes),
                     notes: this._sanitizeForExcel(s.notes),
@@ -10124,6 +12875,26 @@ class ServersDashboard {
                 this.applyFiltersAndSort();
                 this.renderContent();
             }
+            if (id === 'srvFltShutdownStatus') {
+                this.filters.shutdownStatus = e.target.value;
+                this._savePreferences();
+                this.applyFiltersAndSort();
+                this.renderContent();
+            }
+            if (id === 'srvFltIsHidden') {
+                this.filters.isHidden = e.target.value;
+                this._savePreferences();
+                this.applyFiltersAndSort();
+                this.renderContent();
+                this.updateStats();
+            }
+            if (id === 'srvFltSite') {
+                this.filters.site = e.target.value;
+                this._savePreferences();
+                this.applyFiltersAndSort();
+                this.renderContent();
+                this.updateStats();
+            }
 
             if (id === 'srvFltCatalogNumber') {
                 this.filters.catalogNumber = e.target.value;
@@ -10137,9 +12908,17 @@ class ServersDashboard {
         // ─── לחיצות ───
         document.addEventListener('click', e => {
 
-            // ─── מוחרג - העלאת קובץ ───────────────────────────────────────
-            if (e.target.closest('#srvPatchExcludeBtn')) {
-                this._excludeServersFromFile();
+            const toggleHiddenBtn = e.target.closest('.srv-toggle-hidden-btn');
+            if (toggleHiddenBtn) {
+                e.stopPropagation();
+                if (!this.isAdmin) return;
+                this._toggleServerHidden(toggleHiddenBtn.dataset.name);
+                return;
+            }
+
+            // ─── ניהול שרתים מוסתרים ────────────────────────────────────
+            if (e.target.closest('#srvHiddenServersBtn')) {
+                this.openHiddenServersModal();
                 return;
             }
 
@@ -10227,6 +13006,11 @@ class ServersDashboard {
                 this.openImportExcelDialog();
             }
 
+            if (e.target.closest('#srvColManagerBtn')) {
+                this.openColumnManagerModal();
+                return;
+            }
+
             // ייצוא
             if (e.target.closest('#srvExportBtn'))
                 this.exportToExcel();
@@ -10246,6 +13030,45 @@ class ServersDashboard {
                 this.viewMode = 'stats';
                 this._savePreferences();
                 this.renderContent();
+            }
+
+            // ─── BigFix Sub Pills - סינון ────────────────────────────────
+            const bigfixSubPill = e.target.closest('[data-bigfix-filter]');
+            if (bigfixSubPill) {
+                // ─── בדוק אם לחצו על כפתור ניקוי ───
+                if (e.target.closest('[data-bigfix-clear]')) {
+                    e.stopPropagation();
+                    this._clearBigfixFilter();
+                    return;
+                }
+
+                e.stopPropagation();
+                const value = bigfixSubPill.dataset.bigfixFilter;
+                if (!value) return;
+
+                // ─── Toggle: אם כבר מסונן לאותו ערך - נקה ───
+                if (this.filters.bigfixStatus === value) {
+                    this.filters.bigfixStatus = 'all';
+                    this.showToast('פילטר BigFix הוסר', 'info');
+                } else {
+                    this.filters.bigfixStatus = value;
+                    const labels = {
+                        'Completed': 'Completed',
+                        'Need Restart': 'Need Restart',
+                        'Pending Restart': 'Pending Restart',
+                        'Not Completed': 'Wait to Install',
+                        'Not Reboot 120 day': 'Not Reboot 120 day',
+                        'notfound': 'לא ב-BigFix'
+                    };
+                    this.showToast(`🔍 BigFix: ${labels[value] || value}`, 'info');
+                }
+
+                this._savePreferences();
+                this._restoreFilterSelects();
+                this.applyFiltersAndSort();
+                this.renderContent();
+                this.updateStats();
+                return;
             }
 
             // מיון עמודה
@@ -10309,6 +13132,29 @@ class ServersDashboard {
             // ─── Stats Bar - לחיצה על pill לחיץ ───
             const statPill = e.target.closest('.srv-stat-pill-clickable');
             if (statPill && !e.target.closest('.srv-stat-pill-clear')) {
+                if (statPill.classList.contains('srv-stat-anomalous')) {
+                    const isActive =
+                        this.filters.canShutdown === 'לא' &&
+                        this.filters.shutdownStatus === 'כבוי';
+
+                    if (isActive) {
+                        // ביטול הסינון
+                        this.filters.canShutdown = 'all';
+                        this.filters.shutdownStatus = 'all';
+                    } else {
+                        // הפעלת הסינון
+                        this.filters.canShutdown = 'לא';
+                        this.filters.shutdownStatus = 'כבוי';
+                    }
+
+                    this._restoreFilterSelects();
+                    this._savePreferences();
+                    this.applyFiltersAndSort();
+                    this.renderContent();
+                    this.updateStats();
+
+                    return;
+                }
                 const filterKey = statPill.dataset.filterKey;
                 const nextValue = statPill.dataset.nextValue;
                 if (filterKey && nextValue !== undefined) {
@@ -10535,6 +13381,50 @@ class ServersDashboard {
                 return;
             }
 
+            // ─── לחיצה על תא BigFix לסינון ───────────────────────────
+            const bigfixCell = e.target.closest('.srv-td-bigfix-clickable');
+            if (bigfixCell && !e.target.closest('.srv-ping-btn') && 
+                !e.target.closest('button')) {
+                e.stopPropagation();
+                const serverName = bigfixCell.dataset.name;
+                if (!serverName) return;
+
+                const key = serverName.toLowerCase();
+                const status = this.bigFixData[key];
+
+                if (!this.bigFixLoaded) {
+                    this.showToast('BigFix עדיין לא נטען', 'info');
+                    return;
+                }
+
+                let filterValue;
+                if (!status) {
+                    filterValue = 'notfound';
+                } else {
+                    const raw = (status.pendingRestart || '').trim();
+                    let norm = raw;
+                    if (raw === 'True' || raw === 'TRUE') norm = 'Need Restart';
+                    if (raw === 'False' || raw === 'FALSE') norm = 'Completed';
+                    filterValue = norm || 'Completed';
+                }
+
+                // ─── אם כבר מסונן לאותו ערך - נקה ───
+                if (this.filters.bigfixStatus === filterValue) {
+                    this.filters.bigfixStatus = 'all';
+                    this.showToast('פילטר BigFix הוסר', 'info');
+                } else {
+                    this.filters.bigfixStatus = filterValue;
+                    this.showToast(`🔍 מסנן: ${filterValue}`, 'info');
+                }
+
+                this._savePreferences();
+                this._restoreFilterSelects();
+                this.applyFiltersAndSort();
+                this.renderContent();
+                this.updateStats();
+                return;
+            }
+
             // ── סגור column filter popups בלחיצה מחוץ ──
             // אל תסגור אם הלחיצה היא על אפשרות בתוך הפופאפ
             if (!e.target.closest('.srv-th-filter-popup') &&
@@ -10701,7 +13591,7 @@ class ServersDashboard {
         // ─── סוגי פערים לצבעים ───
         const gapTypeConfig = {
             'name_mismatch': { color: '#f59e0b', icon: 'fa-tag', label: 'שם מערכת שונה' },
-            'manager_mismatch': { color: '#ef4444', icon: 'fa-user-tie', label: 'מנהל מערכת שונה' },
+            'manager_mismatch': { color: '#ef4444', icon: 'fa-user-tie', label: 'מנהל השרת/מערכת שונה' },
             'dept_mismatch': { color: '#8b5cf6', icon: 'fa-building', label: 'מחלקה שונה' },
             'team_mismatch': { color: '#3b82f6', icon: 'fa-users', label: 'צוות שונה' },
             'domain_mismatch': { color: '#06b6d4', icon: 'fa-sitemap', label: 'תחום שונה' },
@@ -10840,6 +13730,13 @@ class ServersDashboard {
             הצג הכל
         </button>
     </div>
+    <div class="sc-gaps-search-wrap">
+        <i class="fas fa-search"></i>
+        <input type="text"
+            id="scGapsSearch"
+            placeholder="חיפוש מספר קטלוג, מערכת, שרת או ערך..."
+            class="sc-gaps-search-input">
+    </div>
 
     <!-- ── מידע נוסף ── -->
     <div class="sc-gaps-meta">
@@ -10888,6 +13785,23 @@ class ServersDashboard {
             רענן
         </button>
     </div>`;
+
+        document.getElementById('scGapsSearch')
+        ?.addEventListener('input', e => {
+
+            const term = e.target.value.toLowerCase().trim();
+
+            document.querySelectorAll('#scGapsTbody tr.sc-gaps-tr')
+                .forEach(row => {
+
+                    const txt = row.textContent.toLowerCase();
+
+                    row.style.display =
+                        !term || txt.includes(term)
+                            ? ''
+                            : 'none';
+                });
+        });
 
         // ─── שמור נתונים לייצוא ───
         this._currentGaps = gaps;
@@ -11208,7 +14122,7 @@ class ServersDashboard {
 
             const gapTypeLabels = {
                 'name_mismatch': 'שם מערכת שונה',
-                'manager_mismatch': 'מנהל מערכת שונה',
+                'manager_mismatch': 'מנהל השרת שונה',
                 'dept_mismatch': 'מחלקה שונה',
                 'team_mismatch': 'צוות שונה',
                 'domain_mismatch': 'תחום שונה',
@@ -11303,30 +14217,466 @@ class ServersDashboard {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // מוחרג - הוסף קידומת "מוחרג - " לשרתים מקובץ
+    // מודל ניהול שרתים מוסתרים
     // ══════════════════════════════════════════════════════════════
-    async _excludeServersFromFile() {
+    async openHiddenServersModal() {
         if (!this.isAdmin) {
             this.showToast('אין הרשאה', 'error');
             return;
         }
 
-        // ─── פתח dialog לבחירת קובץ ───────────────────────────────
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.xlsx,.xls';
-        input.style.display = 'none';
-        document.body.appendChild(input);
+        const existing = document.getElementById('srvHiddenModal');
+        if (existing) existing.remove();
 
-        input.addEventListener('change', async (e) => {
-            const file = e.target.files[0];
-            document.body.removeChild(input);
-            if (!file) return;
+        // ─── הצג loading ────────────────────────────────────────
+        const modal = document.createElement('div');
+        modal.id        = 'srvHiddenModal';
+        modal.className = 'srv-modal-overlay';
+        modal.innerHTML = `
+        <div class="srv-modal" style="max-width:700px;width:95%">
+            <div class="srv-modal-header" style="
+                border-bottom:2px solid rgba(99,102,241,0.35);
+                background:linear-gradient(135deg,
+                    rgba(99,102,241,0.08),rgba(124,58,237,0.05))">
+                <h3 class="srv-modal-title">
+                    <i class="fas fa-eye-slash"
+                    style="color:#a5b4fc"></i>
+                    ניהול שרתים מוסתרים
+                    <span style="
+                        padding:2px 10px;
+                        background:rgba(239,68,68,0.15);
+                        border:1px solid rgba(239,68,68,0.35);
+                        border-radius:8px;color:#fca5a5;
+                        font-size:0.72rem;font-weight:700">
+                        Admin Only
+                    </span>
+                </h3>
+                <button class="srv-modal-close"
+                        id="srvHiddenClose">&times;</button>
+            </div>
+            <div class="srv-modal-body" style="
+                align-items:center;justify-content:center;
+                padding:30px;gap:10px;color:#666">
+                <i class="fas fa-spinner fa-spin"
+                style="color:#6366f1;font-size:1.2rem"></i>
+                <span>טוען נתונים...</span>
+            </div>
+        </div>`;
 
-            await this._processExcludeFile(file);
-        });
+        document.body.appendChild(modal);
+        document.getElementById('srvHiddenClose')
+            ?.addEventListener('click', () => modal.remove());
 
-        input.click();
+        // ─── טען רשימת שרתים מוסתרים ───────────────────────────
+        try {
+            const res  = await fetch('/Servers/GetHiddenServers',
+                { credentials: 'include' });
+            const data = await res.json();
+
+            if (!data.success)
+                throw new Error(data.error || 'שגיאה בטעינה');
+
+            // ─── מצב עדכני של כל השרתים ─────────────────────────
+            const hiddenSet = new Set(
+                (data.servers || []).map(s => s.name)
+            );
+
+            this._renderHiddenServersModal(modal, hiddenSet);
+
+        } catch (err) {
+            const body = modal.querySelector('.srv-modal-body');
+            if (body) {
+                body.innerHTML = `
+                <div style="color:#f87171;text-align:center;
+                            padding:20px">
+                    שגיאה: ${this.escHtml(err.message)}
+                </div>`;
+            }
+        }
+    }
+
+    // ─── רנדר תוכן מודל שרתים מוסתרים ───────────────────────────
+    _renderHiddenServersModal(modal, hiddenSet) {
+        const modalEl = modal.querySelector('.srv-modal');
+
+        const hiddenCount = this.allServers
+            .filter(s => hiddenSet.has(s.name)).length;
+
+        // ─── בנה שורות ──────────────────────────────────────────
+        const rowsHtml = this.allServers
+            .slice()
+            .sort((a, b) => {
+                // ─── מוסתרים קודם ───────────────────────────────
+                if (hiddenSet.has(a.name) && !hiddenSet.has(b.name))
+                    return -1;
+                if (!hiddenSet.has(a.name) && hiddenSet.has(b.name))
+                    return 1;
+                return (a.name || '').localeCompare(b.name || '', 'he');
+            })
+            .map(s => {
+                const isHidden  = hiddenSet.has(s.name);
+                const envBadge  = s.environment
+                    ? `<span class="srv-badge ${
+                        s.environment === 'PROD'
+                            ? 'srv-badge-prod'
+                            : 'srv-badge-nonprod'}">
+                        ${this.escHtml(s.environment)}
+                    </span>`
+                    : '';
+
+                return `
+            <tr class="srv-hidden-row
+                    ${isHidden ? 'srv-hidden-row-active' : ''}"
+                data-name="${this.escHtml(s.name)}">
+                <td style="padding:6px 10px;width:36px;text-align:center">
+                    <input type="checkbox"
+                        class="srv-hidden-cb"
+                        data-name="${this.escHtml(s.name)}"
+                        ${isHidden ? 'checked' : ''}
+                        style="accent-color:#6366f1;width:14px;
+                                height:14px;cursor:pointer">
+                </td>
+                <td style="padding:6px 10px;font-size:0.82rem;
+                        font-weight:600;
+                        white-space:nowrap">
+                    <i class="fas fa-server"
+                    style="color:${isHidden ? '#6366f1' : '#444'};
+                            font-size:0.7rem;margin-left:5px"></i>
+                    ${this.escHtml(s.name)}
+                    ${isHidden ? `
+                    <span class="srv-hidden-badge"
+                        style="display:inline-flex">
+                        <i class="fas fa-eye-slash"></i>
+                    </span>` : ''}
+                </td>
+                <td style="padding:6px 10px">${envBadge}</td>
+                <td style="padding:6px 10px;font-size:0.75rem;
+                        color:#666;max-width:160px;
+                        white-space:nowrap;overflow:hidden;
+                        text-overflow:ellipsis"
+                    title="${this.escHtml(s.systemName || '')}">
+                    ${this.escHtml(s.systemName || '—')}
+                </td>
+            </tr>`;
+            }).join('');
+
+        modalEl.innerHTML = `
+        <div class="srv-modal-header" style="
+            border-bottom:2px solid rgba(99,102,241,0.35);
+            background:linear-gradient(135deg,
+                rgba(99,102,241,0.08),rgba(124,58,237,0.05))">
+            <h3 class="srv-modal-title">
+                <i class="fas fa-eye-slash"
+                style="color:#a5b4fc"></i>
+                ניהול שרתים מוסתרים
+                <span style="
+                    padding:2px 10px;
+                    background:rgba(239,68,68,0.15);
+                    border:1px solid rgba(239,68,68,0.35);
+                    border-radius:8px;color:#fca5a5;
+                    font-size:0.72rem;font-weight:700">
+                    Admin Only
+                </span>
+            </h3>
+            <button class="srv-modal-close"
+                    id="srvHiddenClose2">&times;</button>
+        </div>
+
+        <!-- הסבר -->
+        <div style="
+            display:flex;align-items:flex-start;gap:10px;
+            padding:10px 20px;
+            background:rgba(99,102,241,0.06);
+            border-bottom:1px solid rgba(99,102,241,0.15);
+            font-size:0.8rem;color:#888;line-height:1.5">
+            <i class="fas fa-info-circle"
+            style="color:#6366f1;flex-shrink:0;margin-top:2px"></i>
+            <span>
+                שרתים מסומנים יוסתרו ממשתמשים רגילים.
+                <strong style="color:#a5b4fc">אדמינים ועורכים</strong>
+                רואים אותם תמיד.
+                חיפוש ישיר לפי שם יציג את השרת לכולם.
+            </span>
+        </div>
+
+        <!-- מונה + חיפוש -->
+        <div style="
+            display:flex;align-items:center;gap:10px;
+            padding:10px 16px;
+            background:rgba(255,255,255,0.02);
+            border-bottom:1px solid rgba(255,255,255,0.06)">
+            <span style="font-size:0.78rem;color:#888">
+                <i class="fas fa-eye-slash"
+                style="color:#6366f1"></i>
+                מוסתרים כרגע:
+                <strong id="srvHiddenCount"
+                        style="color:#a5b4fc">
+                    ${hiddenCount}
+                </strong>
+                מתוך ${this.allServers.length}
+            </span>
+            <div style="position:relative;flex:1;max-width:260px;
+                        margin-right:auto">
+                <i class="fas fa-search" style="
+                    position:absolute;right:8px;top:50%;
+                    transform:translateY(-50%);
+                    color:#555;font-size:0.7rem;
+                    pointer-events:none"></i>
+                <input type="text"
+                    id="srvHiddenSearch"
+                    placeholder="חיפוש שרת..."
+                    style="
+                    width:100%;padding:5px 26px 5px 10px;
+                    background:#252535;border:1px solid #3a3a5a;
+                    border-radius:6px;
+                    font-size:0.78rem;outline:none;
+                    direction:rtl">
+            </div>
+        </div>
+
+        <!-- כפתורי בחר/בטל הכל -->
+        <div style="
+            display:flex;align-items:center;gap:8px;
+            padding:7px 16px;
+            background:#0f0f1a;
+            border-bottom:1px solid #1a1a2e">
+            <button id="srvHiddenSelectAll"
+                    style="padding:3px 10px;
+                        background:rgba(99,102,241,0.12);
+                        border:1px solid rgba(99,102,241,0.3);
+                        border-radius:5px;color:#a5b4fc;
+                        font-size:0.72rem;font-weight:600;
+                        cursor:pointer;font-family:inherit">
+                <i class="fas fa-check-double"></i> סמן הכל
+            </button>
+            <button id="srvHiddenClearAll"
+                    style="padding:3px 10px;
+                        background:rgba(107,114,128,0.1);
+                        border:1px solid rgba(107,114,128,0.25);
+                        border-radius:5px;color:#9ca3af;
+                        font-size:0.72rem;font-weight:600;
+                        cursor:pointer;font-family:inherit">
+                <i class="fas fa-times"></i> בטל הכל
+            </button>
+            <span style="font-size:0.72rem;color:#555;
+                        font-style:italic">
+                שרתים מסומנים = מוסתרים ממשתמשים רגילים
+            </span>
+        </div>
+
+        <!-- טבלה -->
+        <div style="overflow-y:auto;max-height:420px">
+            <table style="width:100%;border-collapse:collapse;
+                        font-size:0.82rem;direction:rtl">
+                <thead>
+                    <tr style="background:#1a1a2e;position:sticky;top:0;z-index:5">
+                        <th style="padding:7px 10px;color:#888;
+                                text-align:center;width:36px;
+                                border-bottom:2px solid #2a2a4e">
+                            <input type="checkbox"
+                                id="srvHiddenHeaderCb"
+                                style="accent-color:#6366f1;
+                                        width:14px;height:14px;
+                                        cursor:pointer">
+                        </th>
+                        <th style="padding:7px 10px;color:#888;
+                                text-align:right;font-weight:600;
+                                border-bottom:2px solid #2a2a4e">
+                            שם שרת
+                        </th>
+                        <th style="padding:7px 10px;color:#888;
+                                text-align:center;font-weight:600;
+                                border-bottom:2px solid #2a2a4e;
+                                width:80px">
+                            סביבה
+                        </th>
+                        <th style="padding:7px 10px;color:#888;
+                                text-align:right;font-weight:600;
+                                border-bottom:2px solid #2a2a4e">
+                            שם מערכת
+                        </th>
+                    </tr>
+                </thead>
+                <tbody id="srvHiddenTbody">
+                    ${rowsHtml}
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Footer -->
+        <div class="srv-modal-footer">
+            <button class="srv-modal-cancel-btn"
+                    id="srvHiddenCancel">
+                <i class="fas fa-times"></i> ביטול
+            </button>
+            <button id="srvHiddenSave"
+                    style="padding:8px 20px;
+                        background:linear-gradient(
+                            135deg,#4f46e5,#7c3aed);
+                        border:none;border-radius:6px;
+                        color:white;font-size:0.85rem;
+                        font-weight:700;cursor:pointer;
+                        display:flex;align-items:center;
+                        gap:6px;font-family:inherit">
+                <i class="fas fa-save"></i>
+                שמור שינויים
+            </button>
+        </div>`;
+
+        // ─── עדכן מונה מוסתרים ──────────────────────────────────
+        const updateCount = () => {
+            const checked = document.querySelectorAll(
+                '#srvHiddenTbody .srv-hidden-cb:checked').length;
+            const countEl = document.getElementById('srvHiddenCount');
+            if (countEl) countEl.textContent = checked;
+
+            // ─── עדכן header checkbox ───────────────────────────
+            const allCbs = document.querySelectorAll(
+                '#srvHiddenTbody .srv-hidden-cb');
+            const hcb = document.getElementById('srvHiddenHeaderCb');
+            if (hcb) {
+                hcb.checked       = checked === allCbs.length &&
+                                    allCbs.length > 0;
+                hcb.indeterminate = checked > 0 &&
+                                    checked < allCbs.length;
+            }
+        };
+
+        // ─── אירועים ────────────────────────────────────────────
+        const closeModal = () => modal.remove();
+
+        document.getElementById('srvHiddenClose2')
+            ?.addEventListener('click', closeModal);
+        document.getElementById('srvHiddenCancel')
+            ?.addEventListener('click', closeModal);
+
+        // ─── header checkbox ─────────────────────────────────────
+        document.getElementById('srvHiddenHeaderCb')
+            ?.addEventListener('change', e => {
+                const visible = [...document.querySelectorAll(
+                    '#srvHiddenTbody .srv-hidden-cb')]
+                    .filter(cb => cb.closest('tr').style.display !== 'none');
+
+                visible.forEach(cb => {
+                    cb.checked = e.target.checked;
+                    cb.closest('tr').classList.toggle(
+                        'srv-hidden-row-active', e.target.checked);
+                });
+                updateCount();
+            });
+
+        // ─── שינוי checkbox בודד ─────────────────────────────────
+        document.getElementById('srvHiddenTbody')
+            ?.addEventListener('change', e => {
+                const cb = e.target.closest('.srv-hidden-cb');
+                if (!cb) return;
+                cb.closest('tr').classList.toggle(
+                    'srv-hidden-row-active', cb.checked);
+                updateCount();
+            });
+
+        // ─── כפתורי בחר/בטל הכל ─────────────────────────────────
+        document.getElementById('srvHiddenSelectAll')
+            ?.addEventListener('click', () => {
+                document.querySelectorAll(
+                    '#srvHiddenTbody .srv-hidden-cb')
+                    .forEach(cb => {
+                        if (cb.closest('tr').style.display === 'none')
+                            return;
+                        cb.checked = true;
+                        cb.closest('tr').classList.add(
+                            'srv-hidden-row-active');
+                    });
+                updateCount();
+            });
+
+        document.getElementById('srvHiddenClearAll')
+            ?.addEventListener('click', () => {
+                document.querySelectorAll(
+                    '#srvHiddenTbody .srv-hidden-cb')
+                    .forEach(cb => {
+                        cb.checked = false;
+                        cb.closest('tr').classList.remove(
+                            'srv-hidden-row-active');
+                    });
+                updateCount();
+            });
+
+        // ─── חיפוש ──────────────────────────────────────────────
+        document.getElementById('srvHiddenSearch')
+            ?.addEventListener('input', e => {
+                const term = e.target.value.toLowerCase().trim();
+                document.querySelectorAll(
+                    '#srvHiddenTbody tr.srv-hidden-row')
+                    .forEach(row => {
+                        const name = (row.dataset.name || '')
+                            .toLowerCase();
+                        row.style.display =
+                            !term || name.includes(term) ? '' : 'none';
+                    });
+            });
+
+        // ─── שמירה ──────────────────────────────────────────────
+        document.getElementById('srvHiddenSave')
+            ?.addEventListener('click', () =>
+                this._saveHiddenServers(modal));
+    }
+
+    // ─── שמור רשימת שרתים מוסתרים ───────────────────────────────
+    async _saveHiddenServers(modal) {
+        const saveBtn = document.getElementById('srvHiddenSave');
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.innerHTML =
+                '<i class="fas fa-spinner fa-spin"></i> שומר...';
+        }
+
+        try {
+            // ─── אסוף שמות מסומנים ──────────────────────────────
+            const hiddenNames = [...document.querySelectorAll(
+                '#srvHiddenTbody .srv-hidden-cb:checked')]
+                .map(cb => cb.dataset.name)
+                .filter(Boolean);
+
+            const res = await fetch('/Servers/UpdateHiddenServers', {
+                method:  'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ hiddenNames })
+            });
+
+            const data = await res.json();
+            if (!data.success)
+                throw new Error(data.error || 'שגיאה בשמירה');
+
+            // ─── עדכן allServers בזיכרון ────────────────────────
+            const hiddenSet = new Set(hiddenNames);
+            this.allServers.forEach(s => {
+                s.isHidden = hiddenSet.has(s.name);
+            });
+
+            modal.remove();
+
+            // ─── רענן תצוגה ─────────────────────────────────────
+            this.applyFiltersAndSort();
+            this.renderContent();
+            this.updateStats();
+
+            this.showToast(
+                `✅ ${data.markedCount} שרתים מוסתרים`,
+                'success'
+            );
+
+        } catch (err) {
+            console.error('_saveHiddenServers error:', err);
+            this.showToast('שגיאה: ' + err.message, 'error');
+
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.innerHTML =
+                    '<i class="fas fa-save"></i> שמור שינויים';
+            }
+        }
     }
 
     // ─── עבד קובץ מוחרגים ────────────────────────────────────────
@@ -12118,7 +15468,7 @@ class ServersDashboard {
             buildOptions(systemNameSel, 'כל המערכות', list, hasEmpty, cur);
         }
 
-        // ─── מנהל מערכת ───
+        // ─── מנהל השרת ───
         const managerSel = document.getElementById('srvFltSystemManager');
         if (managerSel) {
             const cur = managerSel.value;
@@ -12227,6 +15577,55 @@ class ServersDashboard {
             buildOptions(canShutdownSel, 'הכל', list, hasEmpty, cur);
         }
 
+        // ─── מצב שרת ───
+        const shutdownStatusSel = document.getElementById('srvFltShutdownStatus');
+        if (shutdownStatusSel) {
+            const cur = shutdownStatusSel.value;
+            const statusApiList = [...new Set(
+                this.allServers
+                    .map(s => s.shutdownStatus)
+                    .filter(Boolean)
+            )].sort((a, b) => a.localeCompare(b, 'he'));
+
+            const hasEmpty = this.allServers.some(
+                s => !s.shutdownStatus || s.shutdownStatus.trim() === ''
+            );
+
+            shutdownStatusSel.innerHTML = `   // ← תוקן: shutdownStatusSel
+                <option value="all">כל המצבים</option>
+                ${statusApiList.map(v =>
+                    `<option value="${this.escHtml(v)}"
+                            ${cur === v ? 'selected' : ''}>
+                    ${this.escHtml(v)}
+                    </option>`
+                ).join('')}
+                ${hasEmpty ? `<option value="__empty__"
+                    ${cur === '__empty__' ? 'selected' : ''}>
+                    — ריק —
+                </option>` : ''}
+            `;
+        }
+
+        // ─── אתר ───
+        const siteSel = document.getElementById('srvFltSite');
+        if (siteSel) {
+            const cur      = siteSel.value;
+            const siteList = [...new Set(
+                this.allServers
+                    .map(s => s.site)
+                    .filter(Boolean)
+            )].sort();
+
+            siteSel.innerHTML = `
+                <option value="all">כל האתרים</option>
+                ${siteList.map(v =>
+                    `<option value="${this.escHtml(v)}"
+                            ${cur === v ? 'selected' : ''}>
+                    ${this.escHtml(v)}
+                    </option>`
+                ).join('')}`;
+        }
+
         // ─── עדכן תגיות פילטרים פעילים ───
         this._renderActiveFilterTags();
     }
@@ -12251,6 +15650,14 @@ class ServersDashboard {
             systemManager: 'מנהל',
             bootType: 'אתחול',
             catalogNumber: 'מס׳ קטלוג',
+            domain: 'תחום',
+            canShutdown: 'ניתן לכבות',
+            shutdownStatus: 'מצב שרת',
+            site: 'אתר',
+            name: 'שם שרת',
+            scannedVia: 'כתובת IP',
+            hardwareVendor: 'יצרן חומרה',
+            isHidden: 'שרתים מוסתרים',
         };
 
         const displayMap = {
@@ -12348,8 +15755,11 @@ class ServersDashboard {
             srvFltBootType: this.filters.bootType,
             srvFltDomain: this.filters.domain,
             srvFltCanShutdown: this.filters.canShutdown,
+            srvFltShutdownStatus: this.filters.shutdownStatus,
+            srvFltSite: this.filters.site,
             srvFltCatalogNumber: this.filters.catalogNumber,
             srvPageSize: String(this.pageSize),
+            srvFltIsHidden: this.filters.isHidden,
         };
 
         Object.entries(map).forEach(([id, val]) => {
@@ -12440,18 +15850,32 @@ class ServersDashboard {
         return 'srv-badge-neutral';
     }
 
+    // עדכן _savePreferences():
     _savePreferences() {
         try {
-            // המר Sets למערכים לפני שמירה
             const filtersToSave = {};
             Object.entries(this.filters).forEach(([k, v]) => {
                 filtersToSave[k] = v instanceof Set ? [...v] : v;
             });
-            userSettings.setItem(this.LS_FILTERS, JSON.stringify(filtersToSave));
+            userSettings.setItem(this.LS_FILTERS,
+                JSON.stringify(filtersToSave));
             userSettings.setItem(this.LS_SORT,
-                JSON.stringify({ col: this.sortColumn, dir: this.sortDirection }));
+                JSON.stringify({
+                    col: this.sortColumn,
+                    dir: this.sortDirection
+                }));
             userSettings.setItem(this.LS_VIEW, this.viewMode);
             userSettings.setItem(this.LS_PAGE_SIZE, String(this.pageSize));
+
+            // ─── שמור העדפות עמודות ───
+            if (this._userColVisible) {
+                userSettings.setItem(this.LS_COL_VISIBLE,
+                    JSON.stringify(this._userColVisible));
+            }
+            if (this._userColOrder) {
+                userSettings.setItem(this.LS_COL_ORDER,
+                    JSON.stringify(this._userColOrder));
+            }
         } catch (e) { }
     }
 
@@ -12460,7 +15884,6 @@ class ServersDashboard {
             const f = userSettings.getItem(this.LS_FILTERS);
             if (f) {
                 const parsed = JSON.parse(f);
-                // המר מערכים חזרה ל-Sets
                 Object.entries(parsed).forEach(([k, v]) => {
                     this.filters[k] = Array.isArray(v) ? new Set(v) : v;
                 });
@@ -12468,13 +15891,22 @@ class ServersDashboard {
             const s = userSettings.getItem(this.LS_SORT);
             if (s) {
                 const { col, dir } = JSON.parse(s);
-                this.sortColumn = col || 'name';
+                this.sortColumn    = col || 'name';
                 this.sortDirection = dir || 'asc';
             }
             const v = userSettings.getItem(this.LS_VIEW);
             if (v) this.viewMode = v;
+
             const ps = userSettings.getItem(this.LS_PAGE_SIZE);
             if (ps) this.pageSize = parseInt(ps) || 50;
+
+            // ─── טען העדפות עמודות ───
+            const cv = userSettings.getItem(this.LS_COL_VISIBLE);
+            if (cv) this._userColVisible = JSON.parse(cv);
+
+            const co = userSettings.getItem(this.LS_COL_ORDER);
+            if (co) this._userColOrder = JSON.parse(co);
+
         } catch (e) { }
     }
 
@@ -12697,12 +16129,13 @@ class ServersDashboard {
                         systemName: ['שם מערכת', 'systemName', 'System Name', 'מערכת מקושרת', 'מערכת'],
                         catalogNumber: ['מס׳ קטלוג', 'מספר קטלוג', 'catalogNumber', 'Catalog Number'],
                         systemStatus: ['סטטוס', 'systemStatus', 'System Status', 'סטטוס מערכת'],
-                        systemManager: ['מנהל מערכת', 'systemManager', 'System Manager'],
+                        systemManager: ['מנהל השרת', 'systemManager', 'System Manager'],
                         bootType: ['אתחול', 'bootType', 'Boot Type', 'סוג אתחול'],
                         domain: ['תחום', 'domain', 'Domain'],
                         department: ['מחלקה', 'department', 'Department'],
                         team: ['צוות', 'team', 'Team'],
                         canShutdown: ['ניתן לכבות', 'canShutdown', 'Can Shutdown'],
+                        shutdownStatus: ['מצב שרת', 'shutdownStatus', 'Can Shutdown'],
                         scannedVia: ['כתובת IP', 'scannedVia', 'Scanned Via', 'IP', 'ip', 'Ip'],
                         isHealthy: ['תקינות', 'isHealthy', 'Is Healthy', 'תקין/לא תקין'],
                         notes: ['הערות', 'notes', 'Notes'],
@@ -12785,6 +16218,7 @@ class ServersDashboard {
                                 department: getVal(row, colMap.department),
                                 team: getVal(row, colMap.team),
                                 canShutdown: getVal(row, colMap.canShutdown),
+                                shutdownStatus: getVal(row, colMap.shutdownStatus),
                                 scannedVia: getVal(row, colMap.scannedVia),
                                 isHealthy: getVal(row, colMap.isHealthy),
                                 notes: getVal(row, colMap.notes),
@@ -12815,7 +16249,7 @@ class ServersDashboard {
             'environment', 'isVirtual', 'os', 'systemName',
             'catalogNumber', 'systemStatus', 'systemManager',
             'bootType', 'domain', 'department', 'team',
-            'canShutdown', 'scannedVia', 'isHealthy',
+            'canShutdown', 'shutdownStatus', 'scannedVia', 'isHealthy',
             'notes', 'mappingNotes', 'hardwareVendor'
         ];
         // הוסף פונקציה לנרמול רשימת IPs
@@ -13695,6 +17129,69 @@ class ServersDashboard {
         });
     }
 
+    async _loadColumnDefinitionsFromServer() {
+        try {
+            const res = await fetch('/Servers/GetColumnDefinitions', {
+                credentials: 'include'
+            });
+            const data = await res.json();
+
+            if (!data.success || !data.definitions?.columns) return;
+
+            this._serverColDefs = data.definitions.columns;
+
+            // ─── קרא העדפות אישיות מ-localStorage (מחדש - מקור האמת) ───
+            let savedVisible = null;
+            let savedOrder   = null;
+
+            try {
+                const savedVis = userSettings.getItem(this.LS_COL_VISIBLE);
+                const savedOrd = userSettings.getItem(this.LS_COL_ORDER);
+                if (savedVis) savedVisible = JSON.parse(savedVis);
+                if (savedOrd) savedOrder   = JSON.parse(savedOrd);
+            } catch(e) {}
+
+            // ─── בנה ברירות מחדל מהגדרות השרת ───
+            const serverDefaultVisible = {};
+            const serverOrder = ['_select'];
+
+            this._serverColDefs
+                .sort((a, b) => (a.sortOrder ?? 50) - (b.sortOrder ?? 50))
+                .forEach(col => {
+                    serverOrder.push(col.key);
+                    serverDefaultVisible[col.key] = col.defaultVisible ?? true;
+                });
+
+            // ─── ברירת מחדל: הגדרות שרת ───
+            // ─── אם יש העדפות אישיות: הן גוברות ───
+            if (savedVisible) {
+                // מזג: הגדרות שרת כבסיס, העדפות אישיות גוברות
+                this._userColVisible = { ...serverDefaultVisible, ...savedVisible };
+            } else {
+                // אין העדפות - השתמש בברירת מחדל של השרת
+                this._userColVisible = { ...serverDefaultVisible };
+            }
+
+            // ─── בנה סדר סופי ───
+            if (savedOrder && savedOrder.length > 0) {
+                const serverKeys = new Set(serverOrder);
+                const newCols = serverOrder.filter(k => 
+                    k !== '_select' && !savedOrder.includes(k)
+                );
+                this._userColOrder = [
+                    '_select',
+                    ...savedOrder.filter(k => k !== '_select' && serverKeys.has(k)),
+                    ...newCols
+                ];
+            } else {
+                this._userColOrder = serverOrder;
+            }
+
+        } catch (err) {
+            console.warn('_loadColumnDefinitionsFromServer error:', err);
+        }
+    }
+
     // ══════════════════════════════════════════════════════════
     // ייצוא שינויים צפויים לאקסל
     // ══════════════════════════════════════════════════════════
@@ -13968,12 +17465,13 @@ class ServersDashboard {
                 { header: 'שם מערכת', key: 'systemName', width: 22 },
                 { header: 'מספר קטלוג', key: 'catalogNumber', width: 16 },
                 { header: 'סטטוס מערכת', key: 'systemStatus', width: 14 },
-                { header: 'מנהל מערכת', key: 'systemManager', width: 20 },
+                { header: 'מנהל השרת', key: 'systemManager', width: 20 },
                 { header: 'צוות', key: 'team', width: 18 },
                 { header: 'מחלקה', key: 'department', width: 22 },
                 { header: 'תחום', key: 'domain', width: 18 },
                 { header: 'סוג אתחול', key: 'bootType', width: 14 },
-                { header: 'ניתן לכבות', key: 'canShutdown', width: 12 },
+                { header: 'האם ניתן לכבות', key: 'canShutdown', width: 12 },
+                { header: 'מצב שרת', key: 'shutdownStatus', width: 12 },
                 { header: 'כתובת IP', key: 'scannedVia', width: 16 },
                 { header: 'תקינות', key: 'isHealthy', width: 12 },
                 { header: 'הערות', key: 'notes', width: 30 },
@@ -14010,6 +17508,7 @@ class ServersDashboard {
                         domain: this._sanitizeForExcel(s.domain),
                         bootType: this._sanitizeForExcel(s.bootType),
                         canShutdown: this._sanitizeForExcel(s.canShutdown),
+                        shutdownStatus: this._sanitizeForExcel(s.shutdownStatus),
                         scannedVia: this._sanitizeForExcel(s.scannedVia),
                         isHealthy: this._sanitizeForExcel(s.isHealthy),
                         notes: this._sanitizeForExcel(s.notes),
@@ -14160,7 +17659,7 @@ class ServersDashboard {
                 { header: 'שם שרת', key: 'name', width: 25 },
                 { header: 'סביבה', key: 'environment', width: 12 },
                 { header: 'שם מערכת', key: 'systemName', width: 22 },
-                { header: 'מנהל מערכת', key: 'systemManager', width: 20 },
+                { header: 'מנהל השרת', key: 'systemManager', width: 20 },
                 { header: 'מחלקה', key: 'department', width: 22 },
                 { header: 'תקינות', key: 'isHealthy', width: 12 },
                 { header: 'הערות', key: 'notes', width: 30 },
@@ -14468,6 +17967,7 @@ class ServersDashboard {
                         team: s.team || '',
                         domain: s.domain || '',
                         canShutdown: s.canShutdown || '',
+                        shutdownStatus: s.shutdownStatus || '',
                         env: s.env || '',
                         primaryIP: s.primaryIP || '',
                         serverStatusVC: s.serverStatusVC || '',
@@ -14573,7 +18073,7 @@ class ServersDashboard {
             title="${this.escHtml(s.systemName || '')}">
             ${this.escHtml(s.systemName || '')}
         </td>
-        <!-- ← חדש: מנהל מערכת -->
+        <!-- ← חדש: מנהל השרת -->
         <td class="srv-missing-td srv-missing-td-truncate"
             title="${this.escHtml(s.systemManager || s.systemAdmin || '')}">
             ${this.escHtml(s.systemManager || s.systemAdmin || '')}
@@ -15143,6 +18643,7 @@ class ServersDashboard {
         .srv-stat-virtual  { color: #93c5fd; border-color: rgba(59,130,246,0.3); }
         .srv-stat-active   { color: #86efac; border-color: rgba(34,197,94,0.3); }
         .srv-stat-healthy  { color: #6ee7b7; border-color: rgba(16,185,129,0.3); }
+        .srv-stat-hidden   { color: #c4b5fd; border-color: rgba(139,92,246,0.3); }
         .srv-stat-bad      {
             color: #fca5a5;
             border-color: rgba(239,68,68,0.4);
@@ -15201,6 +18702,12 @@ class ServersDashboard {
             background: rgba(16,185,129,0.2);
             border-color: rgba(16,185,129,0.6);
             color: #6ee7b7;
+        }
+
+        .srv-stat-hidden.srv-stat-pill-active {
+            background: rgba(139,92,246,0.2);
+            border-color: rgba(139,92,246,0.6);
+            color: #ddd6fe;
         }
 
         /* ── כפתור X לניקוי ── */
@@ -15369,10 +18876,23 @@ class ServersDashboard {
         }
         .srv-td-center { text-align: center; }
         .srv-td-name {
+            min-width: 170px !important;
+            width: 170px;
             font-weight: 600;
             color: #e0e0e0;
-            min-width: 150px;
+            position: sticky !important;
+            z-index: 10 !important;
+            background: inherit;
         }
+=
+        .srv-th:first-child,
+        .srv-th[data-col="name"] {        /* ← נעל כותרת */
+            position: sticky !important;
+            right: 0 !important;
+            z-index: 25 !important;
+            background: #1a1a2e !important;
+        }
+
         .srv-server-name {
             display: block;
             white-space: nowrap;
@@ -16798,7 +20318,7 @@ class ServersDashboard {
 
         /* ══ BigFix Column ══ */
         .srv-td-bigfix {
-            min-width: 80px;
+            min-width: 90px;
             vertical-align: middle;
         }
         .srv-bigfix-cell {
@@ -17064,8 +20584,8 @@ class ServersDashboard {
         .srv-bigfix-badge {
             display: inline-flex;
             align-items: center;
-            gap: 5px;
-            padding: 3px 8px;
+            gap: 3px;
+            padding: 3px 4px;
             border-radius: 8px;
             font-size: 0.72rem;
             font-weight: 700;
@@ -18973,17 +22493,6 @@ class ServersDashboard {
             }
         }
 
-        /* ── הרחב תא PING לתצוגה מורחבת ── */
-        .srv-td-ping {
-            min-width: 100px !important;
-            vertical-align: middle;
-        }
-
-        /* ── תא PING - הרחב מעט ── */
-        .srv-td-ping {
-            min-width: 80px !important;
-        }
-
         .srv-ping-alive {
             flex-wrap: wrap;
             max-width: 120px;
@@ -19429,7 +22938,8 @@ class ServersDashboard {
             border-bottom: 1px solid #eee;
         }
 
-        [data-theme="light"] .srv-modal-title { color: #1a1a2e; }
+        [data-theme="light"] .srv-modal-title { color: #e0e0e0; }
+        [data-theme="light"] #srvAutoHideModal .srv-modal-title { color: #1a1212; }
 
         [data-theme="light"] .srv-modal-close { color: #888; }
 
@@ -21519,6 +25029,6554 @@ class ServersDashboard {
         }
         [data-theme="light"] .srv-perm-legend-title { color: #555; }
         [data-theme="light"] .srv-perm-legend-desc  { color: #666; }
+
+        /* ══ BigFix Cell Clickable ══ */
+        .srv-td-bigfix-clickable {
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+
+        .srv-td-bigfix-clickable:hover {
+            background: rgba(99,102,241,0.1);
+            border-radius: 4px;
+        }
+
+        .srv-td-bigfix-clickable:hover::after {
+            content: '🔍';
+            font-size: 0.6rem;
+            margin-right: 3px;
+            opacity: 0.6;
+        }
+
+        /* ══ BigFix Stats - Completed מוסתר אם 0 ══ */
+        .srv-stat-bigfix-completed:empty,
+        .srv-stat-bigfix-need-restart:empty {
+            display: none;
+        }
+        
+        /* ══ BigFix Pill Group ══ */
+        .srv-bigfix-pill-group {
+            display: flex;
+            align-items: center;
+            gap: 0;
+            position: relative;
+        }
+
+        /* ── Main Pill ── */
+        #srvBigfixMainPill {
+            transition: all 0.2s ease;
+            border-radius: 10px;
+            white-space: nowrap;
+            gap: 6px;
+        }
+
+        #srvBigfixMainPill.srv-bigfix-main-expanded {
+            border-radius: 10px 0 0 10px;
+            border-left: none;
+        }
+
+        .srv-bigfix-chevron {
+            font-size: 0.6rem !important;
+            transition: transform 0.2s ease;
+            margin-right: 1px;
+        }
+
+        /* ── Badge פילטר פעיל ── */
+        .srv-bigfix-active-filter-badge {
+            display: inline-flex;
+            align-items: center;
+            background: rgba(99,102,241,0.3);
+            border-radius: 50%;
+            width: 14px;
+            height: 14px;
+            justify-content: center;
+            font-size: 0.55rem;
+            color: #c4b5fd;
+            animation: srvPulse 1.5s infinite;
+        }
+
+        /* ── Sub Pills Container ── */
+        .srv-bigfix-sub-pills {
+            display: none;
+            align-items: center;
+            gap: 4px;
+            overflow: hidden;
+            max-width: 0;
+            opacity: 0;
+            transition: max-width 0.35s ease, opacity 0.25s ease;
+            padding-right: 6px;
+        }
+
+        .srv-bigfix-sub-pills.srv-bigfix-sub-open {
+            display: flex;
+            max-width: 700px;
+            opacity: 1;
+            animation: srvBigfixExpand 0.3s ease forwards;
+        }
+
+        @keyframes srvBigfixExpand {
+            from {
+                opacity: 0;
+                transform: translateX(-10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateX(0);
+            }
+        }
+
+        /* ── Sub Pill ── */
+        .srv-bigfix-sub-pill {
+            font-size: 0.75rem !important;
+            padding: 3px 9px !important;
+            white-space: nowrap;
+            gap: 5px;
+            transition: all 0.15s ease;
+        }
+
+        .srv-bigfix-sub-pill:hover {
+            transform: translateY(-2px);
+            filter: brightness(1.2);
+            box-shadow: 0 3px 8px rgba(0,0,0,0.3);
+        }
+
+        .srv-bigfix-sub-count {
+            font-size: 0.68rem;
+            font-weight: 800;
+            background: rgba(255,255,255,0.18);
+            padding: 0 5px;
+            border-radius: 8px;
+            min-width: 18px;
+            text-align: center;
+        }
+
+        .srv-bigfix-sub-clear {
+            font-size: 0.58rem !important;
+            opacity: 0.7;
+            margin-right: 1px;
+            cursor: pointer;
+            transition: opacity 0.15s;
+        }
+
+        .srv-bigfix-sub-clear:hover {
+            opacity: 1;
+        }
+
+        /* ── Clear All Pill ── */
+        .srv-bigfix-clear-all-pill {
+            background: rgba(239,68,68,0.12) !important;
+            border: 1px solid rgba(239,68,68,0.3) !important;
+            color: #fca5a5 !important;
+            font-size: 0.72rem !important;
+            padding: 2px 8px !important;
+            gap: 4px;
+        }
+
+        .srv-bigfix-clear-all-pill:hover {
+            background: rgba(239,68,68,0.22) !important;
+            border-color: rgba(239,68,68,0.5) !important;
+        }
+
+        /* ── Light Mode ── */
+        [data-theme="light"] .srv-bigfix-sub-count {
+            background: rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-bigfix-clear-all-pill {
+            background: rgba(239,68,68,0.08) !important;
+            border-color: rgba(239,68,68,0.25) !important;
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] #srvBigfixMainPill.srv-bigfix-main-expanded {
+            border-left: none;
+        }
+
+        /* ══ API Status Badges ══ */
+        .srv-badge-status-on {
+            background: rgba(34,197,94,0.15);
+            color: #86efac;
+            border: 1px solid rgba(34,197,94,0.4);
+            font-weight: 700;
+        }
+
+        .srv-badge-status-off {
+            background: rgba(239,68,68,0.12);
+            color: #fca5a5;
+            border: 1px solid rgba(239,68,68,0.35);
+        }
+
+        .srv-badge-status-deleted {
+            background: rgba(107,114,128,0.12);
+            color: #6b7280;
+            border: 1px solid rgba(107,114,128,0.3);
+            text-decoration: line-through;
+            opacity: 0.7;
+        }
+
+        /* שורה של שרת נמחק - טשטוש */
+        .srv-tr[data-status="נמחק"] {
+            opacity: 0.45;
+            background: rgba(107,114,128,0.04) !important;
+        }
+
+        .srv-tr[data-status="נמחק"] .srv-server-name {
+            text-decoration: line-through;
+            color: #555;
+        }
+
+        /* ══ API Pill Group ══ */
+        .srv-stat-api {
+            color: #a5b4fc;
+            border-color: rgba(99,102,241,0.3);
+            font-weight: 600;
+            gap: 5px;
+        }
+
+        .srv-stat-api:hover {
+            background: rgba(99,102,241,0.15);
+            border-color: rgba(99,102,241,0.5);
+        }
+
+        .srv-api-pill-group {
+            display: flex;
+            align-items: center;
+            gap: 0;
+            position: relative;
+        }
+
+        .srv-api-main-expanded {
+            border-radius: 10px 0 0 10px;
+        }
+
+        .srv-api-sub-pills {
+            display: none;
+            align-items: center;
+            gap: 4px;
+            opacity: 0;
+            max-width: 0;
+            overflow: hidden;
+            transition: max-width 0.35s ease, opacity 0.25s ease;
+            padding-right: 6px;
+        }
+
+        .srv-api-sub-pills.srv-api-sub-open {
+            display: flex;
+            max-width: 700px;
+            opacity: 1;
+            animation: srvBigfixExpand 0.3s ease forwards;
+        }
+
+        .srv-api-sub-pill {
+            font-size: 0.74rem !important;
+            padding: 3px 9px !important;
+            white-space: nowrap;
+            transition: all 0.15s ease;
+        }
+
+        .srv-api-sub-pill:hover {
+            transform: translateY(-1px);
+            filter: brightness(1.2);
+        }
+
+        /* ── כפתור רענון API ── */
+        .srv-api-refresh-btn {
+            background: none;
+            border: none;
+            color: #555;
+            cursor: pointer;
+            font-size: 0.6rem;
+            padding: 1px 3px;
+            border-radius: 3px;
+            transition: all 0.2s;
+            margin-right: 2px;
+        }
+
+        .srv-api-refresh-btn:hover {
+            color: #a5b4fc;
+            background: rgba(99,102,241,0.15);
+        }
+
+        /* ── נקודת סנכרון ── */
+        .srv-api-sync-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            display: inline-block;
+            flex-shrink: 0;
+        }
+
+        .srv-api-sync-fresh {
+            background: #22c55e;
+            box-shadow: 0 0 4px rgba(34,197,94,0.8);
+            animation: srvPulse 2s infinite;
+        }
+
+        .srv-api-sync-stale {
+            background: #6b7280;
+        }
+
+        /* Light mode */
+        [data-theme="light"] .srv-badge-status-on {
+            background: rgba(34,197,94,0.1);
+            color: #15803d;
+            border-color: rgba(34,197,94,0.35);
+        }
+
+        [data-theme="light"] .srv-badge-status-off {
+            background: rgba(239,68,68,0.08);
+            color: #b91c1c;
+            border-color: rgba(239,68,68,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-status-deleted {
+            background: rgba(107,114,128,0.08);
+            color: #6b7280;
+            border-color: rgba(107,114,128,0.25);
+        }
+        
+        /* ══ Column Manager Button ══ */
+        .srv-col-manager-btn {
+            padding: 6px 10px;
+            background: rgba(99,102,241,0.12);
+            border: 1px solid rgba(99,102,241,0.35);
+            border-radius: 6px;
+            color: #a5b4fc;
+            font-size: 0.85rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .srv-col-manager-btn:hover {
+            background: rgba(99,102,241,0.25);
+            border-color: rgba(99,102,241,0.6);
+            transform: translateY(-1px);
+        }
+
+        [data-theme="light"] .srv-col-manager-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        /* ══ Column Manager Items ══ */
+        .srv-col-mgr-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 9px 12px;
+            background: rgba(255,255,255,0.03);
+            border: 1px solid rgba(255,255,255,0.07);
+            border-radius: 7px;
+            cursor: grab;
+            user-select: none;
+            transition: background 0.15s, border-color 0.15s;
+        }
+
+        .srv-col-mgr-item:hover {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+        }
+
+        .srv-col-mgr-item-fixed {
+            opacity: 0.75;
+            background: rgba(99,102,241,0.04) !important;
+            border-color: rgba(99,102,241,0.15) !important;
+            cursor: default !important;
+        }
+
+        .srv-col-mgr-grip {
+            color: #444;
+            font-size: 0.75rem;
+            cursor: grab;
+            flex-shrink: 0;
+            transition: color 0.15s;
+        }
+
+        .srv-col-mgr-item:hover .srv-col-mgr-grip { color: #6366f1; }
+
+        .srv-col-mgr-item input[type="checkbox"] {
+            width: 15px;
+            height: 15px;
+            accent-color: #6366f1;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .srv-col-mgr-item label {
+            flex: 1;
+            font-size: 0.85rem;
+            color: #ccc;
+            cursor: pointer;
+            margin: 0;
+        }
+
+        .srv-col-mgr-item:hover label { color: #e0e0e0; }
+
+        [data-theme="light"] .srv-col-mgr-item {
+            background: #f8f8ff;
+            border: 1px solid #ddd;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item:hover {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.2);
+        }
+
+        [data-theme="light"] .srv-col-mgr-item label { color: #374151; }
+        [data-theme="light"] .srv-col-mgr-grip { color: #bbb; }
+
+        .sc-gaps-search-wrap{
+            position:relative;
+            padding:10px 16px;
+            border-bottom:1px solid #2a2a4e;
+        }
+
+        .sc-gaps-search-wrap i{
+            position:absolute;
+            right:28px;
+            top:50%;
+            transform:translateY(-50%);
+            color:#666;
+        }
+
+        .sc-gaps-search-input{
+            width:100%;
+            padding:8px 34px 8px 10px;
+            border-radius:6px;
+            border:1px solid #3a3a5a;
+            background:#252535;
+            color:#e0e0e0;
+            font-size:.82rem;
+        }
+
+        /* ← הוסף: הבטח גלילה אופקית בטבלה */
+        .srv-scroll-wrapper {
+            overflow-x: auto !important;
+            overflow-y: auto !important;
+        }
+
+        /* ══ Anomalous Shutdown ══ */
+        .srv-tr-anomalous-shutdown {
+            border-right: 3px solid #f59e0b !important;
+            background: rgba(245,158,11,0.06) !important;
+        }
+
+        .srv-tr-anomalous-shutdown:hover {
+            background: rgba(245,158,11,0.12) !important;
+        }
+
+        /* ── Pill בסטטיסטיקות ── */
+        .srv-stat-anomalous {
+            color: #fcd34d;
+            border-color: rgba(245,158,11,0.4);
+            background: rgba(245,158,11,0.1);
+        }
+
+        /* Light Mode */
+        [data-theme="light"] .srv-tr-anomalous-shutdown {
+            background: rgba(245,158,11,0.05) !important;
+            border-right-color: #d97706 !important;
+        }
+
+        [data-theme="light"] .srv-td-anomalous {
+            background: rgba(245,158,11,0.05) !important;
+        }
+        .srv-anomalous-wrap {
+            position: relative;
+        }
+
+        .srv-anomalous-warning {
+            display: inline-block;
+            margin-left: 3px;
+            cursor: help;
+            vertical-align: middle;
+            position: absolute;
+            top: 1px;
+            left: 85%;
+            z-index: 10;
+            color: #f59e0b;
+            font-size: 11px;
+        }
+        
+        /* ══ Hidden Servers Badge ══ */
+        .srv-hidden-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 16px;
+            height: 16px;
+            background: rgba(99,102,241,0.15);
+            border: 1px solid rgba(99,102,241,0.35);
+            border-radius: 4px;
+            color: #818cf8;
+            font-size: 0.6rem;
+            margin-right: 4px;
+            cursor: help;
+            vertical-align: middle;
+            flex-shrink: 0;
+        }
+
+        /* ══ Hidden Servers Button ══ */
+        .srv-hidden-servers-btn {
+            padding: 6px 12px;
+            background: rgba(99,102,241,0.12);
+            border: 1px solid rgba(99,102,241,0.4);
+            border-radius: 6px;
+            color: #a5b4fc;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.2s;
+        }
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Popups & Modals
+        ══════════════════════════════════════════ */
+
+        /* ── Column Filter Popup ── */
+        [data-theme="light"] .srv-th-filter-popup {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            box-shadow: 0 8px 28px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-col-filter-inner {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-col-filter-search-wrap {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-col-filter-search {
+            background: #ffffff;
+            border: 1px solid #c0c0d8;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-col-filter-search:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12);
+        }
+
+        [data-theme="light"] .srv-col-filter-search::placeholder {
+            color: #aaa;
+        }
+
+        [data-theme="light"] .srv-col-filter-options {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-col-filter-option {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-col-filter-option:hover {
+            background: rgba(99,102,241,0.06);
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-active {
+            background: rgba(99,102,241,0.1) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-all {
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-all .srv-col-filter-option-label {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-count {
+            background: rgba(0,0,0,0.05);
+            color: #888;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear {
+            color: #dc2626;
+            background: rgba(239,68,68,0.04);
+            border-top: 1px solid #f0e0e0;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear:hover {
+            background: rgba(239,68,68,0.08);
+        }
+
+        [data-theme="light"] .srv-col-filter-multi-controls {
+            background: #f8f8ff;
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-col-filter-select-all-btn {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.25);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-col-filter-select-all-btn:hover {
+            background: rgba(34,197,94,0.15);
+        }
+
+        [data-theme="light"] .srv-col-filter-clear-sel-btn {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.2);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear-sel-btn:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        [data-theme="light"] .srv-col-filter-sel-count {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-col-sort-indicator {
+            background: rgba(99,102,241,0.06);
+            border-bottom: 1px solid rgba(99,102,241,0.12);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-col-sort-flip-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-col-sort-flip-btn:hover {
+            background: rgba(99,102,241,0.18);
+        }
+
+        [data-theme="light"] .srv-col-filter-divider {
+            background: #e8e8f4;
+        }
+
+        /* ── Filters Popup ── */
+        [data-theme="light"] .srv-filters-popup {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-filters-popup-header {
+            border-bottom: 1px solid #e8e8f4;
+            background: #f5f5ff;
+            padding: 10px 16px;
+        }
+
+        [data-theme="light"] .srv-filters-popup-title {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-filters-popup-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-filters-popup-grid {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-filter-group {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-filter-label {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-filter-group-active {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.25);
+        }
+
+        [data-theme="light"] .srv-filter-group-active::after {
+            background: #4338ca;
+            box-shadow: 0 0 4px rgba(67,56,202,0.6);
+        }
+
+        [data-theme="light"] .srv-filter-label-active {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-select-active {
+            border-color: rgba(99,102,241,0.5) !important;
+            background: rgba(99,102,241,0.05) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-clear-filters-btn {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-clear-filters-btn:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        /* ── Active Filter Tags ── */
+        [data-theme="light"] .srv-active-filter-tags {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-active-tag {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-active-tag:hover {
+            background: rgba(99,102,241,0.15);
+            border-color: rgba(99,102,241,0.4);
+        }
+
+        [data-theme="light"] .srv-active-tag-label {
+            color: #6366f1;
+        }
+
+        [data-theme="light"] .srv-active-tag-value {
+            color: #3730a3;
+        }
+
+        [data-theme="light"] .srv-active-tag-remove {
+            color: #6366f1;
+        }
+
+        [data-theme="light"] .srv-active-tag-remove:hover {
+            background: rgba(239,68,68,0.12);
+            color: #dc2626;
+        }
+
+        /* ── Inline Select Dropdown ── */
+        [data-theme="light"] .srv-inline-select-wrap {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-inline-select-display {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-inline-select-display:hover {
+            background: rgba(0,0,0,0.04);
+        }
+
+        [data-theme="light"] .srv-inline-select-dropdown {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-inline-option {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-inline-option:hover {
+            background: rgba(99,102,241,0.06);
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-inline-option-active {
+            background: rgba(99,102,241,0.1) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-inline-opt-empty {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-inline-empty {
+            color: #aaa;
+        }
+
+        [data-theme="light"] .srv-inline-chevron {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-inline-open .srv-inline-chevron {
+            color: #4338ca;
+        }
+
+        /* ── System Name Combobox Dropdown ── */
+        [data-theme="light"] .srv-system-combo-dropdown {
+            background: #ffffff;
+            border: 1px solid rgba(99,102,241,0.3);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-system-combo-loading {
+            color: #4338ca;
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-system-combo-list {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-system-combo-item {
+            border-bottom: 1px solid rgba(0,0,0,0.05) !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-item > div > div:first-child {
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-item:hover {
+            background: rgba(99,102,241,0.06) !important;
+        }
+
+        /* ── Edit Server Modal ── */
+        [data-theme="light"] .srv-edit-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-edit-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(245,158,11,0.06),
+                rgba(217,119,6,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(245,158,11,0.3) !important;
+        }
+
+        [data-theme="light"] .srv-edit-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-edit-label {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-edit-label i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-edit-input {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-edit-input:focus {
+            border-color: #d97706;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.12);
+        }
+
+        [data-theme="light"] .srv-edit-input::placeholder {
+            color: #aaa;
+        }
+
+        [data-theme="light"] .srv-edit-select {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-edit-select:focus {
+            border-color: #d97706 !important;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.12) !important;
+        }
+
+        [data-theme="light"] .srv-edit-last-update {
+            background: rgba(0,0,0,0.02);
+            border: 1px solid rgba(0,0,0,0.06);
+            color: #888;
+        }
+
+        [data-theme="light"] .srv-edit-server-name-badge {
+            background: rgba(245,158,11,0.1);
+            border-color: rgba(245,158,11,0.3);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-autofill-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-autofill-btn:hover {
+            background: rgba(99,102,241,0.18);
+            border-color: rgba(99,102,241,0.5);
+            color: #3730a3;
+        }
+
+        [data-theme="light"] .srv-autofilled {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.15) !important;
+            background: rgba(99,102,241,0.04) !important;
+        }
+
+        [data-theme="light"] .srv-rename-btn {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.3);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-rename-btn:hover {
+            background: rgba(245,158,11,0.18);
+            border-color: rgba(245,158,11,0.5);
+            color: #92400e;
+        }
+
+        /* ── Add Server Modal ── */
+        [data-theme="light"] .srv-add-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(34,197,94,0.06),
+                rgba(16,185,129,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(34,197,94,0.3) !important;
+        }
+
+        [data-theme="light"] .srv-required-badge {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-add-field-error {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-add-input-error {
+            border-color: #dc2626 !important;
+            box-shadow: 0 0 0 2px rgba(220,38,38,0.12) !important;
+        }
+
+        /* ── Multi Edit Modal ── */
+        [data-theme="light"] .srv-multi-edit-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.3) !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-info {
+            background: rgba(99,102,241,0.04);
+            border-bottom: 1px solid rgba(99,102,241,0.12);
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-multi-edit-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-me-combo-select,
+        [data-theme="light"] .srv-me-combo-input {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-multi-selected-list {
+            background: rgba(0,0,0,0.02);
+            border: 1px solid rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-multi-selected-title {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-multi-selected-tag {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-multi-field-hint {
+            color: #888;
+            font-size: 0.72rem;
+        }
+
+        /* ── Multi Toolbar ── */
+        [data-theme="light"] .srv-multi-toolbar {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.05)
+            );
+            border-bottom: 1px solid rgba(99,102,241,0.18);
+        }
+
+        [data-theme="light"] .srv-multi-count {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-multi-count i {
+            color: #6366f1;
+        }
+
+        [data-theme="light"] .srv-multi-clear-btn {
+            background: rgba(0,0,0,0.04);
+            border-color: rgba(0,0,0,0.12);
+            color: #666;
+        }
+
+        [data-theme="light"] .srv-multi-clear-btn:hover {
+            background: rgba(0,0,0,0.08);
+            color: #333;
+        }
+
+        [data-theme="light"] .srv-multi-edit-btn {
+            background: rgba(99,102,241,0.1);
+            border-color: rgba(99,102,241,0.3);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-multi-edit-btn:hover {
+            background: rgba(99,102,241,0.2);
+            border-color: rgba(99,102,241,0.5);
+        }
+
+        [data-theme="light"] .srv-multi-delete-btn {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.3);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-multi-delete-btn:hover {
+            background: rgba(239,68,68,0.16);
+            border-color: rgba(239,68,68,0.5);
+        }
+
+        [data-theme="light"] .srv-multi-bigfix-btn {
+            background: rgba(234,179,8,0.08);
+            border-color: rgba(234,179,8,0.3);
+            color: #a16207;
+        }
+
+        [data-theme="light"] .srv-multi-bigfix-btn:hover {
+            background: rgba(234,179,8,0.16);
+            border-color: rgba(234,179,8,0.5);
+        }
+
+        /* ── BigFix Multi Modal ── */
+        [data-theme="light"] .srv-bigfix-multi-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.3) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress-bar-wrap {
+            background: rgba(0,0,0,0.08);
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress-text {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-results-table thead tr {
+            background: #e8e8f0;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-th {
+            background: #e8e8f0;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-td {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-tr:hover {
+            background: rgba(99,102,241,0.04);
+        }
+
+        /* ── BigFix Pill Group ── */
+        [data-theme="light"] #srvBigfixMainPill {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] #srvBigfixMainPill:hover {
+            background: rgba(99,102,241,0.15);
+            border-color: rgba(99,102,241,0.4);
+        }
+
+        [data-theme="light"] .srv-bigfix-active-filter-badge {
+            background: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bigfix-sub-pill {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-completed {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.25);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-need-restart {
+            background: rgba(249,115,22,0.08);
+            border-color: rgba(249,115,22,0.25);
+            color: #c2410c;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-pending {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.25);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-not-completed {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-not-reboot {
+            background: rgba(234,179,8,0.08);
+            border-color: rgba(234,179,8,0.25);
+            color: #a16207;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-notfound {
+            background: rgba(107,114,128,0.07);
+            border-color: rgba(107,114,128,0.2);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-bigfix-refresh-btn {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-bigfix-refresh-btn:hover {
+            color: #4338ca;
+            background: rgba(99,102,241,0.08);
+        }
+
+        /* ── API Pill Group ── */
+        [data-theme="light"] .srv-stat-api {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-api-sub-pill {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+
+        [data-theme="light"] .srv-api-refresh-btn {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-api-refresh-btn:hover {
+            color: #4338ca;
+            background: rgba(99,102,241,0.08);
+        }
+
+        /* ── Note Modal ── */
+        [data-theme="light"] .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-modal-header {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-modal-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-modal-close {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-modal-close:hover {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-modal-info-grid {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-info-label {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-info-value {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-form-label {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-form-label i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-form-textarea {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-form-textarea:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12);
+        }
+
+        [data-theme="light"] .srv-form-textarea::placeholder {
+            color: #aaa;
+        }
+
+        [data-theme="light"] .srv-modal-cancel-btn {
+            background: rgba(0,0,0,0.04);
+            border-color: rgba(0,0,0,0.15);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-modal-cancel-btn:hover {
+            background: rgba(0,0,0,0.08);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-modal-save-btn {
+            background: #4f46e5;
+            color: white;
+        }
+
+        [data-theme="light"] .srv-modal-save-btn:hover {
+            background: #4338ca;
+        }
+
+        /* ── System Info Modal ── */
+        [data-theme="light"] .srv-system-info-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-system-info-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] .srv-system-info-grid {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-system-info-label {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-system-info-value {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-system-info-not-found {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-system-info-not-found i {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .srv-system-name-link {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-system-name-link:hover {
+            color: #3730a3;
+        }
+
+        /* ── Permissions Modal ── */
+        [data-theme="light"] .srv-permissions-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-perm-section {
+            background: #ffffff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-perm-section-header {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-perm-user-list {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-perm-user-item {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-perm-user-item:hover {
+            background: rgba(0,0,0,0.03);
+        }
+
+        [data-theme="light"] .srv-perm-user-name {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-perm-remove-btn {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .srv-perm-remove-btn:hover {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.25);
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-perm-add-row {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-perm-legend {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-perm-legend-title {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-perm-legend-desc {
+            color: #6b7280;
+        }
+
+        /* ── Hidden Servers Modal ── */
+        [data-theme="light"] .srv-hidden-servers-btn:hover {
+            background: rgba(99,102,241,0.18);
+            border-color: rgba(99,102,241,0.5);
+        }
+
+        [data-theme="light"] .srv-hidden-badge {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-hidden-row {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-hidden-row:hover {
+            background: rgba(99,102,241,0.04);
+        }
+
+        [data-theme="light"] .srv-hidden-row-active {
+            background: rgba(99,102,241,0.07) !important;
+        }
+
+        [data-theme="light"] .srv-hidden-row-active td {
+            color: #4338ca;
+        }
+
+        /* ── Reset Health Modal ── */
+        [data-theme="light"] .srv-reset-health-btn {
+            background: rgba(244,63,94,0.07);
+            border-color: rgba(244,63,94,0.3);
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-reset-health-btn:hover {
+            background: rgba(244,63,94,0.14);
+            border-color: rgba(244,63,94,0.5);
+            color: #9f1239;
+        }
+
+        [data-theme="light"] .srv-reset-health-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-reset-health-warning {
+            background: rgba(244,63,94,0.06);
+            border: 1px solid rgba(244,63,94,0.2);
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-reset-health-warning i {
+            color: #e11d48;
+        }
+
+        [data-theme="light"] .srv-reset-health-warning-title {
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-reset-health-warning-title strong {
+            color: #e11d48;
+        }
+
+        [data-theme="light"] .srv-reset-health-warning-sub {
+            color: #f43f5e;
+            opacity: 0.9;
+        }
+
+        [data-theme="light"] .srv-reset-health-summary {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-reset-health-summary-title {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-reset-health-summary-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-reset-health-summary-row {
+            border-bottom: 1px dashed rgba(0,0,0,0.07);
+        }
+
+        [data-theme="light"] .srv-reset-health-count {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-reset-health-empty {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-reset-health-scope {
+            background: rgba(99,102,241,0.04);
+            border: 1px solid rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .srv-reset-health-scope-label {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-reset-scope-hint {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-wrap {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-label {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-label strong {
+            color: #e11d48;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-input {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-input:focus {
+            border-color: #e11d48;
+            box-shadow: 0 0 0 2px rgba(225,29,72,0.1);
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-input.srv-reset-input-valid {
+            border-color: #16a34a !important;
+            box-shadow: 0 0 0 2px rgba(22,163,74,0.12) !important;
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-btn {
+            background: rgba(244,63,94,0.1);
+            border-color: rgba(244,63,94,0.35);
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-reset-health-confirm-btn:not(:disabled):hover {
+            background: rgba(244,63,94,0.2);
+            border-color: rgba(244,63,94,0.55);
+            color: #9f1239;
+        }
+
+        /* ── Multi Delete Modal ── */
+        [data-theme="light"] .srv-multi-delete-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-multi-delete-header {
+            background: linear-gradient(
+                135deg,
+                rgba(239,68,68,0.06),
+                rgba(220,38,38,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(239,68,68,0.25) !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-count-badge {
+            background: rgba(239,68,68,0.1);
+            border-color: rgba(239,68,68,0.3);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning {
+            background: rgba(239,68,68,0.06);
+            border-bottom: 1px solid rgba(239,68,68,0.15);
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning i {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning-title {
+            color: #be123c;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning-title strong {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning-sub {
+            color: #ef4444;
+            opacity: 0.9;
+        }
+
+        [data-theme="light"] .srv-multi-delete-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-multi-delete-list-wrap {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-multi-delete-list-title {
+            background: #f0f0f8;
+            color: #555;
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-multi-delete-list-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item {
+            border-bottom: 1px dashed rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-multi-delete-item:hover {
+            background: rgba(239,68,68,0.03);
+        }
+
+        [data-theme="light"] .srv-multi-delete-item-name {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item-system {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-label {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-label strong {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input:focus {
+            border-color: #dc2626;
+            box-shadow: 0 0 0 2px rgba(220,38,38,0.1);
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input.srv-multi-delete-input-valid {
+            border-color: #16a34a !important;
+            box-shadow: 0 0 0 2px rgba(22,163,74,0.12) !important;
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-btn {
+            background: rgba(239,68,68,0.1);
+            border-color: rgba(239,68,68,0.35);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-btn:not(:disabled):hover {
+            background: rgba(239,68,68,0.2);
+            border-color: rgba(239,68,68,0.55);
+            box-shadow: 0 4px 12px rgba(220,38,38,0.15);
+        }
+
+        /* ── Bulk Auto-fill Modal ── */
+        [data-theme="light"] .srv-autofill-bulk-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.3);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-autofill-bulk-btn:hover {
+            background: rgba(99,102,241,0.18);
+            border-color: rgba(99,102,241,0.5);
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-bulk-confirm-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-bulk-confirm-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] .srv-bulk-confirm-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-bulk-summary-changes {
+            background: rgba(99,102,241,0.07);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bulk-summary-servers {
+            background: rgba(59,130,246,0.07);
+            border-color: rgba(59,130,246,0.2);
+            color: #1d4ed8;
+        }
+
+        [data-theme="light"] .srv-bulk-summary-found {
+            background: rgba(34,197,94,0.07);
+            border-color: rgba(34,197,94,0.2);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-bulk-summary-notfound {
+            background: rgba(245,158,11,0.07);
+            border-color: rgba(245,158,11,0.2);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-bulk-fields-summary {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-bulk-section-title {
+            color: #555;
+        }
+
+        [data-theme="light"] .srv-bulk-section-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bulk-field-row {
+            border-bottom: 1px dashed rgba(0,0,0,0.07);
+        }
+
+        [data-theme="light"] .srv-bulk-field-label {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-bulk-field-count {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bulk-warning {
+            background: rgba(245,158,11,0.06);
+            border: 1px solid rgba(245,158,11,0.2);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-bulk-samples {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-bulk-samples-table th {
+            background: #e8e8f0;
+            color: #555;
+            border-bottom: 1px solid #d0d0e8;
+        }
+
+        [data-theme="light"] .srv-bulk-sample-row {
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-bulk-sample-row:hover {
+            background: rgba(0,0,0,0.02);
+        }
+
+        [data-theme="light"] .srv-bulk-sample-td {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-bulk-old-val {
+            color: #dc2626;
+            background: rgba(239,68,68,0.06);
+        }
+
+        [data-theme="light"] .srv-bulk-new-val {
+            color: #15803d;
+            background: rgba(34,197,94,0.06);
+        }
+
+        [data-theme="light"] .srv-bulk-more-hint {
+            color: #9ca3af;
+        }
+
+        /* ── Import Excel Modal ── */
+        [data-theme="light"] .srv-import-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-import-stats-bar {
+            background: #f0f0f8;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-import-stat-total {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-import-stat-added {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.25);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-import-stat-changed {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.25);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-import-stat-same {
+            background: rgba(107,114,128,0.08);
+            border-color: rgba(107,114,128,0.2);
+            color: #4b5563;
+        }
+
+        [data-theme="light"] .srv-import-stat-removed {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-import-overwrite-section {
+            background: rgba(245,158,11,0.05);
+            border-bottom: 1px solid rgba(245,158,11,0.15);
+        }
+
+        [data-theme="light"] .srv-import-overwrite-text {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-import-overwrite-hint {
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-import-removed-warning {
+            background: rgba(245,158,11,0.05);
+            border-bottom: 1px solid rgba(245,158,11,0.15);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-import-copy-removed-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-import-copy-removed-btn:hover {
+            background: rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .srv-import-tabs {
+            background: #f0f0f8;
+            border-bottom: 2px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-import-tab {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-import-tab:hover {
+            color: #374151;
+            background: rgba(0,0,0,0.03);
+        }
+
+        [data-theme="light"] .srv-import-tab.active {
+            color: #4338ca;
+            border-bottom-color: #4338ca;
+            background: rgba(99,102,241,0.06);
+        }
+
+        [data-theme="light"] .srv-import-tab-added.active {
+            color: #15803d;
+            border-bottom-color: #16a34a;
+            background: rgba(34,197,94,0.05);
+        }
+
+        [data-theme="light"] .srv-import-tab-changed.active {
+            color: #b45309;
+            border-bottom-color: #d97706;
+            background: rgba(245,158,11,0.05);
+        }
+
+        [data-theme="light"] .srv-import-tab-same.active {
+            color: #4b5563;
+            border-bottom-color: #6b7280;
+            background: rgba(107,114,128,0.05);
+        }
+
+        [data-theme="light"] .srv-import-tab-removed.active {
+            color: #b91c1c;
+            border-bottom-color: #dc2626;
+            background: rgba(239,68,68,0.05);
+        }
+
+        [data-theme="light"] .srv-import-table-wrap {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-import-th {
+            background: #e8e8f0;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-import-td {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-import-td-name {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-import-row-added {
+            border-right: 3px solid #16a34a;
+        }
+
+        [data-theme="light"] .srv-import-row-changed {
+            border-right: 3px solid #d97706;
+        }
+
+        [data-theme="light"] .srv-import-row:hover {
+            background: rgba(0,0,0,0.02);
+        }
+
+        [data-theme="light"] .srv-import-row-removed {
+            border-right: 3px solid #dc2626;
+        }
+
+        [data-theme="light"] .srv-import-row-removed:hover {
+            background: rgba(239,68,68,0.03);
+        }
+
+        [data-theme="light"] .srv-import-row-delete-marked {
+            background: rgba(239,68,68,0.05) !important;
+        }
+
+        [data-theme="light"] .srv-import-row-delete-marked td {
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-import-row-new-deselected {
+            background: rgba(0,0,0,0.03) !important;
+        }
+
+        [data-theme="light"] .srv-import-row-new-deselected td {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-import-badge-new {
+            background: rgba(34,197,94,0.1);
+            color: #15803d;
+            border-color: rgba(34,197,94,0.25);
+        }
+
+        [data-theme="light"] .srv-import-badge-changed {
+            background: rgba(245,158,11,0.1);
+            color: #b45309;
+            border-color: rgba(245,158,11,0.25);
+        }
+
+        [data-theme="light"] .srv-import-badge-same {
+            background: rgba(107,114,128,0.08);
+            color: #4b5563;
+            border-color: rgba(107,114,128,0.2);
+        }
+
+        [data-theme="light"] .srv-import-badge-removed {
+            background: rgba(239,68,68,0.08);
+            color: #b91c1c;
+            border-color: rgba(239,68,68,0.25);
+        }
+
+        [data-theme="light"] .srv-import-expand-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-import-expand-btn:hover {
+            background: rgba(99,102,241,0.18);
+        }
+
+        [data-theme="light"] .srv-import-changes-detail-row {
+            background: rgba(245,158,11,0.03);
+        }
+
+        [data-theme="light"] .srv-import-changes-detail {
+            border-bottom: 1px solid rgba(245,158,11,0.1);
+        }
+
+        [data-theme="light"] .srv-import-change-row {
+            border-bottom: 1px dashed rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-import-change-row:hover {
+            background: rgba(0,0,0,0.02);
+        }
+
+        [data-theme="light"] .srv-import-field-label {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-import-old-val {
+            color: #b91c1c;
+            background: rgba(239,68,68,0.07);
+        }
+
+        [data-theme="light"] .srv-import-new-val {
+            color: #15803d;
+            background: rgba(34,197,94,0.07);
+        }
+
+        [data-theme="light"] .srv-import-new-val-disabled {
+            opacity: 0.4 !important;
+            color: #6b7280 !important;
+            background: rgba(107,114,128,0.06) !important;
+        }
+
+        [data-theme="light"] .srv-import-arrow {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-import-empty-row {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-import-delete-btn {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-import-delete-btn:hover {
+            background: rgba(239,68,68,0.15);
+            border-color: rgba(239,68,68,0.45);
+            color: #991b1b;
+        }
+
+        [data-theme="light"] .srv-import-delete-btn.marked-for-delete {
+            background: rgba(239,68,68,0.15);
+            border-color: #dc2626;
+            color: #991b1b;
+        }
+
+        [data-theme="light"] .srv-import-footer {
+            background: #f0f0f8;
+            border-top: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-import-footer-info {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-import-cancel-btn {
+            background: rgba(0,0,0,0.04);
+            border-color: rgba(0,0,0,0.15);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-import-cancel-btn:hover {
+            background: rgba(0,0,0,0.08);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-import-export-changes-btn {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.3);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-import-export-changes-btn:hover:not(:disabled) {
+            background: rgba(34,197,94,0.16);
+            border-color: rgba(34,197,94,0.5);
+            box-shadow: 0 4px 12px rgba(34,197,94,0.12);
+        }
+
+        [data-theme="light"] .srv-import-server-change-actions {
+            border-bottom: 1px dashed rgba(0,0,0,0.08);
+        }
+
+        [data-theme="light"] .srv-import-select-all-fields-btn {
+            background: rgba(34,197,94,0.07);
+            border-color: rgba(34,197,94,0.22);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-import-select-all-fields-btn:hover {
+            background: rgba(34,197,94,0.15);
+        }
+
+        [data-theme="light"] .srv-import-deselect-all-fields-btn {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.2);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-import-deselect-all-fields-btn:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        [data-theme="light"] .srv-import-selected-fields-count {
+            color: #15803d;
+        }
+
+        /* ── Gaps Modal ── */
+        [data-theme="light"] .sc-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .sc-modal-header {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .sc-modal-title {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .sc-modal-close {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .sc-modal-close:hover {
+            color: #374151;
+        }
+
+        [data-theme="light"] .sc-gaps-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .sc-gaps-loading,
+        [data-theme="light"] .sc-gaps-empty {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .sc-gaps-error {
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .sc-gaps-summary-bar {
+            background: #f0f0f8;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .sc-gaps-total-badge {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.25);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .sc-gaps-summary-pill {
+            background: rgba(255,255,255,0.8);
+            border: 1px solid rgba(0,0,0,0.1);
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .sc-gaps-summary-pill:hover {
+            box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+        }
+
+        [data-theme="light"] .sc-gaps-clear-filter-btn {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .sc-gaps-clear-filter-btn:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        [data-theme="light"] .sc-gaps-meta {
+            background: rgba(0,0,0,0.02);
+            border-bottom: 1px solid rgba(0,0,0,0.06);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .sc-gaps-meta strong {
+            color: #374151;
+        }
+
+        [data-theme="light"] .sc-gaps-search-wrap {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .sc-gaps-search-wrap i {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .sc-gaps-search-input {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .sc-gaps-search-input:focus {
+            border-color: #6366f1;
+            outline: none;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12);
+        }
+
+        [data-theme="light"] .sc-gaps-table-wrap {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .sc-gaps-th {
+            background: #e8e8f0;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .sc-gaps-tr {
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .sc-gaps-tr:hover {
+            background: rgba(245,158,11,0.03);
+        }
+
+        [data-theme="light"] .sc-gaps-td {
+            color: #374151;
+        }
+
+        [data-theme="light"] .sc-gaps-catalog-num {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .sc-gaps-name-catalog {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .sc-gaps-name-server {
+            color: #b45309;
+        }
+
+        [data-theme="light"] .sc-gaps-server-count {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .sc-gaps-empty-val {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .sc-gaps-type-badge {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+
+        [data-theme="light"] .sc-gaps-quick-fix-catalog-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .sc-gaps-quick-fix-catalog-btn:hover:not(:disabled) {
+            background: rgba(99,102,241,0.18);
+            border-color: rgba(99,102,241,0.5);
+            box-shadow: 0 3px 10px rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .sc-gaps-quick-fix-server-btn {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.25);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .sc-gaps-quick-fix-server-btn:hover:not(:disabled) {
+            background: rgba(245,158,11,0.18);
+            border-color: rgba(245,158,11,0.5);
+            box-shadow: 0 3px 10px rgba(245,158,11,0.15);
+        }
+
+        [data-theme="light"] .sc-gaps-footer {
+            background: #f0f0f8;
+            border-top: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .sc-gaps-export-btn {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.3);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .sc-gaps-export-btn:hover {
+            background: rgba(34,197,94,0.16);
+            border-color: rgba(34,197,94,0.5);
+        }
+
+        [data-theme="light"] .sc-gaps-refresh-btn {
+            background: rgba(0,0,0,0.04);
+            border-color: rgba(0,0,0,0.12);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .sc-gaps-refresh-btn:hover {
+            background: rgba(0,0,0,0.08);
+            color: #374151;
+        }
+
+        /* ── Auto-Hide Confirm Modal ── */
+        [data-theme="light"] #srvAutoHideModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        /* ── Rename Modal ── */
+        [data-theme="light"] #srvRenameModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(245,158,11,0.06),
+                rgba(217,119,6,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(245,158,11,0.25) !important;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvRenameInput {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvRenameInput:focus {
+            border-color: #d97706;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.12);
+        }
+
+        [data-theme="light"] #srvRenameInput::placeholder {
+            color: #aaa;
+        }
+
+        [data-theme="light"] #srvRenameError {
+            color: #dc2626;
+        }
+
+        /* ── Column Manager Modal ── */
+        [data-theme="light"] #srvUserColModal .srv-modal,
+        [data-theme="light"] #srvAdminColModal .srv-modal,
+        [data-theme="light"] #srvColChoiceModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvUserColModal .srv-modal-header,
+        [data-theme="light"] #srvAdminColModal .srv-modal-header,
+        [data-theme="light"] #srvColChoiceModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                #1e3a5f,
+                #2a4a7f
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.4) !important;
+        }
+
+        [data-theme="light"] #srvUserColList,
+        [data-theme="light"] #srvAdminColBody {
+            background: #f8f8ff;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item {
+            background: #ffffff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item:hover {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.2);
+        }
+
+        [data-theme="light"] .srv-col-mgr-item-fixed {
+            background: rgba(99,102,241,0.03) !important;
+            border-color: rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] .srv-col-mgr-grip {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item:hover .srv-col-mgr-grip {
+            color: #6366f1;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item label {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-col-mgr-item:hover label {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvUserColSelectAll {
+            background: rgba(34,197,94,0.07);
+            border-color: rgba(34,197,94,0.25);
+            color: #15803d;
+        }
+
+        [data-theme="light"] #srvUserColSelectAll:hover {
+            background: rgba(34,197,94,0.15);
+        }
+
+        [data-theme="light"] #srvUserColDeselectAll {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.2);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] #srvUserColDeselectAll:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        [data-theme="light"] #srvUserColCount {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] #srvUserColReset {
+            background: rgba(107,114,128,0.08);
+            border-color: rgba(107,114,128,0.25);
+            color: #4b5563;
+        }
+
+        [data-theme="light"] #srvUserColReset:hover {
+            background: rgba(107,114,128,0.15);
+        }
+
+        [data-theme="light"] #srvNewColKey,
+        [data-theme="light"] #srvNewColLabel {
+            background: #ffffff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvNewColKey:focus,
+        [data-theme="light"] #srvNewColLabel:focus {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] #srvNewColAdd {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.3);
+            color: #15803d;
+        }
+
+        [data-theme="light"] #srvNewColAdd:hover {
+            background: rgba(34,197,94,0.16);
+        }
+
+        [data-theme="light"] #srvAdminColCount {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] #srvAdminColSave {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        [data-theme="light"] #srvAdminColSave:hover {
+            background: linear-gradient(135deg, #4338ca, #6d28d9);
+        }
+
+        /* ── Col Choice Modal ── */
+        [data-theme="light"] #srvColChoicePersonal {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal:hover {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.2);
+        }
+
+        [data-theme="light"] #srvColChoicePersonal > div:first-of-type {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        #srvColChoicePersonal > div:nth-of-type(2) > div:first-child {
+            color: #e0e0e0;
+        }
+
+        #srvColChoicePersonal > div:nth-of-type(2) > div:last-child {
+            color: #e0e0e0;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal > div:nth-of-type(2) > div:first-child {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal > div:nth-of-type(2) > div:last-child {
+            color: #6b7280;
+        }
+        
+        [data-theme="light"] #srvColChoiceGlobal {
+            background: rgba(239,68,68,0.04);
+            border: 1px solid rgba(239,68,68,0.15);
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal:hover {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.3);
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal > div:first-of-type {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.2);
+            color: #b91c1c;
+        }
+        
+        #srvColChoiceGlobal > div:nth-of-type(2) > div:first-child {
+            color: #e0e0e0;
+        }
+
+        #srvColChoiceGlobal > div:nth-of-type(2) > div:last-child {
+            color: #666;
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal > div:nth-of-type(2) > div:first-child {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal > div:nth-of-type(2) > div:last-child {
+            color: #6b7280;
+        }
+
+        /* ── Admin Col Rows ── */
+        [data-theme="light"] #srvAdminColBody .srv-col-mgr-item {
+            background: #ffffff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] #srvAdminColBody .srv-col-mgr-item:hover {
+            background: rgba(99,102,241,0.04);
+            border-color: rgba(99,102,241,0.18);
+        }
+
+        [data-theme="light"] .srv-admin-col-label {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-admin-col-label:focus {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] .srv-col-order-btn {
+            background: rgba(99,102,241,0.07) !important;
+            border-color: rgba(99,102,241,0.18) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-col-order-btn:hover {
+            background: rgba(99,102,241,0.15) !important;
+        }
+
+        /* ── Missing Servers Modal ── */
+        [data-theme="light"] #srvMissingModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvMissingModal .srv-modal-header {
+            background: #f5f5ff;
+            border-bottom: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-missing-row {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-missing-row:hover {
+            background: rgba(245,158,11,0.03);
+        }
+
+        [data-theme="light"] .srv-missing-td {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-missing-td-name {
+            color: #1a1a2e;
+            font-weight: 600;
+        }
+
+        /* ── Exclude Preview Modal ── */
+        [data-theme="light"] #srvExcludeModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvExcludeModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.06),
+                rgba(124,58,237,0.03)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] .srv-exclude-row {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] .srv-exclude-row-change {
+            border-right: 3px solid #d97706;
+        }
+
+        [data-theme="light"] .srv-exclude-row-notfound {
+            opacity: 0.6;
+        }
+
+        [data-theme="light"] .srv-exclude-row-already {
+            opacity: 0.5;
+        }
+
+        /* ── PING Cells - Light Mode ── */
+        [data-theme="light"] .srv-ping-btn {
+            background: rgba(99,102,241,0.07);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-ping-btn:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.4);
+            color: #3730a3;
+        }
+
+        [data-theme="light"] .srv-ping-retry {
+            background: rgba(0,0,0,0.04) !important;
+            border-color: rgba(0,0,0,0.12) !important;
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-ping-retry:hover {
+            background: rgba(99,102,241,0.08) !important;
+            border-color: rgba(99,102,241,0.3) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-ping-loading {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-ping-dns {
+            color: #4b5563;
+        }
+
+        [data-theme="light"] .srv-ping-resolved-ip {
+            color: #1d4ed8;
+        }
+
+        [data-theme="light"] .srv-ping-resolved-name {
+            color: #7c3aed;
+        }
+
+        [data-theme="light"] .srv-ping-mismatch {
+            color: #d97706;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-wrap {
+            background: rgba(245,158,11,0.06);
+            border-color: rgba(245,158,11,0.2);
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-label {
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-match {
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-match i {
+            color: #16a34a;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-mismatch {
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-mismatch i {
+            color: #dc2626;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-unknown {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-ping-via-ip-name-diff {
+            border-color: rgba(220,38,38,0.3) !important;
+            background: rgba(220,38,38,0.05) !important;
+        }
+
+        /* ── Anomalous Shutdown - Light Mode ── */
+        [data-theme="light"] .srv-tr-anomalous-shutdown {
+            border-right: 3px solid #d97706 !important;
+            background: rgba(245,158,11,0.04) !important;
+        }
+
+        [data-theme="light"] .srv-tr-anomalous-shutdown:hover {
+            background: rgba(245,158,11,0.09) !important;
+        }
+
+        [data-theme="light"] .srv-anomalous-warning {
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-stat-anomalous {
+            background: rgba(245,158,11,0.08);
+            border-color: rgba(245,158,11,0.3);
+            color: #b45309;
+        }
+
+        /* ── Admin Badge Inline - Light Mode ── */
+        [data-theme="light"] .srv-admin-badge-inline {
+            background: rgba(245,158,11,0.1);
+            border-color: rgba(245,158,11,0.3);
+            color: #b45309;
+        }
+
+        /* ── Edit Note Button - Light Mode ── */
+        [data-theme="light"] .srv-edit-note-btn {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .srv-edit-note-btn:hover {
+            background: rgba(99,102,241,0.1);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-row-edit-btn {
+            color: #d1d5db;
+        }
+
+        [data-theme="light"] .srv-row-edit-btn:hover {
+            background: rgba(245,158,11,0.1);
+            color: #b45309;
+        }
+
+        /* ── Mapping Notes Display - Light Mode ── */
+        [data-theme="light"] .srv-mapping-notes-display {
+            background: #f5f5f5;
+            border: 1px solid #ddd;
+            color: #555;
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 0.82rem;
+            line-height: 1.5;
+        }
+
+        /* ── Readonly Badge - Light Mode ── */
+        [data-theme="light"] .srv-readonly-badge {
+            background: rgba(107,114,128,0.08);
+            border-color: rgba(107,114,128,0.2);
+            color: #6b7280;
+        }
+
+        /* ── Stats Bar Multi Inline - Light Mode ── */
+        [data-theme="light"] .srv-multi-inline {
+            border-right: 1px solid rgba(99,102,241,0.2);
+        }
+
+        [data-theme="light"] #srvMultiClearInline {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] #srvMultiClearInline:hover {
+            color: #374151;
+        }
+
+        [data-theme="light"] #srvMultiEditInline {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.3);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] #srvMultiDeleteInline {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] #srvMultiBigFixInline {
+            background: rgba(234,179,8,0.07);
+            border-color: rgba(234,179,8,0.25);
+            color: #a16207;
+        }
+
+        /* ── Th Filter Active - Light Mode ── */
+        [data-theme="light"] .srv-th-filtered {
+            color: #4338ca !important;
+            background: rgba(99,102,241,0.05) !important;
+        }
+
+        [data-theme="light"] .srv-th-filter-btn {
+            color: #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-th:hover .srv-th-filter-btn {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-th-filter-btn.srv-th-filter-active {
+            color: #4338ca !important;
+            background: rgba(99,102,241,0.08);
+        }
+
+        [data-theme="light"] .srv-th-filter-dot {
+            background: #4338ca;
+            box-shadow: 0 0 4px rgba(67,56,202,0.6);
+        }
+
+        [data-theme="light"] .srv-th-sort-icon {
+            color: #4338ca;
+        }
+
+        /* ── Hidden Servers Modal - Full Light Mode ── */
+        [data-theme="light"] #srvHiddenModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvHiddenModal table thead tr {
+            background: #e8e8f0;
+            position: sticky;
+            top: 0;
+            z-index: 5;
+        }
+
+        [data-theme="light"] #srvHiddenModal table th {
+            background: #e8e8f0;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvHiddenModal #srvHiddenSearch {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvHiddenModal #srvHiddenSearch:focus {
+            border-color: #6366f1;
+            outline: none;
+        }
+
+        [data-theme="light"] #srvHiddenSelectAll,
+        [data-theme="light"] #srvHiddenClearAll {
+            color: #374151;
+            border-color: rgba(0,0,0,0.15);
+            background: rgba(0,0,0,0.04);
+        }
+
+        [data-theme="light"] #srvHiddenSelectAll:hover {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.3);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] #srvHiddenClearAll:hover {
+            background: rgba(107,114,128,0.1);
+            color: #374151;
+        }
+
+        [data-theme="light"] #srvHiddenSave {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        /* ── Permissions Modal - Full Light Mode ── */
+        [data-theme="light"] #srvPermModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.08),
+                rgba(124,58,237,0.05)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.3) !important;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvPermSave {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        [data-theme="light"] .srv-perm-legend {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        /* ── Toast - Light Mode ── */
+        [data-theme="light"] .srv-toast-success {
+            background: #dcfce7;
+            border: 1px solid #86efac;
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-toast-error {
+            background: #fee2e2;
+            border: 1px solid #fca5a5;
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-toast-info {
+            background: #dbeafe;
+            border: 1px solid #93c5fd;
+            color: #1d4ed8;
+        }
+
+        /* ── Loading / Error - Light Mode ── */
+        [data-theme="light"] .srv-loading {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-error {
+            background: rgba(239,68,68,0.08);
+            border-color: rgba(239,68,68,0.3);
+            color: #b91c1c;
+        }
+
+        /* ── Empty State - Light Mode ── */
+        [data-theme="light"] .srv-empty {
+            color: #c8c8d8;
+        }
+
+        [data-theme="light"] .srv-empty i {
+            color: #d1d5db;
+        }
+
+        /* ── Stats View - Light Mode ── */
+        [data-theme="light"] .srv-kpi-card {
+            background: #ffffff;
+            border: 1px solid #e0e0f0;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-kpi-label {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-chart-card {
+            background: #ffffff;
+            border: 1px solid #e0e0f0;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-chart-title {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-chart-title i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-bar-label {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-bar-track {
+            background: rgba(0,0,0,0.07);
+        }
+
+        [data-theme="light"] .srv-bar-count {
+            color: #9ca3af;
+        }
+
+        /* ── Cards - Light Mode ── */
+        [data-theme="light"] .srv-card {
+            background: linear-gradient(145deg, #ffffff, #f8f8ff);
+            border: 1px solid #e0e0f0;
+            box-shadow: 0 2px 8px rgba(99,102,241,0.07),
+                        0 1px 3px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-card:hover {
+            box-shadow: 0 8px 24px rgba(99,102,241,0.12),
+                        0 4px 12px rgba(0,0,0,0.07);
+            border-color: rgba(99,102,241,0.35);
+        }
+
+        [data-theme="light"] .srv-card-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.03)
+            );
+            border-bottom: 1px solid rgba(99,102,241,0.1);
+        }
+
+        [data-theme="light"] .srv-card-icon {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.12),
+                rgba(124,58,237,0.08)
+            );
+            color: #4338ca;
+            box-shadow: 0 2px 6px rgba(99,102,241,0.12);
+        }
+
+        [data-theme="light"] .srv-card-name {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-card-system {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-card-row {
+            color: #374151;
+            border-bottom: 1px solid rgba(0,0,0,0.04);
+        }
+
+        [data-theme="light"] .srv-card-row:hover {
+            background: rgba(99,102,241,0.04);
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-card-row i {
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-card-footer {
+            background: rgba(99,102,241,0.03);
+            border-top: 1px solid rgba(99,102,241,0.08);
+        }
+
+        [data-theme="light"] .srv-card-notes {
+            color: #9ca3af;
+            border-top: 1px dashed rgba(99,102,241,0.1);
+            background: rgba(0,0,0,0.01);
+        }
+
+        [data-theme="light"] .srv-card-notes i {
+            color: #4338ca;
+        }
+        [data-theme="light"] .srv-search-wrap {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-search-icon {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-search-input {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-search-input:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12),
+                        0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-search-input::placeholder {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-clear-btn {
+            color: #c8c8d8;
+        }
+
+        [data-theme="light"] .srv-clear-btn:hover {
+            color: #6b7280;
+        }
+
+        /* ── Header Buttons - Light Mode ── */
+        [data-theme="light"] .srv-view-btn {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #6b7280;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-view-btn:hover {
+            background: #f0f0f8;
+            border-color: rgba(99,102,241,0.3);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-view-btn.active {
+            background: rgba(99,102,241,0.1);
+            border-color: rgba(99,102,241,0.4);
+            color: #4338ca;
+            box-shadow: 0 1px 4px rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .srv-refresh-btn {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #6b7280;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-refresh-btn:hover {
+            background: #f0f0f8;
+            border-color: rgba(99,102,241,0.3);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-export-btn {
+            background: rgba(34,197,94,0.08);
+            border: 1px solid rgba(34,197,94,0.3);
+            color: #15803d;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-export-btn:hover {
+            background: rgba(34,197,94,0.16);
+            border-color: rgba(34,197,94,0.5);
+        }
+
+        [data-theme="light"] .srv-import-btn {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.3);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-import-btn:hover {
+            background: rgba(99,102,241,0.16);
+        }
+
+        [data-theme="light"] .srv-add-server-btn {
+            background: rgba(34,197,94,0.1);
+            border: 1px solid rgba(34,197,94,0.35);
+            color: #15803d;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-add-server-btn:hover {
+            background: rgba(34,197,94,0.2);
+            border-color: rgba(34,197,94,0.55);
+            box-shadow: 0 4px 12px rgba(34,197,94,0.15);
+        }
+
+        [data-theme="light"] .srv-autofill-bulk-btn {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.3);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-autofill-bulk-btn:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.5);
+        }
+
+        [data-theme="light"] .srv-reset-health-btn {
+            background: rgba(244,63,94,0.07);
+            border: 1px solid rgba(244,63,94,0.28);
+            color: #be123c;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-reset-health-btn:hover {
+            background: rgba(244,63,94,0.14);
+            border-color: rgba(244,63,94,0.45);
+        }
+
+        [data-theme="light"] .srv-hidden-servers-btn {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.28);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-hidden-servers-btn:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.45);
+        }
+
+        [data-theme="light"] .srv-permissions-btn {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.28);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-permissions-btn:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.45);
+        }
+
+        [data-theme="light"] .srv-col-manager-btn {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.28);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-col-manager-btn:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.45);
+        }
+
+        [data-theme="light"] #srvBulkGapsBtn {
+            background: rgba(245,158,11,0.08);
+            border: 1px solid rgba(245,158,11,0.3);
+            color: #b45309;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] #srvBulkGapsBtn:hover {
+            background: rgba(245,158,11,0.16);
+            border-color: rgba(245,158,11,0.5);
+        }
+
+        /* ── Page Size Select - Light Mode ── */
+        [data-theme="light"] #srvPageSize {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #374151;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] #srvPageSize:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12);
+        }
+
+        /* ── Counter - Light Mode ── */
+        [data-theme="light"] .srv-counter {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #6b7280;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-last-update {
+            color: #9ca3af;
+        }
+
+        /* ── Filters Toggle Button - Light Mode ── */
+        [data-theme="light"] .srv-filters-toggle-btn {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #6b7280;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-filters-toggle-btn:hover {
+            background: #f0f0f8;
+            border-color: rgba(99,102,241,0.3);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-filters-toggle-btn.srv-filters-active {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.4);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-filters-badge {
+            background: #4338ca;
+            color: white;
+        }
+
+        /* ── Stats Bar - Light Mode (Full) ── */
+        [data-theme="light"] .srv-stats-bar {
+            background: #eeeef8;
+            border-bottom: 2px solid #d8d8f0;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-stat-pill {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #374151;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-stat-pill-clickable:hover {
+            box-shadow: 0 3px 10px rgba(0,0,0,0.1);
+            filter: brightness(0.97);
+        }
+
+        [data-theme="light"] .srv-stat-prod {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.28);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-stat-virtual {
+            background: rgba(59,130,246,0.07);
+            border-color: rgba(59,130,246,0.28);
+            color: #1d4ed8;
+        }
+
+        [data-theme="light"] .srv-stat-active {
+            background: rgba(34,197,94,0.07);
+            border-color: rgba(34,197,94,0.28);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-stat-healthy {
+            background: rgba(16,185,129,0.07);
+            border-color: rgba(16,185,129,0.28);
+            color: #065f46;
+        }
+
+        [data-theme="light"] .srv-stat-bad {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.35);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] .srv-stat-anomalous {
+            background: rgba(245,158,11,0.07);
+            border-color: rgba(245,158,11,0.28);
+            color: #b45309;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix {
+            background: rgba(99,102,241,0.07);
+            border-color: rgba(99,102,241,0.28);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-ok {
+            background: rgba(34,197,94,0.07);
+            border-color: rgba(34,197,94,0.28);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-issues {
+            background: rgba(249,115,22,0.07);
+            border-color: rgba(249,115,22,0.28);
+            color: #c2410c;
+        }
+
+        [data-theme="light"] .srv-stat-api {
+            background: rgba(99,102,241,0.07);
+            border-color: rgba(99,102,241,0.28);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-stat-pill-active {
+            font-weight: 700;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.2),
+                        0 2px 6px rgba(0,0,0,0.08) !important;
+        }
+
+        [data-theme="light"] .srv-stat-pill-clear {
+            opacity: 0.6;
+        }
+
+        [data-theme="light"] .srv-stat-pill-clear:hover {
+            background: rgba(220,38,38,0.12);
+            color: #dc2626 !important;
+            opacity: 1;
+        }
+
+        /* ── Header - Light Mode ── */
+        [data-theme="light"] .srv-header {
+            background: #f8f8ff;
+            border-bottom: 2px solid #d8d8f0;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+        }
+
+        /* ── Pagination - Light Mode ── */
+        [data-theme="light"] .srv-pagination {
+            background: #eeeef8;
+            border-top: 1px solid #d8d8f0;
+            box-shadow: 0 -1px 6px rgba(0,0,0,0.04);
+        }
+
+        [data-theme="light"] .srv-pag-btn {
+            background: #ffffff;
+            border: 1px solid #d0d0e8;
+            color: #6b7280;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }
+
+        [data-theme="light"] .srv-pag-btn:hover:not(.disabled):not(.active) {
+            background: #f0f0f8;
+            border-color: rgba(99,102,241,0.3);
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-pag-btn.active {
+            background: rgba(99,102,241,0.12);
+            border-color: rgba(99,102,241,0.4);
+            color: #4338ca;
+            box-shadow: 0 1px 4px rgba(99,102,241,0.15);
+        }
+
+        [data-theme="light"] .srv-pag-dots {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-pag-info {
+            color: #9ca3af;
+        }
+
+        /* ── Table Header - Light Mode ── */
+        [data-theme="light"] .srv-table {
+            background: transparent;
+        }
+
+        [data-theme="light"] .srv-th {
+            background: #e8e8f4 !important;
+            color: #4b5563;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] .srv-th:hover {
+            color: #1a1a2e;
+            background: #dcdcf0 !important;
+        }
+
+        [data-theme="light"] .srv-th.sorted {
+            color: #4338ca;
+            background: #dde0f4 !important;
+        }
+
+        [data-theme="light"] .srv-th-filtered {
+            color: #4338ca !important;
+            background: rgba(99,102,241,0.08) !important;
+        }
+
+        [data-theme="light"] .srv-sort-icon-dim {
+            opacity: 0.3;
+        }
+
+        /* ── Table Rows - Light Mode ── */
+        [data-theme="light"] .srv-tr {
+            border-bottom: 1px solid #eeeef8;
+        }
+
+        [data-theme="light"] .srv-tr:nth-child(odd) {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-tr:nth-child(even) {
+            background: #f5f5ff;
+        }
+
+        [data-theme="light"] .srv-tr:hover {
+            background: rgba(99,102,241,0.06) !important;
+        }
+
+        [data-theme="light"] .srv-tr-selected {
+            background: rgba(99,102,241,0.1) !important;
+            border-right: 3px solid #6366f1 !important;
+        }
+
+        [data-theme="light"] .srv-tr-selected:hover {
+            background: rgba(99,102,241,0.15) !important;
+        }
+
+        [data-theme="light"] .srv-tr-editing {
+            background: rgba(245,158,11,0.05) !important;
+            border-right: 3px solid rgba(245,158,11,0.5) !important;
+            outline: 1px solid rgba(245,158,11,0.15);
+        }
+
+        /* ── Table Cells - Light Mode ── */
+        [data-theme="light"] .srv-td {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-td-name {
+            color: #1a1a2e;
+            font-weight: 600;
+            background: inherit !important;
+        }
+
+        [data-theme="light"] .srv-td-ip {
+            color: #6b7280;
+            font-family: monospace;
+        }
+
+        [data-theme="light"] .srv-td-os {
+            color: #4b5563;
+        }
+
+        [data-theme="light"] .srv-td-catalog {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-td-truncate {
+            color: #374151;
+        }
+
+        [data-theme="light"] .srv-td-truncate:hover {
+            color: #1a1a2e;
+            background: rgba(99,102,241,0.04);
+        }
+
+        [data-theme="light"] .srv-notes-text {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-server-name {
+            color: #1a1a2e;
+        }
+
+        /* ── Scroll Wrapper - Light Mode ── */
+        [data-theme="light"] .srv-scroll-wrapper {
+            background: #f0f0f8;
+        }
+
+        [data-theme="light"] .srv-scroll-wrapper::-webkit-scrollbar-track {
+            background: #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-scroll-wrapper::-webkit-scrollbar-thumb {
+            background: #c0c0d8;
+            border-radius: 4px;
+        }
+
+        [data-theme="light"] .srv-scroll-wrapper::-webkit-scrollbar-thumb:hover {
+            background: #a0a0c8;
+        }
+
+        /* ── Root - Light Mode ── */
+        [data-theme="light"] .srv-root {
+            background: #f0f0f8;
+            color: #1a1a2e;
+        }
+
+        /* ── Badges - Additional Light Mode ── */
+        [data-theme="light"] .srv-badge-healthy {
+            background: rgba(16,185,129,0.1);
+            color: #065f46;
+            border: 1px solid rgba(16,185,129,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-unhealthy {
+            background: rgba(239,68,68,0.1);
+            color: #991b1b;
+            border: 1px solid rgba(239,68,68,0.35);
+            font-weight: 700;
+        }
+
+        [data-theme="light"] .srv-badge-active {
+            background: rgba(34,197,94,0.1);
+            color: #15803d;
+            border: 1px solid rgba(34,197,94,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-inactive {
+            background: rgba(239,68,68,0.08);
+            color: #991b1b;
+            border: 1px solid rgba(239,68,68,0.25);
+        }
+
+        [data-theme="light"] .srv-badge-neutral {
+            background: rgba(107,114,128,0.08);
+            color: #4b5563;
+            border: 1px solid rgba(107,114,128,0.22);
+        }
+
+        [data-theme="light"] .srv-badge-yes {
+            background: rgba(34,197,94,0.1);
+            color: #15803d;
+            border: 1px solid rgba(34,197,94,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-no {
+            background: rgba(239,68,68,0.08);
+            color: #991b1b;
+            border: 1px solid rgba(239,68,68,0.25);
+        }
+
+        [data-theme="light"] .srv-badge-prod {
+            background: rgba(239,68,68,0.1);
+            color: #991b1b;
+            border: 1px solid rgba(239,68,68,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-nonprod {
+            background: rgba(245,158,11,0.1);
+            color: #92400e;
+            border: 1px solid rgba(245,158,11,0.3);
+        }
+
+        [data-theme="light"] .srv-badge-virtual {
+            background: rgba(59,130,246,0.1);
+            color: #1d4ed8;
+            border: 1px solid rgba(59,130,246,0.3);
+            font-weight: 700;
+        }
+
+        [data-theme="light"] .srv-badge-physical {
+            background: rgba(107,114,128,0.1);
+            color: #374151;
+            border: 1px solid rgba(107,114,128,0.3);
+            font-weight: 700;
+        }
+
+        /* ── Site Badge - Light Mode ── */
+        [data-theme="light"] td .srv-td-center span[style*="background"] {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+
+        /* ── Inline Select - Light Mode (Additional) ── */
+        [data-theme="light"] .srv-inline-select-wrap:hover .srv-inline-chevron {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-inline-select-display:hover {
+            background: rgba(0,0,0,0.04);
+            border-radius: 5px;
+        }
+
+        /* ── Admin Badge (Header) - Light Mode ── */
+        [data-theme="light"] #srvAdminBadge {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+
+        /* ── BigFix Header - Light Mode ── */
+        [data-theme="light"] .srv-bigfix-header-ok {
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-bigfix-count {
+            background: rgba(34,197,94,0.12);
+            color: #15803d;
+        }
+
+        [data-theme="light"] .srv-bigfix-report {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-bigfix-notfound {
+            color: #c8c8d8;
+        }
+
+        [data-theme="light"] .srv-bigfix-pending {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-bigfix-error {
+            color: #b91c1c;
+        }
+
+        /* ── Auto Hide Modal - Light Mode ── */
+        [data-theme="light"] #srvAutoHideModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        /* ── Bulk Preview Modal Table - Light Mode ── */
+        [data-theme="light"] #srvBulkChangesBody tr {
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] #srvBulkChangesBody tr:hover {
+            background: rgba(0,0,0,0.02);
+        }
+
+        [data-theme="light"] #srvBulkChangesBody td {
+            color: #374151;
+        }
+
+        /* ── Admin Col Rows - additional light ── */
+        [data-theme="light"] #srvAdminColBody {
+            background: #f8f8ff;
+        }
+
+        [data-theme="light"] .srv-admin-col-default-cb,
+        [data-theme="light"] .srv-admin-col-always-cb {
+            cursor: pointer;
+        }
+
+        /* ── Patch Exclude Button - Light Mode ── */
+        [data-theme="light"] .srv-patch-exclude-btn {
+            background: rgba(245,158,11,0.08);
+            border: 1px solid rgba(245,158,11,0.3);
+            color: #b45309;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-patch-exclude-btn:hover {
+            background: rgba(245,158,11,0.16);
+            border-color: rgba(245,158,11,0.5);
+        }
+
+        /* ── Find Missing Button - Light Mode ── */
+        [data-theme="light"] .srv-find-missing-btn {
+            background: rgba(245,158,11,0.08);
+            border: 1px solid rgba(245,158,11,0.3);
+            color: #b45309;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-find-missing-btn:hover {
+            background: rgba(245,158,11,0.16);
+            border-color: rgba(245,158,11,0.5);
+        }
+
+        /* ── BigFix Multi Modal Summary ── */
+        [data-theme="light"] #srvBFSummary {
+            background: transparent;
+        }
+
+        /* ── Tooltip Overrides - Light Mode ── */
+        [data-theme="light"] .srv-import-old-val[title]:hover::after,
+        [data-theme="light"] .srv-import-new-val[title]:hover::after {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            color: #374151;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .srv-import-old-val[title]:hover::before,
+        [data-theme="light"] .srv-import-new-val[title]:hover::before {
+            border-top-color: #c8c8e0;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Scrollbars Global
+        ══════════════════════════════════════════ */
+        [data-theme="light"] ::-webkit-scrollbar-track {
+            background: #f0f0f8;
+        }
+
+        [data-theme="light"] ::-webkit-scrollbar-thumb {
+            background: #c0c0d8;
+            border-radius: 4px;
+        }
+
+        [data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+            background: #a0a0c8;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Modal Overlay Backdrop
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-modal-overlay,
+        [data-theme="light"] .sc-modal-overlay {
+            background: rgba(30, 30, 60, 0.45);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Animations keep same
+        ══════════════════════════════════════════ */
+        [data-theme="light"] @keyframes srvPulse {
+            0%, 100% { opacity: 1; }
+            50%       { opacity: 0.65; }
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Sticky Name Column
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-td-name {
+            background: inherit !important;
+        }
+
+        [data-theme="light"] .srv-tr:nth-child(odd) .srv-td-name {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-tr:nth-child(even) .srv-td-name {
+            background: #f5f5ff !important;
+        }
+
+        [data-theme="light"] .srv-tr:hover .srv-td-name {
+            background: rgba(99,102,241,0.06) !important;
+        }
+
+        [data-theme="light"] .srv-tr-selected .srv-td-name {
+            background: rgba(99,102,241,0.1) !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Form Textarea
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-form-textarea {
+            background: #f8f8ff;
+            border: 1px solid #c8c8e0;
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-form-textarea:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12);
+        }
+
+        [data-theme="light"] .srv-form-textarea::placeholder {
+            color: #aaa;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Edit Save Button
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-edit-save-btn {
+            background: linear-gradient(
+                135deg,
+                rgba(217,119,6,0.9),
+                rgba(180,83,9,0.95)
+            );
+            border: 1px solid rgba(217,119,6,0.5);
+            color: #fff7ed;
+        }
+
+        [data-theme="light"] .srv-edit-save-btn:hover:not(:disabled) {
+            background: linear-gradient(
+                135deg,
+                rgba(217,119,6,1),
+                rgba(180,83,9,1)
+            );
+            box-shadow: 0 4px 14px rgba(217,119,6,0.3);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Add Save Button
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-add-save-btn {
+            background: linear-gradient(
+                135deg,
+                rgba(22,163,74,0.9),
+                rgba(15,118,56,0.95)
+            );
+            border: 1px solid rgba(22,163,74,0.5);
+            color: #f0fdf4;
+        }
+
+        [data-theme="light"] .srv-add-save-btn:hover:not(:disabled) {
+            background: linear-gradient(
+                135deg,
+                rgba(22,163,74,1),
+                rgba(15,118,56,1)
+            );
+            box-shadow: 0 4px 14px rgba(22,163,74,0.25);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Bulk Confirm Button
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-bulk-confirm-btn {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        [data-theme="light"] .srv-bulk-confirm-btn:hover {
+            background: linear-gradient(135deg, #4338ca, #6d28d9);
+            box-shadow: 0 4px 14px rgba(99,102,241,0.3);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Modal Cancel Button
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-modal-cancel-btn {
+            background: rgba(0,0,0,0.04);
+            border: 1px solid rgba(0,0,0,0.14);
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-modal-cancel-btn:hover {
+            background: rgba(0,0,0,0.08);
+            color: #374151;
+            border-color: rgba(0,0,0,0.22);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Admin Badge (top right)
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvAdminBadge[style*="fcd34d"] {
+            background: rgba(245,158,11,0.1) !important;
+            border-color: rgba(245,158,11,0.35) !important;
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] #srvAdminBadge[style*="a5b4fc"] {
+            background: rgba(99,102,241,0.1) !important;
+            border-color: rgba(99,102,241,0.35) !important;
+            color: #4338ca !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - System Info Modal Details
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-system-info-modal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] .srv-system-info-modal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-system-info-not-found > div {
+            color: #6b7280;
+        }
+
+        [data-theme="light"] .srv-system-info-loading {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] .srv-system-info-loading i {
+            color: #4338ca;
+        }
+
+        /* ── Open in Catalog Button ── */
+        [data-theme="light"] .srv-system-info-modal button[onclick*="_openInSystemsCatalog"] {
+            background: rgba(99,102,241,0.08);
+            border: 1px solid rgba(99,102,241,0.28);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-system-info-modal button[onclick*="_openInSystemsCatalog"]:hover {
+            background: rgba(99,102,241,0.16);
+            border-color: rgba(99,102,241,0.45);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Bulk Preview Table
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvBulkPreviewModal table {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal table thead tr {
+            background: #e8e8f4;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal table thead th {
+            background: #e8e8f4;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal .srv-bulk-manager-cb {
+            accent-color: #4338ca;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal tr[style*="rgba(99,102,241,0.08)"] {
+            background: rgba(99,102,241,0.05) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal td {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            td[style*="color:#fca5a5"] {
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            td[style*="color:#86efac"] {
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            td[style*="color:#aaa"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            td[style*="color:#a5b4fc"] {
+            color: #4338ca !important;
+        }
+
+        /* ── Stats pills inside bulk modal ── */
+        [data-theme="light"] #srvBulkPreviewModal
+            div[style*="rgba(245,158,11,0.15)"] {
+            background: rgba(245,158,11,0.08) !important;
+            color: #b45309 !important;
+            border-color: rgba(245,158,11,0.3) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            div[style*="rgba(34,197,94,0.12)"] {
+            background: rgba(34,197,94,0.07) !important;
+            color: #15803d !important;
+            border-color: rgba(34,197,94,0.25) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            div[style*="rgba(107,114,128,0.1)"] {
+            background: rgba(107,114,128,0.07) !important;
+            color: #4b5563 !important;
+            border-color: rgba(107,114,128,0.22) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            div[style*="rgba(99,102,241,0.1)"] {
+            background: rgba(99,102,241,0.07) !important;
+            color: #4338ca !important;
+            border-color: rgba(99,102,241,0.22) !important;
+        }
+
+        [data-theme="light"] #srvBulkPreviewModal
+            div[style*="rgba(239,68,68,0.12)"] {
+            background: rgba(239,68,68,0.07) !important;
+            color: #b91c1c !important;
+            border-color: rgba(239,68,68,0.25) !important;
+        }
+
+        /* ── Multi controls inside bulk modal ── */
+        [data-theme="light"] #srvBulkSelectAll {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.28);
+            color: #15803d;
+        }
+
+        [data-theme="light"] #srvBulkSelectAll:hover {
+            background: rgba(34,197,94,0.16);
+        }
+
+        [data-theme="light"] #srvBulkDeselectAll {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] #srvBulkDeselectAll:hover {
+            background: rgba(239,68,68,0.14);
+        }
+
+        [data-theme="light"] #srvBulkExportOnlyBtn {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.28);
+            color: #15803d;
+        }
+
+        [data-theme="light"] #srvBulkExportOnlyBtn:hover {
+            background: rgba(34,197,94,0.16);
+        }
+
+        [data-theme="light"] #srvBulkApplyOnlyBtn {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        [data-theme="light"] #srvBulkApplyOnlyBtn:hover:not(:disabled) {
+            background: linear-gradient(135deg, #4338ca, #6d28d9);
+            box-shadow: 0 4px 12px rgba(99,102,241,0.25);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Column Admin Modal Details
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvAdminColModal .srv-modal-footer {
+            background: #f0f0f8;
+            border-top: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="background:#0f0f1e"],
+        [data-theme="light"] #srvAdminColModal
+            div[style*="background:#13132a"] {
+            background: #e8e8f4 !important;
+            border-bottom: 1px solid #d8d8f0 !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="color:#555"][style*="text-transform:uppercase"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="background:rgba(34,197,94,0.04)"] {
+            background: rgba(34,197,94,0.04) !important;
+            border-top: 1px solid rgba(34,197,94,0.12) !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="color:#86efac"] {
+            color: #15803d !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Missing Servers Modal Full
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvMissingModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvMissingModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvMissingModal table thead tr {
+            background: #e8e8f4;
+        }
+
+        [data-theme="light"] #srvMissingModal table th {
+            background: #e8e8f4;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[style*="color:#a5b4fc"] {
+            background: rgba(99,102,241,0.08) !important;
+            border-color: rgba(99,102,241,0.25) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[style*="color:#86efac"] {
+            background: rgba(34,197,94,0.07) !important;
+            border-color: rgba(34,197,94,0.25) !important;
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[style*="color:#fca5a5"] {
+            background: rgba(239,68,68,0.07) !important;
+            border-color: rgba(239,68,68,0.25) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[style*="color:#fcd34d"] {
+            background: rgba(245,158,11,0.07) !important;
+            border-color: rgba(245,158,11,0.25) !important;
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[style*="color:#d8b4fe"] {
+            background: rgba(168,85,247,0.07) !important;
+            border-color: rgba(168,85,247,0.25) !important;
+            color: #7c3aed !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            label[style*="color:#aaa"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvMissingModal
+            span[id="srvMissingSelectedCount"] {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] #srvMissingConfirm {
+            background: #d97706;
+            border-color: #b45309;
+            color: white;
+        }
+
+        [data-theme="light"] #srvMissingConfirm:hover {
+            background: #b45309;
+            box-shadow: 0 4px 12px rgba(217,119,6,0.25);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Exclude Preview Modal Full
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvExcludeModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvExcludeModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvExcludeModal table thead tr {
+            background: #e8e8f4;
+        }
+
+        [data-theme="light"] #srvExcludeModal table th {
+            background: #e8e8f4;
+            color: #555;
+            border-bottom: 2px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #srvExcludeModal table td {
+            color: #374151;
+            border-bottom: 1px solid #eee;
+        }
+
+        [data-theme="light"] #srvExcludeHeaderCb {
+            accent-color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-exclude-cb {
+            accent-color: #4338ca;
+        }
+
+        [data-theme="light"] #srvExcludeSelectAll {
+            background: rgba(34,197,94,0.08);
+            border-color: rgba(34,197,94,0.28);
+            color: #15803d;
+        }
+
+        [data-theme="light"] #srvExcludeDeselectAll {
+            background: rgba(239,68,68,0.07);
+            border-color: rgba(239,68,68,0.25);
+            color: #b91c1c;
+        }
+
+        [data-theme="light"] #srvExcludeConfirm {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: white;
+        }
+
+        [data-theme="light"] #srvExcludeConfirm:hover:not(:disabled) {
+            background: linear-gradient(135deg, #4338ca, #6d28d9);
+            box-shadow: 0 4px 12px rgba(99,102,241,0.25);
+        }
+
+        [data-theme="light"] .srv-import-change-check-wrap input {
+            accent-color: #4338ca;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - BigFix Multi Check Modal
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvBFMultiClose,
+        [data-theme="light"] #srvBFMultiCancel {
+            color: #6b7280;
+            border-color: rgba(0,0,0,0.14);
+            background: rgba(0,0,0,0.04);
+        }
+
+        [data-theme="light"] #srvBFMultiCancel:hover {
+            background: rgba(0,0,0,0.08);
+            color: #374151;
+        }
+
+        [data-theme="light"] #srvBFMultiRefresh {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.28);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] #srvBFMultiRefresh:hover {
+            background: rgba(99,102,241,0.16);
+        }
+
+        /* ── BigFix multi summary pills ── */
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#86efac"] {
+            background: rgba(34,197,94,0.07) !important;
+            border-color: rgba(34,197,94,0.25) !important;
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#fdba74"] {
+            background: rgba(249,115,22,0.07) !important;
+            border-color: rgba(249,115,22,0.25) !important;
+            color: #c2410c !important;
+        }
+
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#fcd34d"] {
+            background: rgba(245,158,11,0.07) !important;
+            border-color: rgba(245,158,11,0.25) !important;
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#fca5a5"] {
+            background: rgba(239,68,68,0.07) !important;
+            border-color: rgba(239,68,68,0.25) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#fde047"] {
+            background: rgba(234,179,8,0.07) !important;
+            border-color: rgba(234,179,8,0.25) !important;
+            color: #a16207 !important;
+        }
+
+        [data-theme="light"] #srvBFSummary
+            div[style*="color:#6b7280"] {
+            background: rgba(107,114,128,0.07) !important;
+            border-color: rgba(107,114,128,0.22) !important;
+            color: #4b5563 !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Auto Hide Modal Content
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="rgba(99,102,241,0.08)"] {
+            background: rgba(99,102,241,0.05) !important;
+            border-color: rgba(99,102,241,0.18) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="rgba(255,255,255,0.02)"] {
+            background: #f8f8ff !important;
+            border: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="font-size:0.8rem;color:#ccc"] {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="color:#6b7280;font-size:0.7rem;padding:4px"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="font-size:0.75rem;color:#9ca3af"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideConfirm {
+            background: rgba(99,102,241,0.12);
+            border-color: rgba(99,102,241,0.4);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] #srvAutoHideConfirm:hover {
+            background: rgba(99,102,241,0.22);
+            border-color: rgba(99,102,241,0.6);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Rename Modal Content
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvRenameModal
+            div[style*="rgba(255,255,255,0.02)"] {
+            background: #f8f8ff !important;
+            border: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="color:#666;font-size:0.72rem;margin-bottom:2px"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="color:#e0e0e0;font-family:monospace"] {
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="rgba(245,158,11,0.08)"] {
+            background: rgba(245,158,11,0.05) !important;
+            border-color: rgba(245,158,11,0.2) !important;
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="font-size:0.72rem;color:#555;margin-top:3px"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvRenameConfirm {
+            background: linear-gradient(135deg, #d97706, #b45309);
+            color: #fff7ed;
+            border: none;
+        }
+
+        [data-theme="light"] #srvRenameConfirm:hover {
+            background: linear-gradient(135deg, #b45309, #92400e);
+            box-shadow: 0 4px 12px rgba(217,119,6,0.3);
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Column Choice Modal Content
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvColChoiceModal .srv-modal-body {
+            background: #ffffff;
+            gap: 10px;
+        }
+
+        [data-theme="light"] #srvColChoiceModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal {
+            background: #f8f8ff !important;
+            border: 1px solid #e0e0f0 !important;
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal:hover {
+            background: rgba(99,102,241,0.05) !important;
+            border-color: rgba(99,102,241,0.22) !important;
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal {
+            background: rgba(239,68,68,0.03) !important;
+            border: 1px solid rgba(239,68,68,0.14) !important;
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] #srvColChoiceGlobal:hover {
+            background: rgba(239,68,68,0.07) !important;
+            border-color: rgba(239,68,68,0.28) !important;
+        }
+
+        [data-theme="light"] #srvColChoicePersonal i.fa-chevron-left,
+        [data-theme="light"] #srvColChoiceGlobal i.fa-chevron-left {
+            color: #c8c8d8 !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - User Col Modal Content
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvUserColModal .srv-modal-body,
+        [data-theme="light"] #srvUserColModal > div > div[style*="padding:8px 20px"] {
+            background: #f8f8ff;
+            color: #6b7280;
+            border-bottom: 1px solid #e8e8f4;
+        }
+
+        [data-theme="light"] #srvUserColModal
+            div[style*="background:rgba(99,102,241,0.06)"] {
+            background: rgba(99,102,241,0.04) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.12) !important;
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvUserColModal
+            div[style*="display:flex;align-items:center;gap:8px;padding:8px 18px"] {
+            background: #f0f0f8 !important;
+            border-bottom: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvUserColModal .srv-modal-footer {
+            background: #f8f8ff;
+            border-top: 1px solid #e8e8f4;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Admin Col Modal Content
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvAdminColModal .srv-modal-body,
+        [data-theme="light"] #srvAdminColModal > div > .srv-modal-header {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="background:#0f0f1e"] {
+            background: #e8e8f4 !important;
+            border-bottom: 2px solid #c8c8e0 !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="background:rgba(34,197,94,0.04)"] {
+            background: rgba(34,197,94,0.03) !important;
+            border-top: 1px solid rgba(34,197,94,0.1) !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            div[style*="color:#86efac;margin-bottom:8px"] {
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            span[style*="color:#6366f1"] {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvAdminColModal
+            span[style*="color:#555;font-family:monospace"] {
+            color: #6b7280 !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Perm Modal Full
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #srvPermModal
+            div[style*="background:rgba(99,102,241,0.05)"] {
+            background: rgba(99,102,241,0.04) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            div[style*="color:#666"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            strong[style*="color:#a5b4fc"] {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            span[style*="color:#555"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            div[style*="display:grid;grid-template-columns:1fr 1fr"] {
+            gap: 12px;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Gaps Modal #srvBulkGapsBtn area
+        ══════════════════════════════════════════ */
+        [data-theme="light"] #scGapsModal .sc-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+        }
+
+        [data-theme="light"] #scGapsModal .sc-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(245,158,11,0.07),
+                rgba(217,119,6,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(245,158,11,0.28) !important;
+        }
+
+        [data-theme="light"] #scGapsModal .sc-modal-title {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #scGapsModal .sc-modal-close {
+            color: #9ca3af;
+        }
+
+        [data-theme="light"] #scGapsModal .sc-modal-close:hover {
+            color: #374151;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Tooltip Popups
+        ══════════════════════════════════════════ */
+        [data-theme="light"] [title]:hover::after {
+            background: #ffffff !important;
+            color: #374151 !important;
+            border: 1px solid #c8c8e0 !important;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.1) !important;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Selection Checkboxes
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-cb-row,
+        [data-theme="light"] .srv-cb-all,
+        [data-theme="light"] .srv-import-new-cb,
+        [data-theme="light"] .srv-import-field-cb,
+        [data-theme="light"] .srv-hidden-cb,
+        [data-theme="light"] .srv-missing-cb,
+        [data-theme="light"] .srv-bulk-group-cb,
+        [data-theme="light"] .srv-bulk-manager-cb,
+        [data-theme="light"] .srv-exclude-cb,
+        [data-theme="light"] #srvBulkHeaderCb,
+        [data-theme="light"] #srvImportNewSelectAll,
+        [data-theme="light"] #srvExcludeHeaderCb,
+        [data-theme="light"] #srvHiddenHeaderCb {
+            accent-color: #4338ca;
+        }
+
+        /* ══════════════════════════════════════════
+        LIGHT MODE - Admin Col Order Buttons
+        ══════════════════════════════════════════ */
+        [data-theme="light"] .srv-col-order-btn {
+            background: rgba(99,102,241,0.07) !important;
+            border: 1px solid rgba(99,102,241,0.2) !important;
+            color: #4338ca !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Column Filter Popup (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-th-filter-popup {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+            box-shadow: 0 8px 32px rgba(60,60,120,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-inner {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-search-wrap {
+            background: #f0f0fa !important;
+            border-bottom: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-search {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+            color: #1a1a2e !important;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-col-filter-search:focus {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.14) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-search::placeholder {
+            color: #aaa !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-options {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option:hover {
+            background: rgba(99,102,241,0.07) !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-active {
+            background: rgba(99,102,241,0.12) !important;
+            color: #3730a3 !important;
+            font-weight: 700 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-all {
+            border-bottom: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-all .srv-col-filter-option-label {
+            color: #3730a3 !important;
+            font-weight: 700 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-option-count {
+            background: rgba(0,0,0,0.06) !important;
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear {
+            background: rgba(239,68,68,0.04) !important;
+            color: #b91c1c !important;
+            border-top: 1px solid #f0d8d8 !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear:hover {
+            background: rgba(239,68,68,0.1) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-multi-controls {
+            background: #f5f5ff !important;
+            border-bottom: 1px solid #e8e8f4 !important;
+            padding: 6px 10px !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-select-all-btn {
+            background: rgba(34,197,94,0.09) !important;
+            border-color: rgba(34,197,94,0.3) !important;
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-select-all-btn:hover {
+            background: rgba(34,197,94,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear-sel-btn {
+            background: rgba(239,68,68,0.08) !important;
+            border-color: rgba(239,68,68,0.28) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-clear-sel-btn:hover {
+            background: rgba(239,68,68,0.16) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-sel-count {
+            background: rgba(99,102,241,0.09) !important;
+            border-color: rgba(99,102,241,0.25) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] .srv-col-sort-indicator {
+            background: rgba(99,102,241,0.07) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.14) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] .srv-col-sort-flip-btn {
+            background: rgba(99,102,241,0.09) !important;
+            border-color: rgba(99,102,241,0.28) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] .srv-col-sort-flip-btn:hover {
+            background: rgba(99,102,241,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-col-filter-divider {
+            background: #e0e0f0 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Inline Select Dropdown (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-inline-select-dropdown {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+            box-shadow: 0 8px 28px rgba(60,60,120,0.16) !important;
+        }
+
+        [data-theme="light"] .srv-inline-option {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] .srv-inline-option:hover {
+            background: rgba(99,102,241,0.07) !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-inline-option-active {
+            background: rgba(99,102,241,0.12) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] .srv-inline-option-active::before {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-inline-opt-empty {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-inline-empty {
+            color: #c8c8d8 !important;
+        }
+
+        [data-theme="light"] .srv-inline-chevron {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-inline-open .srv-inline-chevron {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-inline-select-display:hover {
+            background: rgba(0,0,0,0.04) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - System Name Combobox (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-system-combo-dropdown {
+            background: #ffffff !important;
+            border: 1px solid rgba(99,102,241,0.3) !important;
+            box-shadow: 0 8px 28px rgba(60,60,120,0.15) !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-loading {
+            color: #4338ca !important;
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-list {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-item {
+            border-bottom: 1px solid rgba(0,0,0,0.05) !important;
+        }
+
+        [data-theme="light"] .srv-system-combo-item:hover {
+            background: rgba(99,102,241,0.07) !important;
+        }
+
+        /* שם המערכת */
+        [data-theme="light"] .srv-system-combo-item > div > div:first-child {
+            color: #1a1a2e !important;
+        }
+
+        /* מחלקה */
+        [data-theme="light"] .srv-system-combo-item > div > div:last-child span {
+            color: #6b7280 !important;
+        }
+
+        /* מספר קטלוג */
+        [data-theme="light"] .srv-system-combo-item > span {
+            background: rgba(99,102,241,0.09) !important;
+            border-color: rgba(99,102,241,0.25) !important;
+            color: #4338ca !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Filters Popup (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-filters-popup {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+            box-shadow: 0 8px 32px rgba(60,60,120,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-filters-popup-header {
+            background: #f0f0fa !important;
+            border-bottom: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] .srv-filters-popup-title {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] .srv-filters-popup-title i {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-filters-popup-grid {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-filter-group {
+            background: transparent !important;
+        }
+
+        [data-theme="light"] .srv-filter-label {
+            color: #4b5563 !important;
+            font-weight: 600;
+        }
+
+        [data-theme="light"] .srv-filter-group .srv-select {
+            background: #ffffff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-filter-group .srv-select:focus {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] .srv-filter-group-active {
+            background: rgba(99,102,241,0.06) !important;
+            border: 1px solid rgba(99,102,241,0.28) !important;
+        }
+
+        [data-theme="light"] .srv-filter-group-active::after {
+            background: #4338ca !important;
+            box-shadow: 0 0 4px rgba(67,56,202,0.6) !important;
+        }
+
+        [data-theme="light"] .srv-filter-label-active {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-select-active {
+            border-color: rgba(99,102,241,0.55) !important;
+            background: rgba(99,102,241,0.06) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvClearFilters {
+            background: rgba(239,68,68,0.08) !important;
+            border: 1px solid rgba(239,68,68,0.28) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] #srvClearFilters:hover {
+            background: rgba(239,68,68,0.16) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Active Filter Tags (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-active-filter-tags {
+            background: transparent !important;
+        }
+
+        [data-theme="light"] .srv-active-tag {
+            background: rgba(99,102,241,0.09) !important;
+            border: 1px solid rgba(99,102,241,0.3) !important;
+            color: #3730a3 !important;
+            box-shadow: 0 1px 3px rgba(99,102,241,0.1);
+        }
+
+        [data-theme="light"] .srv-active-tag:hover {
+            background: rgba(99,102,241,0.16) !important;
+            border-color: rgba(99,102,241,0.45) !important;
+        }
+
+        [data-theme="light"] .srv-active-tag-label {
+            color: #6366f1 !important;
+            font-weight: 600 !important;
+        }
+
+        [data-theme="light"] .srv-active-tag-value {
+            color: #3730a3 !important;
+            font-weight: 700 !important;
+        }
+
+        [data-theme="light"] .srv-active-tag-remove {
+            color: #818cf8 !important;
+        }
+
+        [data-theme="light"] .srv-active-tag-remove:hover {
+            background: rgba(220,38,38,0.12) !important;
+            color: #dc2626 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - BigFix Pill Group (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvBigfixMainPill {
+            background: rgba(99,102,241,0.09) !important;
+            border: 1px solid rgba(99,102,241,0.3) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvBigfixMainPill:hover {
+            background: rgba(99,102,241,0.17) !important;
+            border-color: rgba(99,102,241,0.5) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-sub-pills {
+            background: transparent !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-sub-pill {
+            box-shadow: 0 1px 4px rgba(0,0,0,0.1) !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-completed {
+            background: rgba(34,197,94,0.1) !important;
+            border-color: rgba(34,197,94,0.3) !important;
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-need-restart {
+            background: rgba(249,115,22,0.1) !important;
+            border-color: rgba(249,115,22,0.3) !important;
+            color: #c2410c !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-pending {
+            background: rgba(245,158,11,0.1) !important;
+            border-color: rgba(245,158,11,0.3) !important;
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-not-completed {
+            background: rgba(239,68,68,0.1) !important;
+            border-color: rgba(239,68,68,0.3) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-not-reboot {
+            background: rgba(234,179,8,0.1) !important;
+            border-color: rgba(234,179,8,0.3) !important;
+            color: #a16207 !important;
+        }
+
+        [data-theme="light"] .srv-stat-bigfix-notfound {
+            background: rgba(107,114,128,0.08) !important;
+            border-color: rgba(107,114,128,0.25) !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-active-filter-badge {
+            background: rgba(99,102,241,0.2) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-chevron {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-refresh-btn:hover {
+            background: rgba(99,102,241,0.09) !important;
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-sub-count {
+            background: rgba(0,0,0,0.1) !important;
+            color: inherit !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - API Pill Group (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvApiMainPill,
+        [data-theme="light"] .srv-stat-api {
+            background: rgba(99,102,241,0.09) !important;
+            border: 1px solid rgba(99,102,241,0.3) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvApiMainPill:hover {
+            background: rgba(99,102,241,0.17) !important;
+            border-color: rgba(99,102,241,0.5) !important;
+        }
+
+        [data-theme="light"] .srv-api-sub-pill {
+            box-shadow: 0 1px 4px rgba(0,0,0,0.1) !important;
+        }
+
+        [data-theme="light"] .srv-api-sync-fresh {
+            background: #16a34a !important;
+            box-shadow: 0 0 4px rgba(22,163,74,0.7) !important;
+        }
+
+        [data-theme="light"] .srv-api-sync-stale {
+            background: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-api-refresh-btn:hover {
+            background: rgba(99,102,241,0.09) !important;
+            color: #4338ca !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Stats Bar Pill Clickable States
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-stat-pill-clickable:hover {
+            box-shadow: 0 3px 10px rgba(60,60,120,0.14) !important;
+            filter: brightness(0.96) !important;
+        }
+
+        [data-theme="light"] .srv-stat-prod.srv-stat-pill-active {
+            background: rgba(239,68,68,0.15) !important;
+            border-color: rgba(239,68,68,0.5) !important;
+            color: #991b1b !important;
+            box-shadow: 0 0 0 2px rgba(220,38,38,0.2) !important;
+        }
+
+        [data-theme="light"] .srv-stat-virtual.srv-stat-pill-active {
+            background: rgba(59,130,246,0.15) !important;
+            border-color: rgba(59,130,246,0.5) !important;
+            color: #1d4ed8 !important;
+            box-shadow: 0 0 0 2px rgba(59,130,246,0.2) !important;
+        }
+
+        [data-theme="light"] .srv-stat-active.srv-stat-pill-active {
+            background: rgba(34,197,94,0.15) !important;
+            border-color: rgba(34,197,94,0.5) !important;
+            color: #15803d !important;
+            box-shadow: 0 0 0 2px rgba(34,197,94,0.2) !important;
+        }
+
+        [data-theme="light"] .srv-stat-healthy.srv-stat-pill-active {
+            background: rgba(16,185,129,0.15) !important;
+            border-color: rgba(16,185,129,0.5) !important;
+            color: #065f46 !important;
+            box-shadow: 0 0 0 2px rgba(16,185,129,0.2) !important;
+        }
+
+        [data-theme="light"] .srv-stat-pill-clear {
+            opacity: 0.55 !important;
+        }
+
+        [data-theme="light"] .srv-stat-pill-clear:hover {
+            background: rgba(220,38,38,0.12) !important;
+            color: #dc2626 !important;
+            opacity: 1 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Multi Inline Stats Bar
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-multi-inline {
+            border-right: 1px solid rgba(99,102,241,0.22) !important;
+        }
+
+        [data-theme="light"] .srv-multi-inline span[style*="color:#a5b4fc"] {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-multi-inline span[style*="color:#6366f1"] {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvMultiClearInline {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvMultiClearInline:hover {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] #srvMultiEditInline {
+            background: rgba(99,102,241,0.09) !important;
+            border-color: rgba(99,102,241,0.3) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvMultiEditInline:hover {
+            background: rgba(99,102,241,0.18) !important;
+        }
+
+        [data-theme="light"] #srvMultiDeleteInline {
+            background: rgba(239,68,68,0.08) !important;
+            border-color: rgba(239,68,68,0.28) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] #srvMultiDeleteInline:hover {
+            background: rgba(239,68,68,0.16) !important;
+        }
+
+        [data-theme="light"] #srvMultiBigFixInline {
+            background: rgba(234,179,8,0.09) !important;
+            border-color: rgba(234,179,8,0.3) !important;
+            color: #a16207 !important;
+        }
+
+        [data-theme="light"] #srvMultiBigFixInline:hover {
+            background: rgba(234,179,8,0.18) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - System Info Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-system-info-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-system-info-modal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.08),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.28) !important;
+        }
+
+        [data-theme="light"] .srv-system-info-modal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-system-info-modal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #e8e8f4 !important;
+        }
+
+        /* תיבת שם ומספר */
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="background:rgba(99,102,241,0.06)"] {
+            background: rgba(99,102,241,0.05) !important;
+            border: 1px solid rgba(99,102,241,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="background:rgba(99,102,241,0.15)"] {
+            background: rgba(99,102,241,0.1) !important;
+            border-color: rgba(99,102,241,0.25) !important;
+            color: #4338ca !important;
+        }
+
+        /* שם המערכת */
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="font-size:1rem;font-weight:700;color:#e0e0e0"] {
+            color: #1a1a2e !important;
+        }
+
+        /* שם אנגלי */
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="color:#666;direction:ltr"] {
+            color: #6b7280 !important;
+        }
+
+        /* מספר קטלוג badge */
+        [data-theme="light"] .srv-system-info-modal
+            span[style*="color:#6366f1;background:rgba(99,102,241,0.12)"] {
+            background: rgba(99,102,241,0.09) !important;
+            border-color: rgba(99,102,241,0.25) !important;
+            color: #4338ca !important;
+        }
+
+        /* תיאור */
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="background:rgba(255,255,255,0.02)"] {
+            background: #f8f8ff !important;
+            border: 1px solid #e8e8f4 !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-system-info-modal
+            div[style*="background:rgba(255,255,255,0.02)"] i {
+            color: #9ca3af !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Edit Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-edit-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-edit-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(245,158,11,0.07),
+                rgba(217,119,6,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(245,158,11,0.3) !important;
+        }
+
+        [data-theme="light"] .srv-edit-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-edit-modal-body::-webkit-scrollbar-track {
+            background: #f0f0f8 !important;
+        }
+
+        [data-theme="light"] .srv-edit-modal-body::-webkit-scrollbar-thumb {
+            background: #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-edit-label {
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-edit-label i {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-edit-input {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-edit-input:focus {
+            border-color: #d97706 !important;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.14) !important;
+        }
+
+        [data-theme="light"] .srv-edit-input::placeholder {
+            color: #aaa !important;
+        }
+
+        [data-theme="light"] .srv-edit-select {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-edit-select:focus {
+            border-color: #d97706 !important;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.14) !important;
+        }
+
+        [data-theme="light"] .srv-edit-last-update {
+            background: #f5f5ff !important;
+            border: 1px solid #e8e8f4 !important;
+            color: #6b7280 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Note Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvNoteModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] #srvNoteModal .srv-modal-header {
+            background: #f5f5ff !important;
+            border-bottom: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] #srvNoteModal .srv-modal-title {
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvNoteModal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] #srvNoteModal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] #srvNoteModal .srv-modal-info-grid {
+            background: #f8f8ff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Column Filter Header TH
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] .srv-th-filter-btn {
+            color: #c8c8e0 !important;
+        }
+
+        [data-theme="light"] .srv-th:hover .srv-th-filter-btn {
+            color: #9ca3af !important;
+            opacity: 1 !important;
+        }
+
+        [data-theme="light"] .srv-th-filter-btn.srv-th-filter-active {
+            color: #4338ca !important;
+            background: rgba(99,102,241,0.09) !important;
+            opacity: 1 !important;
+        }
+
+        [data-theme="light"] .srv-th-filter-dot {
+            background: #4338ca !important;
+            box-shadow: 0 0 4px rgba(67,56,202,0.6) !important;
+        }
+
+        [data-theme="light"] .srv-th-filtered {
+            color: #3730a3 !important;
+            background: rgba(99,102,241,0.06) !important;
+        }
+
+        [data-theme="light"] .srv-th-sort-icon {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-sort-icon-dim {
+            opacity: 0.3 !important;
+            color: #6b7280 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Rename Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvRenameModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+            box-shadow: 0 8px 32px rgba(60,60,120,0.18) !important;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(245,158,11,0.07),
+                rgba(217,119,6,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(245,158,11,0.28) !important;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] #srvRenameModal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        /* תיבת שם נוכחי */
+        [data-theme="light"] #srvRenameModal
+            div[style*="rgba(255,255,255,0.02)"] {
+            background: #f8f8ff !important;
+            border: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="color:#666;font-size:0.72rem"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvRenameModal
+            div[style*="color:#e0e0e0;font-family:monospace"] {
+            color: #1a1a2e !important;
+        }
+
+        /* אזהרה */
+        [data-theme="light"] #srvRenameModal
+            div[style*="rgba(245,158,11,0.08)"] {
+            background: rgba(245,158,11,0.06) !important;
+            border: 1px solid rgba(245,158,11,0.22) !important;
+            color: #b45309 !important;
+        }
+
+        /* הערת תווים */
+        [data-theme="light"] #srvRenameModal
+            div[style*="font-size:0.72rem;color:#555;margin-top:3px"] {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] #srvRenameInput {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvRenameInput:focus {
+            border-color: #d97706 !important;
+            box-shadow: 0 0 0 2px rgba(217,119,6,0.14) !important;
+        }
+
+        [data-theme="light"] #srvRenameInput::placeholder {
+            color: #aaa !important;
+        }
+
+        [data-theme="light"] #srvRenameError {
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] #srvRenameConfirm {
+            background: linear-gradient(135deg, #d97706, #b45309) !important;
+            color: #fff7ed !important;
+            border: none !important;
+        }
+
+        [data-theme="light"] #srvRenameConfirm:hover:not(:disabled) {
+            background: linear-gradient(135deg, #b45309, #92400e) !important;
+            box-shadow: 0 4px 12px rgba(217,119,6,0.3) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Add Server Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvAddModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-add-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(34,197,94,0.07),
+                rgba(16,185,129,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(34,197,94,0.3) !important;
+        }
+
+        [data-theme="light"] #srvAddModal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] #srvAddModal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] #srvAddName,
+        [data-theme="light"] #srvAddOs,
+        [data-theme="light"] #srvAddVendor,
+        [data-theme="light"] #srvAddSystemName,
+        [data-theme="light"] #srvAddManager,
+        [data-theme="light"] #srvAddTeam,
+        [data-theme="light"] #srvAddDept,
+        [data-theme="light"] #srvAddDomain,
+        [data-theme="light"] #srvAddIp {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvAddEnv,
+        [data-theme="light"] #srvAddVirtual,
+        [data-theme="light"] #srvAddStatus,
+        [data-theme="light"] #srvAddHealthy,
+        [data-theme="light"] #srvAddBootType,
+        [data-theme="light"] #srvAddShutdown {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvAddNotes {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvAddCatalog {
+            background: #f0f0f8 !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] .srv-required-badge {
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] .srv-add-field-error {
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] .srv-add-input-error {
+            border-color: #dc2626 !important;
+            box-shadow: 0 0 0 2px rgba(220,38,38,0.12) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Multi Edit Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvMultiEditModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-modal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.28) !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-info {
+            background: rgba(99,102,241,0.05) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.14) !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-info i {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-modal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-modal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] .srv-me-combo-select,
+        [data-theme="light"] .srv-me-combo-input {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-me-combo-select:focus,
+        [data-theme="light"] .srv-me-combo-input:focus {
+            border-color: #6366f1 !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] #srvMEEnv,
+        [data-theme="light"] #srvMEVirtual,
+        [data-theme="light"] #srvMEStatus,
+        [data-theme="light"] #srvMEHealthy,
+        [data-theme="light"] #srvMEBootType,
+        [data-theme="light"] #srvMEShutdown {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvMENotes,
+        [data-theme="light"] #srvMEMappingNotes {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-multi-selected-list {
+            background: #f8f8ff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        [data-theme="light"] .srv-multi-selected-title {
+            color: #4b5563 !important;
+            font-size: 0.78rem !important;
+            font-weight: 600 !important;
+        }
+
+        [data-theme="light"] .srv-multi-selected-title i {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-multi-selected-tag {
+            background: rgba(99,102,241,0.09) !important;
+            border: 1px solid rgba(99,102,241,0.22) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] .srv-multi-field-hint {
+            color: #9ca3af !important;
+            font-size: 0.72rem !important;
+        }
+
+        [data-theme="light"] .srv-multi-edit-count-badge {
+            background: rgba(99,102,241,0.1) !important;
+            border: 1px solid rgba(99,102,241,0.3) !important;
+            color: #3730a3 !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Multi Delete Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvMultiDeleteModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-modal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(239,68,68,0.07),
+                rgba(220,38,38,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(239,68,68,0.28) !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-count-badge {
+            background: rgba(239,68,68,0.1) !important;
+            border: 1px solid rgba(239,68,68,0.3) !important;
+            color: #991b1b !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning {
+            background: rgba(239,68,68,0.06) !important;
+            border-bottom: 1px solid rgba(239,68,68,0.16) !important;
+            color: #991b1b !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-warning i {
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-modal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-modal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-list-wrap {
+            background: #f8f8ff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-list-title {
+            background: #f0f0f8 !important;
+            color: #4b5563 !important;
+            border-bottom: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item {
+            border-bottom: 1px dashed rgba(0,0,0,0.06) !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item:hover {
+            background: rgba(239,68,68,0.03) !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item-name {
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-item-system {
+            color: #9ca3af !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-label {
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-label strong {
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input {
+            background: #f8f8ff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input:focus {
+            border-color: #dc2626 !important;
+            box-shadow: 0 0 0 2px rgba(220,38,38,0.12) !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-input.srv-multi-delete-input-valid {
+            border-color: #16a34a !important;
+            box-shadow: 0 0 0 2px rgba(22,163,74,0.12) !important;
+            color: #15803d !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-btn {
+            background: rgba(239,68,68,0.1) !important;
+            border: 1px solid rgba(239,68,68,0.35) !important;
+            color: #b91c1c !important;
+        }
+
+        [data-theme="light"] .srv-multi-delete-confirm-btn:not(:disabled):hover {
+            background: rgba(239,68,68,0.2) !important;
+            border-color: rgba(239,68,68,0.55) !important;
+            box-shadow: 0 4px 12px rgba(220,38,38,0.18) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - BigFix Multi Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvMultiBigFixModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-modal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.28) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-modal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-modal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress {
+            background: rgba(99,102,241,0.05) !important;
+            border: 1px solid rgba(99,102,241,0.18) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress-bar-wrap {
+            background: rgba(0,0,0,0.08) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-progress-text {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-results-table {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-th {
+            background: #e8e8f4 !important;
+            color: #4b5563 !important;
+            border-bottom: 2px solid #c8c8e0 !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-td {
+            color: #374151 !important;
+            border-bottom: 1px solid #eee !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-tr:hover {
+            background: rgba(99,102,241,0.04) !important;
+        }
+
+        [data-theme="light"] .srv-bigfix-multi-tr-loading td {
+            opacity: 0.5 !important;
+        }
+
+        /* Summary pills */
+        [data-theme="light"] #srvBFSummary {
+            background: transparent !important;
+        }
+
+        [data-theme="light"] #srvBFSummary > div {
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Permissions Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvPermModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.08),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.28) !important;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-body {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] #srvPermModal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        /* Meta bar */
+        [data-theme="light"] #srvPermModal
+            div[style*="background:rgba(99,102,241,0.05)"] {
+            background: rgba(99,102,241,0.04) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.14) !important;
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            strong[style*="color:#a5b4fc"] {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            span[style*="color:#555"] {
+            color: #6b7280 !important;
+        }
+
+        /* Grid */
+        [data-theme="light"] #srvPermModal
+            div[style*="display:grid;grid-template-columns:1fr 1fr"] {
+            gap: 12px !important;
+        }
+
+        [data-theme="light"] .srv-perm-section {
+            background: #ffffff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        [data-theme="light"] .srv-perm-section-header {
+            background: #f5f5ff !important;
+            border-bottom: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] .srv-perm-user-list {
+            background: #ffffff !important;
+        }
+
+        [data-theme="light"] .srv-perm-user-item:hover {
+            background: rgba(0,0,0,0.03) !important;
+        }
+
+        [data-theme="light"] .srv-perm-user-name {
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] .srv-perm-remove-btn {
+            color: #d1d5db !important;
+        }
+
+        [data-theme="light"] .srv-perm-remove-btn:hover {
+            background: rgba(239,68,68,0.09) !important;
+            border-color: rgba(239,68,68,0.28) !important;
+            color: #dc2626 !important;
+        }
+
+        [data-theme="light"] .srv-perm-add-row {
+            background: #f8f8ff !important;
+            border-top: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] .srv-perm-add-row .srv-select {
+            background: #ffffff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] .srv-perm-legend {
+            background: #f8f8ff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        [data-theme="light"] .srv-perm-legend-title {
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] .srv-perm-legend-title i {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] .srv-perm-legend-desc {
+            color: #6b7280 !important;
+        }
+
+        /* Legend info box */
+        [data-theme="light"] #srvPermModal
+            div[style*="display:flex;gap:12px;flex-wrap:wrap;padding:10px 14px"] {
+            background: #f8f8ff !important;
+            border: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            div[style*="color:#f59e0b"] {
+            color: #b45309 !important;
+        }
+
+        [data-theme="light"] #srvPermModal
+            div[style*="color:#6366f1"] {
+            color: #4338ca !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Hidden Servers Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvHiddenModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] #srvHiddenModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.28) !important;
+        }
+
+        /* הסבר */
+        [data-theme="light"] #srvHiddenModal
+            div[style*="background:rgba(99,102,241,0.06)"] {
+            background: rgba(99,102,241,0.04) !important;
+            border-bottom: 1px solid rgba(99,102,241,0.14) !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] #srvHiddenModal
+            strong[style*="color:#a5b4fc"] {
+            color: #4338ca !important;
+        }
+
+        /* מונה + חיפוש */
+        [data-theme="light"] #srvHiddenModal
+            div[style*="background:rgba(255,255,255,0.02)"] {
+            background: #f8f8ff !important;
+            border-bottom: 1px solid #e8e8f4 !important;
+        }
+
+        [data-theme="light"] #srvHiddenModal
+            span[style*="color:#888"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvHiddenCount {
+            color: #4338ca !important;
+        }
+
+        [data-theme="light"] #srvHiddenSearch {
+            background: #ffffff !important;
+            border: 1px solid #c8c8e0 !important;
+            color: #1a1a2e !important;
+        }
+
+        [data-theme="light"] #srvHiddenSearch:focus {
+            border-color: #6366f1 !important;
+            outline: none !important;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.12) !important;
+        }
+
+        [data-theme="light"] #srvHiddenSearch::placeholder {
+            color: #aaa !important;
+        }
+
+        /* בחר/בטל הכל */
+        [data-theme="light"] #srvHiddenModal
+            div[style*="background:#0f0f1a"] {
+            background: #f0f0f8 !important;
+            border-bottom: 1px solid #e0e0f0 !important;
+        }
+
+        [data-theme="light"] #srvHiddenSelectAll {
+            background: rgba(99,102,241,0.08) !important;
+            border: 1px solid rgba(99,102,241,0.28) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvHiddenSelectAll:hover {
+            background: rgba(99,102,241,0.16) !important;
+        }
+
+        [data-theme="light"] #srvHiddenClearAll {
+            background: rgba(107,114,128,0.08) !important;
+            border: 1px solid rgba(107,114,128,0.25) !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] #srvHiddenClearAll:hover {
+            background: rgba(107,114,128,0.16) !important;
+        }
+
+        [data-theme="light"] #srvHiddenModal
+            span[style*="color:#555;font-size:0.72rem;font-style:italic"] {
+            color: #9ca3af !important;
+        }
+
+        /* טבלה */
+        [data-theme="light"] #srvHiddenTbody tr {
+            border-bottom: 1px solid #eee !important;
+            color: #374151 !important;
+        }
+
+        [data-theme="light"] .srv-hidden-row:hover {
+            background: rgba(99,102,241,0.04) !important;
+        }
+
+        [data-theme="light"] .srv-hidden-row-active {
+            background: rgba(99,102,241,0.08) !important;
+        }
+
+        [data-theme="light"] .srv-hidden-row-active td {
+            color: #3730a3 !important;
+        }
+
+        /* Footer */
+        [data-theme="light"] #srvHiddenModal .srv-modal-footer {
+            background: #f5f5ff !important;
+            border-top: 1px solid #dde0f0 !important;
+        }
+
+        [data-theme="light"] #srvHiddenSave {
+            background: linear-gradient(135deg, #4f46e5, #7c3aed) !important;
+            color: white !important;
+            border: none !important;
+        }
+
+        [data-theme="light"] #srvHiddenSave:hover {
+            background: linear-gradient(135deg, #4338ca, #6d28d9) !important;
+            box-shadow: 0 4px 12px rgba(99,102,241,0.3) !important;
+        }
+
+        /* ════════════════════════════════════════════════════
+        LIGHT MODE - Reset Health Modal (complete fix)
+        ════════════════════════════════════════════════════ */
+        [data-theme="light"] #srvResetHealthModal .srv-modal {
+            background: #ffffff !important;
+            border: 1px solid #c0c0d8 !important;
+        }
+
+        [data-theme="light"] .srv-reset-health-header {
+            background: linear-gradient(
+                135deg,
+                rgba(244,63,94,0.07),
+                rgba(220,38,38,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(244,63,94,0.28) !important;
+        }
+
+        [data-theme="light"] #srvResetHealthModal .srv-modal-body {
+            background: #ffffff !important;
+        }
+            /* ══ Auto-Hide Modal Rows ══ */
+        .srv-autohide-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 7px 10px;
+            border-radius: 6px;
+            background: rgba(255,255,255,0.02);
+            border: 1px solid rgba(255,255,255,0.06);
+            transition: background 0.12s;
+        }
+
+        .srv-autohide-row:hover {
+            background: rgba(99,102,241,0.07);
+        }
+
+        .srv-autohide-row-icon {
+            color: #555;
+            font-size: 0.7rem;
+            flex-shrink: 0;
+            width: 14px;
+            text-align: center;
+        }
+
+        .srv-autohide-row-name {
+            font-size: 0.82rem;
+            font-family: monospace;
+            font-weight: 600;
+            color: #e0e0e0;
+            min-width: 180px;
+            max-width: 200px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            flex-shrink: 0;
+        }
+
+        .srv-autohide-row-meta {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-wrap: wrap;
+            flex: 1;
+        }
+
+        .srv-autohide-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 2px 7px;
+            border-radius: 8px;
+            font-size: 0.68rem;
+            font-weight: 600;
+            white-space: nowrap;
+            border: 1px solid;
+            line-height: 1.4;
+        }
+
+        .srv-autohide-pill i {
+            font-size: 0.6rem;
+            opacity: 0.8;
+        }
+
+        /* OS */
+        .srv-autohide-pill-os {
+            background: rgba(107,114,128,0.12);
+            color: #9ca3af;
+            border-color: rgba(107,114,128,0.25);
+        }
+
+        /* System */
+        .srv-autohide-pill-system {
+            background: rgba(99,102,241,0.12);
+            color: #a5b4fc;
+            border-color: rgba(99,102,241,0.25);
+        }
+
+        /* Manager */
+        .srv-autohide-pill-manager {
+            background: rgba(124,58,237,0.12);
+            color: #c4b5fd;
+            border-color: rgba(124,58,237,0.25);
+        }
+
+        /* ── Light Mode ── */
+        [data-theme="light"] .srv-autohide-row {
+            background: #f8f8ff;
+            border: 1px solid #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-autohide-row:hover {
+            background: rgba(99,102,241,0.05);
+            border-color: rgba(99,102,241,0.2);
+        }
+
+        [data-theme="light"] .srv-autohide-row-icon {
+            color: #c8c8d8;
+        }
+
+        [data-theme="light"] .srv-autohide-row-name {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .srv-autohide-pill-os {
+            background: rgba(107,114,128,0.08);
+            color: #4b5563;
+            border-color: rgba(107,114,128,0.2);
+        }
+
+        [data-theme="light"] .srv-autohide-pill-system {
+            background: rgba(99,102,241,0.08);
+            color: #3730a3;
+            border-color: rgba(99,102,241,0.22);
+        }
+
+        [data-theme="light"] .srv-autohide-pill-manager {
+            background: rgba(124,58,237,0.08);
+            color: #5b21b6;
+            border-color: rgba(124,58,237,0.22);
+        }
+
+        /* ── Light Mode - Modal Container ── */
+        [data-theme="light"] #srvAutoHideModal .srv-modal {
+            background: #ffffff;
+            border: 1px solid #c8c8e0;
+            box-shadow: 0 8px 32px rgba(60,60,120,0.18);
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-header {
+            background: linear-gradient(
+                135deg,
+                rgba(99,102,241,0.07),
+                rgba(124,58,237,0.04)
+            ) !important;
+            border-bottom: 2px solid rgba(99,102,241,0.25) !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-title {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-body {
+            background: #ffffff;
+        }
+
+        [data-theme="light"] #srvAutoHideModal .srv-modal-footer {
+            background: #f5f5ff;
+            border-top: 1px solid #e0e0f0;
+        }
+
+        /* הסבר */
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="rgba(99,102,241,0.08)"] {
+            background: rgba(99,102,241,0.05) !important;
+            border-color: rgba(99,102,241,0.18) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            span[style*="color:#818cf8"] {
+            color: #4338ca !important;
+        }
+
+        /* הערה על אדמינים */
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="color:#9ca3af"] {
+            color: #6b7280 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideModal
+            span[style*="color:#9ca3af"] {
+            color: #6b7280 !important;
+        }
+
+        /* רשימת שרתים - container */
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="max-height:260px"] {
+            background: #f5f5ff !important;
+            border: 1px solid #e0e0f0 !important;
+        }
+
+        /* "ועוד X שרתים" */
+        [data-theme="light"] #srvAutoHideModal
+            div[style*="font-style:italic;border-top"] {
+            color: #9ca3af !important;
+            border-top-color: rgba(0,0,0,0.07) !important;
+        }
+
+        /* כפתור snooze */
+        [data-theme="light"] #srvAutoHideSnooze {
+            background: rgba(107,114,128,0.08) !important;
+            border-color: rgba(107,114,128,0.25) !important;
+            color: #4b5563 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideSnooze:hover {
+            background: rgba(107,114,128,0.16) !important;
+            color: #374151 !important;
+        }
+
+        /* כפתור הסתר */
+        [data-theme="light"] #srvAutoHideConfirm {
+            background: rgba(99,102,241,0.12) !important;
+            border-color: rgba(99,102,241,0.4) !important;
+            color: #3730a3 !important;
+        }
+
+        [data-theme="light"] #srvAutoHideConfirm:hover {
+            background: rgba(99,102,241,0.22) !important;
+            border-color: rgba(99,102,241,0.6) !important;
+        }
+
+        /* Badge מספר שרתים בכותרת */
+        [data-theme="light"] #srvAutoHideModal .srv-modal-title span {
+            background: rgba(99,102,241,0.1) !important;
+            border-color: rgba(99,102,241,0.28) !important;
+            color: #3730a3 !important;
+        }
+
+        /* ══ Edit History ══ */
+        .srv-edit-history-wrap {
+            display: flex;
+            flex-direction: column;
+            gap: 0;
+            border: 1px solid rgba(99,102,241,0.2);
+            border-radius: 8px;
+            overflow: hidden;
+            background: rgba(99,102,241,0.03);
+        }
+        .srv-edit-history-wrap {
+            height: auto;
+            min-height: fit-content;
+            overflow: visible;
+        }
+        .srv-edit-history-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 9px 14px;
+            background: rgba(99,102,241,0.08);
+            border: none;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: #a5b4fc;
+            width: 100%;
+            text-align: right;
+            direction: rtl;
+            transition: background 0.15s;
+        }
+
+        .srv-edit-history-toggle:hover {
+            background: rgba(99,102,241,0.14);
+        }
+
+        .srv-edit-history-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 18px;
+            height: 18px;
+            padding: 0 5px;
+            background: rgba(99,102,241,0.25);
+            border: 1px solid rgba(99,102,241,0.4);
+            border-radius: 9px;
+            font-size: 0.68rem;
+            color: #c4b5fd;
+            font-weight: 700;
+        }
+
+        .srv-edit-history-chevron {
+            margin-right: auto;
+            font-size: 0.65rem;
+            transition: transform 0.2s ease;
+            color: #818cf8;
+        }
+
+        .srv-edit-history-list {
+            max-height: 320px;
+            overflow-y: auto;
+            padding: 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+
+        .srv-edit-history-list::-webkit-scrollbar { width: 5px; }
+        .srv-edit-history-list::-webkit-scrollbar-track { background: #111; }
+        .srv-edit-history-list::-webkit-scrollbar-thumb {
+            background: #333;
+            border-radius: 3px;
+        }
+
+        .srv-edit-history-entry {
+            background: rgba(255,255,255,0.02);
+            border: 1px solid rgba(255,255,255,0.06);
+            border-radius: 6px;
+            overflow: hidden;
+            transition: border-color 0.15s;
+        }
+
+        .srv-edit-history-entry:hover {
+            border-color: rgba(99,102,241,0.25);
+        }
+
+        .srv-edit-history-entry-latest {
+            border-color: rgba(99,102,241,0.3);
+            background: rgba(99,102,241,0.05);
+        }
+
+        .srv-edit-history-entry-header {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 6px 10px;
+            background: rgba(255,255,255,0.03);
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+            flex-wrap: wrap;
+        }
+
+        .srv-edit-history-ts {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 0.72rem;
+            color: #818cf8;
+            font-weight: 600;
+            font-family: monospace;
+        }
+
+        .srv-edit-history-ts i { font-size: 0.6rem; }
+
+        .srv-edit-history-user {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 0.72rem;
+            color: #a5b4fc;
+        }
+
+        .srv-edit-history-user i { font-size: 0.6rem; color: #6366f1; }
+
+        .srv-edit-history-count {
+            margin-right: auto;
+            font-size: 0.68rem;
+            color: #555;
+            background: rgba(255,255,255,0.05);
+            padding: 1px 6px;
+            border-radius: 8px;
+        }
+
+        .srv-edit-history-changes {
+            padding: 6px 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        .srv-edit-history-change {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.75rem;
+            padding: 3px 6px;
+            border-radius: 4px;
+            flex-wrap: wrap;
+        }
+
+        .srv-edit-history-change:hover {
+            background: rgba(255,255,255,0.03);
+        }
+
+        .srv-edit-history-field {
+            color: #666;
+            font-weight: 600;
+            min-width: 80px;
+            flex-shrink: 0;
+            font-size: 0.72rem;
+        }
+
+        .srv-edit-history-old {
+            color: #fca5a5;
+            text-decoration: line-through;
+            opacity: 0.75;
+            font-size: 0.72rem;
+            max-width: 130px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .srv-edit-history-arrow {
+            color: #555;
+            font-size: 0.6rem;
+            flex-shrink: 0;
+        }
+
+        .srv-edit-history-new {
+            color: #86efac;
+            font-weight: 600;
+            font-size: 0.72rem;
+            max-width: 130px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        /* Light Mode */
+        [data-theme="light"] .srv-edit-history-wrap {
+            background: rgba(99,102,241,0.03);
+            border-color: rgba(99,102,241,0.18);
+        }
+
+        [data-theme="light"] .srv-edit-history-toggle {
+            background: rgba(99,102,241,0.07);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-edit-history-toggle:hover {
+            background: rgba(99,102,241,0.14);
+        }
+
+        [data-theme="light"] .srv-edit-history-badge {
+            background: rgba(99,102,241,0.15);
+            border-color: rgba(99,102,241,0.3);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .srv-edit-history-chevron { color: #6366f1; }
+
+        [data-theme="light"] .srv-edit-history-entry {
+            background: #f8f8ff;
+            border-color: #e0e0f0;
+        }
+
+        [data-theme="light"] .srv-edit-history-entry:hover {
+            border-color: rgba(99,102,241,0.3);
+        }
+
+        [data-theme="light"] .srv-edit-history-entry-latest {
+            background: rgba(99,102,241,0.04);
+            border-color: rgba(99,102,241,0.25);
+        }
+
+        [data-theme="light"] .srv-edit-history-entry-header {
+            background: rgba(0,0,0,0.02);
+            border-bottom-color: #e8e8f4;
+        }
+
+        [data-theme="light"] .srv-edit-history-ts   { color: #4338ca; }
+        [data-theme="light"] .srv-edit-history-user  { color: #4338ca; }
+        [data-theme="light"] .srv-edit-history-user i { color: #6366f1; }
+        [data-theme="light"] .srv-edit-history-count { color: #9ca3af; }
+
+        [data-theme="light"] .srv-edit-history-change:hover {
+            background: rgba(0,0,0,0.02);
+        }
+
+        [data-theme="light"] .srv-edit-history-field { color: #6b7280; }
+        [data-theme="light"] .srv-edit-history-old   { color: #b91c1c; }
+        [data-theme="light"] .srv-edit-history-arrow  { color: #9ca3af; }
+        [data-theme="light"] .srv-edit-history-new   { color: #15803d; }
+        
+        [data-theme="light"] .srv-stat-hidden {
+            background: rgba(139,92,246,0.08);
+            border-color: rgba(139,92,246,0.35);
+            color: #6d28d9;
+        }
+        [data-theme="light"] .srv-stat-hidden.srv-stat-pill-active {
+            background: rgba(139,92,246,0.18);
+            border-color: rgba(109,40,217,0.65);
+            color: #5b21b6;
+        }
         `;
         document.head.appendChild(style);
     }

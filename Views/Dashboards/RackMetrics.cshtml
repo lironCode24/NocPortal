@@ -11,13 +11,13 @@
     <title>Data Center</title>
     <link rel="stylesheet"
           href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <link rel="stylesheet" href="/css/RoomLayout.css" asp-append-version="true" />
 </head>
 <body>
     <div id="rackMetricsDashboardRoot"></div>
 
-    <script src="/js/DataCenterManager.js" asp-append-version="true"></script>
-    <script src="/js/RoomLayoutManager.js" asp-append-version="true"></script>
-    <script src="/js/RackMetricsDashboard.js" asp-append-version="true"></script>
+    <script src="/js/DataCenterManager.js"asp-append-version="true"></script>
+    <script src="/js/RackMetricsDashboard.js"asp-append-version="true"></script>
     <script>
         document.addEventListener('DOMContentLoaded', () => {
             window.dataCenterManager = new DataCenterManager();
@@ -26,5 +26,6 @@
             window.rackMetricsDashboard.initialize();
         });
     </script>
+    <script src="/js/RoomLayoutManager.js" asp-append-version="true"></script>
 </body>
 </html>

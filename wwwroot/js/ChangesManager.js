@@ -30,6 +30,9 @@ class ChangesManager {
         this.shownChangeAlarms = new Set();     // התראות שכבר הוצגו
         this.shownAlarmEmails = new Set(); // מניעת כפילות במיילים
         // ──────────────────────────────────────────────────────
+        this.cabDecisionsCache = null;
+        this.cabDecisionsCacheTime = null;
+        this.CAB_DECISIONS_CACHE_MS = 5 * 60 * 1000; // 5 דקות
 
         this.setupViewToggle();
         this.setupImportOldSystem();
@@ -71,22 +74,74 @@ class ChangesManager {
         }
     }
 
+    async _loadCabDecisions() {
+        const now = Date.now();
+        if (
+            this.cabDecisionsCache !== null &&
+            this.cabDecisionsCacheTime &&
+            (now - this.cabDecisionsCacheTime) < this.CAB_DECISIONS_CACHE_MS
+        ) {
+            return this.cabDecisionsCache;
+        }
+
+        try {
+            const res = await fetch('/Changes/GetCabDecisions');
+            const data = await res.json();
+            if (data.success) {
+                this.cabDecisionsCache = data.decisions || {};
+                this.cabDecisionsCacheTime = now;
+            }
+        } catch {
+            this.cabDecisionsCache = this.cabDecisionsCache || {};
+        }
+
+        return this.cabDecisionsCache;
+    }
+
+    _getLastCabDecisionForChange(changeNumber) {
+        if (!this.cabDecisionsCache) return null;
+
+        const allDecisions = Object.values(this.cabDecisionsCache)
+            .filter(d =>
+                d &&
+                d.changeNumber === changeNumber &&
+                d.status &&
+                d.status !== 'pending' &&
+                d.status !== 'reset'
+            )
+            .sort((a, b) => {
+                const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+                const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+                return tb - ta;
+            });
+
+        return allDecisions.length > 0 ? allDecisions[0] : null;
+    }
+
     /**
      * בודק אם יש שינויים שעומדים להתחיל או להסתיים
      * ומציג התראה 10 דקות לפני
      */
-    checkUpcomingChanges() {
+    async checkUpcomingChanges() {
         if (!this.changesData || this.changesData.length === 0) return;
 
         const now = new Date();
 
+        // *** טען החלטות CAB לפני הבדיקה ***
+        await this._loadCabDecisions();
         this.changesData.forEach(change => {
-            // ── סנן מבוטלים ──────────────────────────────────────
+            // *** סנן מבוטלים ***
             const status = (change.status || '').toLowerCase().trim();
-            if (['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין']
+            if (['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין','rejected']
                 .includes(status)) return;
 
-            // ── בדוק תאריך התחלה ─────────────────────────────────
+            // *** חדש: בדוק החלטת CAB אחרונה ***
+            const cabDecision = this._getLastCabDecisionForChange(change.number);
+            if (cabDecision) {
+                const skipStatuses = ['rejected', 'rescheduled', 'no_cab'];
+                if (skipStatuses.includes(cabDecision.status)) return;
+            }
+
             this._checkSingleAlarm(change, 'start', now);
 
             // ── בדוק תאריך סיום ──────────────────────────────────
@@ -101,6 +156,14 @@ class ChangesManager {
      * @param {Date} now - הזמן הנוכחי
      */
     _checkSingleAlarm(change, type, now) {
+        // *** הוסף: בדוק החלטת CAB - אם נדחה/בוטל/לא רלוונטי - דלג ***
+        const lastDecision = this._getLastCabDecisionForChange(change.number);
+        if (lastDecision) {
+            const skipStatuses = ['rejected', 'rescheduled', 'no_cab'];
+            if (skipStatuses.includes(lastDecision.status)) {
+                return; // אל תשלח התראה לשינוי שנדחה/בוטל
+            }
+        }
         // ── קבל את זמן האירוע ─────────────────────────────────
         const timeStr = type === 'start'
             ? this._getEffectiveStartTime(change)
@@ -343,14 +406,14 @@ class ChangesManager {
 
                     <button class="change-alarm-btn change-alarm-btn-snooze"
                             onclick="window.changesManager
-                                ._snoozeChangeAlarm(
+                                ._openSnoozeFromPopup(
                                     '${change.number}',
                                     '${type}',
                                     '${eventTime.toISOString()}',
                                     this.closest('.change-alarm-popup')
                                 )">
                         <i class="fas fa-bell-slash"></i>
-                        דחה 5 דקות
+                        דחה התראה ⏰
                     </button>
 
                     <button class="change-alarm-btn change-alarm-btn-close"
@@ -380,6 +443,190 @@ class ChangesManager {
         }, 3 * 60 * 1000);
     }
 
+    _openSnoozeFromPopup(changeNumber, type, eventTimeISO, popupEl) {
+        // ── סגור את הפופאפ הנוכחי ──────────────────────────
+        if (popupEl) {
+            popupEl.classList.remove('show');
+            setTimeout(() => popupEl.remove(), 400);
+        }
+        const change = this.changesData.find(
+            c => String(c.number) === String(changeNumber)
+        );
+
+        if (!change) return;
+
+        const eventTime = new Date(eventTimeISO);
+
+        // ── פתח את מודל בחירת הזמן ─────────────────────────
+        this._showSnoozePickerModal(change, type, eventTime);
+    }
+
+    // -------------------------------------------------------
+    // שליחת תזכורת 30 דקות לפני תחילת פעילות
+    // -------------------------------------------------------
+    async _sendPreActivityReminder(change) {
+        if (!change || !change.number) return;
+        const randomDelay = Math.floor(Math.random() * 3000);
+        await new Promise(resolve => setTimeout(resolve, randomDelay));
+
+        // *** חלץ מייל מהמציג ***
+        const presenter = this.cleanPresenters(change.presenters || '').trim();
+        if (!presenter) {
+            console.log(`[Reminder] ${change.number}: אין מציג - לא שולח`);
+            return;
+        }
+
+        // *** בנה email key ייחודי ***
+        const startStr = this._getEffectiveStartTime(change);
+        const startDate = this.parseDateWithTime(startStr);
+        if (!startDate) return;
+
+        const dateKey = startDate.toISOString().slice(0, 16).replace(/[-:T]/g, '');
+        const emailKey = `REMINDER_${change.number}_pre30_${dateKey}`;
+
+        // *** בדוק אם כבר נשלח ***
+        try {
+            const checkRes = await fetch('/Changes/CheckAndMarkAlarmEmail', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ emailKey })
+            });
+            const checkData = await checkRes.json();
+            if (!checkData.shouldSend) {
+                console.log(`[Reminder] ${change.number}: כבר נשלח`);
+                return;
+            }
+        } catch (err) {
+            console.warn('[Reminder] שגיאה בבדיקת כפילות:', err);
+        }
+
+        // *** שלוף מייל של המציג מספר הטלפונים ***
+        let presenterEmail = null;
+        try {
+            const hebrewName = presenter.includes(' - ')
+                ? presenter.split(' - ')[0].trim()
+                : presenter.trim();
+
+            const dirRes = await fetch(
+                `/PhoneDirectory/GetEmployeeOrgInfo?name=` +
+                encodeURIComponent(hebrewName),
+                { credentials: 'include' }
+            );
+            const dirData = await dirRes.json();
+
+            if (dirData.success && dirData.employee) {
+                presenterEmail = dirData.employee.email ||
+                                dirData.employee.Email || null;
+            }
+        } catch (err) {
+            console.warn('[Reminder] שגיאה בשליפת מייל:', err);
+        }
+
+        if (!presenterEmail) {
+            console.log(
+                `[Reminder] ${change.number}: ` +
+                `לא נמצא מייל עבור "${presenter}"`
+            );
+            return;
+        }
+
+        // *** פורמט שעה ותאריך ***
+        const timeStr = startDate.toLocaleTimeString('he-IL', {
+            hour: '2-digit', minute: '2-digit'
+        });
+        const dateStr = startDate.toLocaleDateString('he-IL', {
+            day: '2-digit', month: '2-digit', year: 'numeric'
+        });
+
+        const endStr = this._getEffectiveEndTime(change);
+        const endDate = endStr
+            ? this.parseDateWithTime(endStr)
+            : null;
+        const endTimeStr = endDate
+            ? endDate.toLocaleTimeString('he-IL', {
+                hour: '2-digit', minute: '2-digit' })
+            : '';
+
+        // *** שלח ***
+        try {
+            const res = await fetch('/Changes/SendPreActivityReminder', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    toEmail:       presenterEmail,
+                    toName:        presenter,
+                    changeNumber:  change.number,
+                    changeName:    change.name || '',
+                    startTime:     timeStr,
+                    startDate:     dateStr,
+                    endTime:       endTimeStr,
+                    presenters:    presenter,
+                    system:        change.system || '',
+                    executingTeam: change.executingTeam || '',
+                    link:          change.link || ''
+                })
+            });
+
+            const data = await res.json();
+
+            if (data.success && !data.skipped) {
+                console.log(
+                    `[Reminder] ✅ תזכורת נשלחה ל-${presenterEmail} ` +
+                    `עבור ${change.number}`
+                );
+            } else if (data.skipped) {
+                console.log(`[Reminder] ⏭ דולג - ${data.message}`);
+            } else {
+                console.warn(`[Reminder] ❌ שגיאה: ${data.message}`);
+            }
+        } catch (err) {
+            console.warn('[Reminder] שגיאת תקשורת:', err);
+        }
+    }
+
+    // -------------------------------------------------------
+    // בדיקת שינויים שמתחילים בעוד ~30 דקות ושליחת תזכורות
+    // -------------------------------------------------------
+    checkAndSendPreActivityReminders() {
+        if (!this.changesData || this.changesData.length === 0) return;
+
+        const now = new Date();
+        const WINDOW_MIN = 28; // חלון: 28-32 דקות לפני
+        const WINDOW_MAX = 32;
+
+        const candidates = this.changesData.filter(c => {
+            const s = (c.status || '').toLowerCase().trim();
+            if (['cancelled', 'canceled', 'pending', 'ממתין',
+                'rejected', 'completed', 'closed', 'בוצע'].includes(s))
+                return false;
+
+            const startStr = this._getEffectiveStartTime(c);
+            if (!startStr) return false;
+
+            const startDate = this.parseDateWithTime(startStr);
+            if (!startDate) return false;
+            const diffMinutes = (startDate.getTime() - now.getTime()) / 60000;
+            return diffMinutes >= WINDOW_MIN && diffMinutes <= WINDOW_MAX;
+        });
+
+        if (candidates.length === 0) return;
+
+        console.log(
+            `[Reminder] נמצאו ${candidates.length} ` +
+            `פעילויות שמתחילות בעוד ~30 דקות`
+        );
+
+        // *** שלח תזכורות (עם delay בין כל אחת) ***
+        candidates.forEach((change, idx) => {
+            setTimeout(() => {
+                this._sendPreActivityReminder(change)
+                    .catch(err => console.warn(
+                        `[Reminder] שגיאה עבור ${change.number}:`, err
+                    ));
+            }, idx * 2000); // 2 שניות בין כל מייל
+        });
+    }
+
     // -------------------------------------------------------
     // שליחת מייל התראה לשינוי קרוב
     // -------------------------------------------------------
@@ -405,7 +652,7 @@ class ChangesManager {
                 eventType:    type,
                 eventTime:    timeDisplay,
                 eventDate:    dateDisplay,
-                presenters:   this.cleanPresenters(change.presenters || ''),
+                presenters:   this.cleanPresenters(change.presenters || '').trim(),
                 status:       this.mapStatus(change.status || ''),
                 system:       change.system  || '',
                 link:         change.link    || '',
@@ -424,9 +671,6 @@ class ChangesManager {
         }
     }
 
-    /**
-     * דחיית התראה ב-5 דקות
-     */
     _snoozeChangeAlarm(changeNumber, type, eventTimeISO, popupEl) {
         // סגור פופאפ נוכחי
         if (popupEl) {
@@ -434,38 +678,252 @@ class ChangesManager {
             setTimeout(() => popupEl.remove(), 400);
         }
 
-        // מחק מהסט כדי שתוצג שוב
-        const change = this.changesData.find(c => c.number === changeNumber);
+        const change = this.changesData.find(
+            c => String(c.number) === String(changeNumber)
+        );
         if (!change) return;
 
         const eventTime = new Date(eventTimeISO);
-        const alarmKey =
-            `${changeNumber}_${type}_${eventTime.toISOString()}`;
-        this.shownChangeAlarms.delete(alarmKey);
 
-        // הצג שוב אחרי 5 דקות
+        // הצג מודל בחירת זמן דחייה
+        this._showSnoozePickerModal(change, type, eventTime);
+    }
+
+    _showSnoozePickerModal(change, type, eventTime) {
+        // הסר מודל קיים
+        document.getElementById('snoozePicker')?.remove();
+
+        const eventLabel = type === 'start' ? 'תחילת' : 'סיום';
+        const pad = n => String(n).padStart(2, '0');
+        const timeDisplay =
+            `${pad(eventTime.getHours())}:${pad(eventTime.getMinutes())}`;
+
+        // חישוב שעות אפשריות לדחייה
+        const now = new Date();
+        const diffMs = eventTime.getTime() - now.getTime();
+        const diffMinutes = Math.round(diffMs / 60000);
+
+        // בניית אפשרויות דחייה מותנות
+        const snoozeOptions = [
+            { label: '5 דקות',    minutes: 5 },
+            { label: '15 דקות',   minutes: 15 },
+            { label: 'חצי שעה',   minutes: 30 },
+            { label: 'שעה',       minutes: 60 },
+            { label: 'שעתיים',    minutes: 120 },
+            { label: '3 שעות',    minutes: 180 },
+            { label: '6 שעות',    minutes: 360 },
+        ].filter(opt => opt.minutes > 0); // הצג תמיד את כל האפשרויות
+
+        // בניית HTML לכפתורי הדחייה
+        const optionsHTML = snoozeOptions.map(opt => `
+            <button class="snooze-option-btn"
+                    data-minutes="${opt.minutes}"
+                    onclick="window._snoozePickerChoice(${opt.minutes})">
+                <i class="fas fa-clock"></i>
+                ${opt.label}
+            </button>
+        `).join('');
+
+        // שעה נוכחית + 1 שעה כברירת מחדל לשדה הידני
+        const defaultCustomTime = new Date(now.getTime() + 60 * 60 * 1000);
+        const defaultTimeStr =
+            `${pad(defaultCustomTime.getHours())}:` +
+            `${pad(defaultCustomTime.getMinutes())}`;
+
+        const modal = document.createElement('div');
+        modal.id = 'snoozePicker';
+        modal.innerHTML = `
+            <div class="snooze-picker-overlay"
+                onclick="document.getElementById('snoozePicker')?.remove()">
+            </div>
+            <div class="snooze-picker-content">
+
+                <!-- כותרת -->
+                <div class="snooze-picker-header">
+                    <div class="snooze-picker-title">
+                        <i class="fas fa-bell-slash"></i>
+                        <span>דחיית התראה</span>
+                    </div>
+                    <button class="snooze-picker-close"
+                            onclick="document.getElementById(
+                                'snoozePicker')?.remove()">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+
+                <!-- מידע על השינוי -->
+                <div class="snooze-picker-info">
+                    <div class="snooze-info-row">
+                        <i class="fas fa-hashtag"></i>
+                        <span>${change.number}</span>
+                    </div>
+                    <div class="snooze-info-row">
+                        <i class="fas fa-tag"></i>
+                        <span>${change.name || ''}</span>
+                    </div>
+                    <div class="snooze-info-row">
+                        <i class="fas fa-clock"></i>
+                        <span>
+                            ${eventLabel} מקורי: 
+                            <strong>${timeDisplay}</strong>
+                        </span>
+                    </div>
+                </div>
+
+                <!-- כותרת בחירה -->
+                <p class="snooze-picker-subtitle">
+                    <i class="fas fa-history"></i>
+                    בחר מתי לקבל תזכורת:
+                </p>
+
+                <!-- כפתורי דחייה מהירה -->
+                <div class="snooze-options-grid">
+                    ${optionsHTML}
+                </div>
+
+                <!-- מפריד -->
+                <div class="snooze-divider">
+                    <span>או בחר שעה מדויקת</span>
+                </div>
+
+                <!-- בחירת שעה ספציפית -->
+                <div class="snooze-custom-time">
+                    <label class="snooze-custom-label">
+                        <i class="fas fa-calendar-clock"></i>
+                        תזכורת בשעה:
+                    </label>
+                    <div class="snooze-custom-row">
+                        <input type="time"
+                            id="snoozeCustomTime"
+                            value="${defaultTimeStr}"
+                            class="snooze-time-input" />
+                        <button class="snooze-custom-confirm"
+                                onclick="window._snoozePickerCustomTime()">
+                            <i class="fas fa-bell"></i>
+                            קבע תזכורת
+                        </button>
+                    </div>
+                    <p class="snooze-custom-hint">
+                        התזכורת תוצג בשעה שתבחר היום
+                    </p>
+                </div>
+
+            </div>
+        `;
+
+        document.body.appendChild(modal);
+
+        // אנימציה
+        requestAnimationFrame(() => modal.classList.add('show'));
+
+        // ── פונקציות עזר ─────────────────────────────────────────────
+
+        // דחייה לפי מספר דקות
+        window._snoozePickerChoice = (minutes) => {
+            document.getElementById('snoozePicker')?.remove();
+
+            const alarmKey =
+                `${change.number}_${type}_${eventTime.toISOString()}`;
+            this.shownChangeAlarms.delete(alarmKey);
+
+            const targetTime = new Date(now.getTime() + minutes * 60 * 1000);
+
+            this._scheduleDelayedAlarm(
+                change, type, eventTime, targetTime, minutes
+            );
+
+            this._showSnoozeToastCustom(minutes, targetTime);
+        };
+
+        // דחייה לשעה ספציפית
+        window._snoozePickerCustomTime = () => {
+            const timeInput =
+                document.getElementById('snoozeCustomTime');
+            if (!timeInput || !timeInput.value) return;
+
+            const [hours, minutes] = timeInput.value.split(':').map(Number);
+
+            // בנה תאריך+שעה מהיום
+            const targetTime = new Date();
+            targetTime.setHours(hours, minutes, 0, 0);
+
+            // אם השעה כבר עברה היום - הצג שגיאה
+            if (targetTime <= now) {
+                const hint = document.querySelector('.snooze-custom-hint');
+                if (hint) {
+                    hint.style.color = '#ef4444';
+                    hint.textContent =
+                        '⚠️ השעה שבחרת כבר עברה, בחר שעה עתידית';
+                }
+                return;
+            }
+
+            document.getElementById('snoozePicker')?.remove();
+
+            const alarmKey =
+                `${change.number}_${type}_${eventTime.toISOString()}`;
+            this.shownChangeAlarms.delete(alarmKey);
+
+            const diffMinutesUntilTarget =
+                Math.round((targetTime.getTime() - now.getTime()) / 60000);
+
+            this._scheduleDelayedAlarm(
+                change, type, eventTime, targetTime, diffMinutesUntilTarget
+            );
+
+            this._showSnoozeToastCustom(
+                diffMinutesUntilTarget, targetTime, true
+            );
+        };
+    }
+
+    _scheduleDelayedAlarm(change, type, originalEventTime, targetTime, minutes) {
+        const delay = targetTime.getTime() - Date.now();
+        if (delay <= 0) return;
+
+        console.log(
+            `[Snooze] ${change.number}: תזכורת ב-` +
+            `${targetTime.toLocaleTimeString('he-IL')} ` +
+            `(בעוד ${minutes} דקות)`
+        );
+
         setTimeout(() => {
             const now = new Date();
             const diffMinutes =
-                (eventTime.getTime() - now.getTime()) / (1000 * 60);
-            if (change) {
-                this._showChangeAlarmPopup(change, type, eventTime, diffMinutes);
-            }
-        }, 5 * 60 * 1000);
+                (originalEventTime.getTime() - now.getTime()) / (1000 * 60);
 
-        // הצג הודעת אישור
-        this._showSnoozeToast(5);
+            this._showChangeAlarmPopup(
+                change, type, originalEventTime, diffMinutes
+            );
+        }, delay);
     }
 
-    /**
-     * מציג הודעת "נדחה" קצרה
-     */
-    _showSnoozeToast(minutes) {
+    _showSnoozeToastCustom(minutes, targetTime, isCustomTime = false) {
+        const pad = n => String(n).padStart(2, '0');
+        const timeStr =
+            `${pad(targetTime.getHours())}:${pad(targetTime.getMinutes())}`;
+
+        let message;
+        if (isCustomTime) {
+            message = `ההתראה נקבעה לשעה ${timeStr}`;
+        } else if (minutes < 60) {
+            message = `ההתראה נדחתה ב-${minutes} דקות (${timeStr})`;
+        } else {
+            const hours = Math.floor(minutes / 60);
+            const mins = minutes % 60;
+            message = mins > 0
+                ? `ההתראה נדחתה ב-${hours} שעות ו-${mins} דקות (${timeStr})`
+                : `ההתראה נדחתה ב-${hours} שעות (${timeStr})`;
+        }
+
+        // הסר toast קיים
+        document.querySelector('.change-alarm-snooze-toast')?.remove();
+
         const toast = document.createElement('div');
         toast.className = 'change-alarm-snooze-toast';
         toast.innerHTML = `
             <i class="fas fa-bell-slash"></i>
-            ההתראה נדחתה ב-${minutes} דקות
+            ${message}
         `;
         document.body.appendChild(toast);
 
@@ -474,7 +932,12 @@ class ChangesManager {
         setTimeout(() => {
             toast.classList.remove('show');
             setTimeout(() => toast.remove(), 400);
-        }, 3000);
+        }, 4000);
+    }
+
+    _showSnoozeToast(minutes) {
+        const targetTime = new Date(Date.now() + minutes * 60 * 1000);
+        this._showSnoozeToastCustom(minutes, targetTime);
     }
 
     // טעינת נתוני שינויים מהשרת
@@ -676,7 +1139,7 @@ class ChangesManager {
         // *** סנן מבוטלים ו-pending - לא משנה את this.changesData ***
         const visibleChanges = (this.changesData || []).filter(c => {
             const s = (c.status || '').toLowerCase().trim();
-            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין'].includes(s);
+            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין','rejected'].includes(s);
         });
 
         if (!visibleChanges || visibleChanges.length === 0) {
@@ -848,7 +1311,7 @@ class ChangesManager {
         // *** סנן מבוטלים ו-pending - שמור בנפרד ***
         const filteredChanges = (this.changesData || []).filter(c => {
             const s = (c.status || '').toLowerCase().trim();
-            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין'].includes(s);
+            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין','rejected'].includes(s);
         });
 
         // *** השתמש ב-filteredChanges לארגון לפי תאריך ***
@@ -905,22 +1368,65 @@ class ChangesManager {
 
     _organizeChangesByDateFiltered(changes) {
         const byDate = {};
+        // בדיקה אם יום עסקים (לא שישי/שבת)
+        const isBusinessDay = (date) => {
+            const dow = date.getDay();
+            return dow !== 5 && dow !== 6;
+        };
+        const isWeekendActivity = (startDate, endDate) => {
+            const startDow = startDate.getDay();
+
+            // רביעי, חמישי או שבת
+            const validStartDay = [3, 4, 5, 6].includes(startDow);
+
+            // משך בימים
+            const durationDays = (endDate - startDate) / (1000 * 60 * 60 * 24);
+
+            return validStartDay && durationDays < 4;
+        };
         (changes || []).forEach(change => {
-            const rawDate = this._getEffectiveStartTime(change);
-            const dateObj = this.parseDateString(rawDate);
-            if (!dateObj) return;
+            const startStr = this._getEffectiveStartTime(change);
+            const startDate = this.parseDateString(startStr);
+            if (!startDate) return;
 
-            const dateStr = this.formatDateString(
-                dateObj.getDate(),
-                dateObj.getMonth() + 1,
-                dateObj.getFullYear()
+            // תאריך סיום
+            const endStr = this._getEffectiveEndTime(change);
+            const endDate = endStr ? this.parseDateString(endStr) : null;
+
+            const startDay = new Date(
+                startDate.getFullYear(),
+                startDate.getMonth(),
+                startDate.getDate()
             );
+            const endDay = endDate
+                ? new Date(
+                    endDate.getFullYear(),
+                    endDate.getMonth(),
+                    endDate.getDate()
+                )
+                : startDay;
 
-            if (!byDate[dateStr]) byDate[dateStr] = [];
-            byDate[dateStr].push(change);
+            // הוסף לכל יום בטווח
+            const current = new Date(startDay);
+             while (current <= endDay) {
+                // *** דלג על שישי ושבת ***
+                if (isBusinessDay(current) || isWeekendActivity(startDay,endDay)) {
+                    const dateStr = this.formatDateString(
+                        current.getDate(),
+                        current.getMonth() + 1,
+                        current.getFullYear()
+                    );
+                    if (!byDate[dateStr]) byDate[dateStr] = [];
+                    if (!byDate[dateStr].find(x => x.number === change.number)) {
+                        byDate[dateStr].push(change);
+                    }
+                }
+                current.setDate(current.getDate() + 1);
+            }
         });
         return byDate;
     }
+    
     // -------------------------------------------------------
     // חיפוש
     // -------------------------------------------------------
@@ -1792,6 +2298,8 @@ class ChangesManager {
             : (change.source === 'NEW'
                 ? ""
                 : null);
+        const presenter = this.cleanPresenters(change.presenters || 'לא צויין');
+        const coordinator = this.cleanPresenters(change.changeCoordinator || '').trim();
 
         const popup = document.createElement('div');
         popup.id = 'changePopup';
@@ -1826,12 +2334,18 @@ class ChangesManager {
                     <span class="popup-value">
                        ${this.mapStatus(change.status) || 'לא צוין'}
                     </span>
-                </div>
+                </div>                
+                ${coordinator && coordinator !== presenter ? `
                 <div class="popup-row">
                     <span class="popup-label">מציגים:</span>
                     <span class="popup-value">
-                        ${this.cleanPresenters(change.presenters) || 'לא צוין'}
+                        ${coordinator}
                     </span>
+                </div>
+                ` : ''}
+                <div class="popup-row">
+                    <span class="popup-label">מתאם השינוי:</span>
+                    <span class="popup-value">${presenter}</span>
                 </div>
                 <div class="popup-row">
                     <span class="popup-label">הערות:</span>
@@ -2883,7 +3397,7 @@ class ChangesManager {
                 endDate: this._getEffectiveEndTime(change)
                     ? this.formatDateForDisplay(this._getEffectiveEndTime(change))
                     : '',
-                presenter: this.cleanPresenters(change.presenters || ''),
+                presenter: this.cleanPresenters(change.presenters || '').trim(),
                 executingTeam: change.executingTeam || '',
                 system: change.system || '',
                 status: this.mapStatus(change.status || ''),
@@ -3039,9 +3553,7 @@ class ChangesManager {
         // 2 ימי עסקים ראשונים
         let d = new Date(year, month, 1);
         while (firstBusinessDays.length < 2) {
-            if (isBusinessDay(d)) {
-                firstBusinessDays.push(d.getDate());
-            }
+            if (isBusinessDay(d)) firstBusinessDays.push(d.getDate());
             d.setDate(d.getDate() + 1);
         }
 
@@ -3049,13 +3561,39 @@ class ChangesManager {
         const lastDay = new Date(year, month + 1, 0).getDate();
         d = new Date(year, month, lastDay);
         while (lastBusinessDays.length < 2) {
-            if (isBusinessDay(d)) {
-                lastBusinessDays.push(d.getDate());
-            }
+            if (isBusinessDay(d)) lastBusinessDays.push(d.getDate());
             d.setDate(d.getDate() - 1);
         }
 
-        return new Set([...firstBusinessDays, ...lastBusinessDays]);
+        // *** שבועיים אחרונים של השנה ***
+        const endOfYearDays = new Set();
+
+        if (month === 11) { // דצמבר
+            const dec31 = new Date(year, 11, 31);
+
+            // תחילת השבוע שבו נמצא 31/12
+            const startOfLastWeek = new Date(dec31);
+            startOfLastWeek.setDate(dec31.getDate() - dec31.getDay());
+
+            // תחילת השבוע שקדם לו
+            const startOfPreviousWeek = new Date(startOfLastWeek);
+            startOfPreviousWeek.setDate(startOfPreviousWeek.getDate() - 7);
+
+            let curr = new Date(startOfPreviousWeek);
+
+            while (curr <= dec31) {
+                if (isBusinessDay(curr)) {
+                    endOfYearDays.add(curr.getDate());
+                }
+                curr.setDate(curr.getDate() + 1);
+            }
+        }
+
+        return new Set([
+            ...firstBusinessDays, 
+            ...lastBusinessDays,
+            ...endOfYearDays
+        ]);
     }
 
     _isFreezeDay(year, month, day) {
@@ -3140,7 +3678,7 @@ class ChangesManager {
         // *** סנן מבוטלים לפני ארגון ***
         const filtered = (this.changesData || []).filter(c => {
             const s = (c.status || '').toLowerCase().trim();
-            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין'].includes(s);
+            return !['cancelled', 'canceled', 'בוטל', 'pending', 'ממתין','rejected'].includes(s);
         });
         return this._organizeChangesByDateFiltered(filtered);
     }
@@ -3243,15 +3781,46 @@ class ChangesManager {
 
     startAutoRefresh() {
         this.stopAutoRefresh();
-        this.autoRefreshInterval = setInterval(() => {
-            this.loadCurrentView();
+        this.refreshInterval = setInterval(async () => {
+            const wasCabMode   = this.cabMode;
+            const savedIndex   = this.cabCurrentIndex;
+
+            if (wasCabMode && this.cabMode) {
+                this.cabCurrentIndex = Math.min(
+                    savedIndex,
+                    this.cabChanges.length - 1
+                );
+                this.renderCabView();
+            }
+
+            // *** הוסף: בדוק תזכורות בכל רענון ***
+            this.checkAndSendPreActivityReminders();
+
         }, this.AUTO_REFRESH_MINUTES * 60 * 1000);
+
+        // *** הוסף: טיימר נפרד לבדיקת תזכורות כל 5 דקות ***
+        // (יותר תדיר מהרענון הרגיל)
+        if (!this._reminderInterval) {
+            this._reminderInterval = setInterval(() => {
+                this.checkAndSendPreActivityReminders();
+            }, 5 * 60 * 1000);
+
+            // בדיקה ראשונה מיד
+            setTimeout(() => {
+                this.checkAndSendPreActivityReminders();
+            }, 10 * 1000);
+        }
     }
 
     stopAutoRefresh() {
-        if (this.autoRefreshInterval) {
-            clearInterval(this.autoRefreshInterval);
-            this.autoRefreshInterval = null;
+        if (this.refreshInterval) {
+            clearInterval(this.refreshInterval);
+            this.refreshInterval = null;
+        }
+        // *** הוסף: נקה גם טיימר תזכורות ***
+        if (this._reminderInterval) {
+            clearInterval(this._reminderInterval);
+            this._reminderInterval = null;
         }
     }
 }

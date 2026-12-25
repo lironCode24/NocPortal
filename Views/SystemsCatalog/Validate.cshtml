@@ -772,6 +772,176 @@
             font-size: 0.75rem;
         }
 
+        /* ══ People Picker ══ */
+
+        .vld-people-wrap {
+            position: relative;
+        }
+
+        .vld-people-dropdown {
+            position: absolute;
+            top: calc(100% + 4px);
+            right: 0;
+            left: 0;
+            z-index: 9999;
+            background: #1e1e2e;
+            border: 1px solid #6366f1;
+            border-radius: 8px;
+            overflow-y: auto;
+            max-height: 220px;
+            box-shadow: 0 8px 28px rgba(0,0,0,.6);
+        }
+
+        .vld-people-option {
+            padding: 9px 12px;
+            cursor: pointer;
+            border-bottom: 1px solid rgba(255,255,255,.04);
+            transition: background .12s;
+        }
+
+        .vld-people-option:hover {
+            background: rgba(99,102,241,.15);
+        }
+
+        .vld-people-empty {
+            padding: 12px;
+            color: #666;
+            text-align: center;
+        }
+/* ══ People Picker Autocomplete ══ */
+.vld-people-dropdown {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    left: 0;
+    z-index: 9999;
+    background: #1e1e2e;
+    border: 1px solid #6366f1;
+    border-radius: 8px;
+    overflow-y: auto;
+    max-height: 220px;
+    box-shadow: 0 8px 28px rgba(0,0,0,.6);
+    padding: 4px;
+}
+
+.vld-people-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(255,255,255,.04);
+    transition: background .12s;
+    font-size: 0.82rem;
+    color: #ccc;
+    user-select: none;
+}
+
+.vld-people-option:hover,
+.vld-people-option:focus {
+    background: rgba(99,102,241,.15);
+    color: #e0e0e0;
+}
+
+.vld-people-option-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    color: white;
+    font-size: 0.78rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.vld-people-option-name {
+    flex: 1;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.vld-people-empty {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px;
+    color: #555;
+    font-size: 0.8rem;
+    font-style: italic;
+}
+
+/* ── Multi People Tags ── */
+.vld-people-tags-container {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-height: 42px;
+    padding: 6px 10px;
+    background: #252535;
+    border: 1px solid #3a3a5a;
+    border-radius: 7px;
+    cursor: text;
+    transition: border-color 0.2s;
+}
+
+.vld-people-tags-container:focus-within {
+    border-color: #6366f1;
+    box-shadow: 0 0 0 2px rgba(99,102,241,0.15);
+}
+
+.vld-people-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    background: rgba(99,102,241,0.15);
+    border: 1px solid rgba(99,102,241,0.35);
+    border-radius: 8px;
+    color: #a5b4fc;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.vld-people-tag-remove {
+    background: none;
+    border: none;
+    color: #6366f1;
+    cursor: pointer;
+    font-size: 0.6rem;
+    padding: 1px 3px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    transition: all 0.15s;
+    line-height: 1;
+}
+
+.vld-people-tag-remove:hover {
+    background: rgba(239,68,68,0.2);
+    color: #fca5a5;
+}
+
+.vld-people-search-inline {
+    flex: 1;
+    min-width: 120px;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: #e0e0e0;
+    font-size: 0.82rem;
+    font-family: inherit;
+    padding: 2px 4px;
+}
+
+.vld-people-search-inline::placeholder { color: #444; }
     </style>
 </head>
 <body>
@@ -1108,6 +1278,360 @@
         const VALIDATION_TOKEN = '@Context.Request.RouteValues["id"]'; // הטוקן מה-URL
         let _toastTimer = null;
         let _originalData = null; // ← שמירת נתוני המקור לביטול שינויים
+        let _peopleCache = null;
+        
+        // ══════════════════════════════════════════════════════════════
+        // People Picker - מלא Autocomplete
+        // ══════════════════════════════════════════════════════════════
+        async function initPeoplePickers() {
+            const people = await loadPeopleList();
+
+            document.querySelectorAll('.vld-people-picker').forEach(input => {
+                const fieldKey    = input.dataset.fieldKey || '';
+                const isMultiple  = input.dataset.fieldType === 'multipeople' ||
+                                    input.dataset.peopleMultiple === 'true';
+                const wrapper     = input.closest('.vld-field') || input.parentElement;
+
+                // ─── הסתר את ה-input המקורי ───
+                input.style.display = 'none';
+
+                if (isMultiple) {
+                    _buildMultiPeoplePicker(wrapper, fieldKey, people, input.value || '');
+                } else {
+                    _buildSinglePeoplePicker(wrapper, fieldKey, people, input);
+                }
+            });
+        }
+
+        // ── Single People Picker ────────────────────────────────────────
+        function _buildSinglePeoplePicker(wrapper, fieldKey, people, originalInput) {
+            const currentVal = originalInput.value || '';
+            const isRequired = originalInput.dataset.required === 'true';
+
+            const pickerId = `vldPeoplePicker_${fieldKey}`;
+
+            // ─── הסר picker קיים ───
+            document.getElementById(pickerId)?.remove();
+
+            const container = document.createElement('div');
+            container.className = 'vld-people-wrap';
+            container.id        = pickerId;
+            container.style.position = 'relative';
+
+            container.innerHTML = `
+                <div style="position:relative;display:flex;align-items:center">
+                    <i class="fas fa-user" style="
+                        position:absolute;right:10px;
+                        color:#6366f1;font-size:0.75rem;
+                        pointer-events:none;z-index:1"></i>
+                    <input type="text"
+                        id="vldPeopleInput_${fieldKey}"
+                        class="vld-input"
+                        value="${escAttr(currentVal)}"
+                        placeholder="הקלד שם..."
+                        autocomplete="off"
+                        style="padding-right:30px;padding-left:28px"
+                        ${isRequired ? 'data-required="true"' : ''}/>
+                    <button type="button"
+                        id="vldPeopleClear_${fieldKey}"
+                        style="position:absolute;left:8px;
+                            background:none;border:none;color:#555;
+                            cursor:pointer;font-size:0.72rem;padding:2px 4px;
+                            border-radius:4px;transition:color 0.15s;
+                            display:${currentVal ? 'flex' : 'none'};
+                            align-items:center"
+                        onclick="_clearVldPeopleField('${fieldKey}')">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <div id="vldPeopleDropdown_${fieldKey}"
+                    class="vld-people-dropdown"
+                    style="display:none"></div>`;
+
+            // ─── הכנס לפני ה-input המוסתר ───
+            originalInput.parentNode.insertBefore(container, originalInput);
+
+            // ─── אירועי input ───
+            const textInput = container.querySelector(`#vldPeopleInput_${fieldKey}`);
+            textInput.addEventListener('input', () =>
+                _onVldPeopleInput(textInput, fieldKey, people, false, originalInput));
+            textInput.addEventListener('focus', () =>
+                _onVldPeopleInput(textInput, fieldKey, people, false, originalInput));
+            textInput.addEventListener('blur', () =>
+                setTimeout(() => _closeVldPeopleDropdown(fieldKey), 200));
+
+            // ─── סנכרן עם ה-hidden input המקורי ───
+            textInput.addEventListener('input', () => {
+                originalInput.value = textInput.value;
+                const clearBtn = document.getElementById(`vldPeopleClear_${fieldKey}`);
+                if (clearBtn) clearBtn.style.display = textInput.value ? 'flex' : 'none';
+            });
+        }
+
+        // ── Multi People Picker ─────────────────────────────────────────
+        function _buildMultiPeoplePicker(wrapper, fieldKey, people, currentValueStr) {
+            const currentValues = currentValueStr
+                ? currentValueStr.split(',').map(v => v.trim()).filter(Boolean)
+                : [];
+
+            const pickerId = `vldMultiPeoplePicker_${fieldKey}`;
+            document.getElementById(pickerId)?.remove();
+
+            const tagsHtml = currentValues.map(v => `
+                <span class="vld-people-tag" data-value="${escAttr(v)}">
+                    <i class="fas fa-user" style="font-size:0.6rem"></i>
+                    <span>${escHtml(v)}</span>
+                    <button type="button" class="vld-people-tag-remove"
+                            onclick="_removeVldPeopleTag('${fieldKey}', '${escAttr(v)}')">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </span>`).join('');
+
+            const container = document.createElement('div');
+            container.id    = pickerId;
+            container.innerHTML = `
+                <div class="vld-people-tags-container"
+                    id="vldPeopleTags_${fieldKey}">
+                    ${tagsHtml}
+                    <input type="text"
+                        id="vldPeopleInput_${fieldKey}"
+                        class="vld-people-search-inline"
+                        placeholder="הקלד שם..."
+                        autocomplete="off"/>
+                </div>
+                <div id="vldPeopleDropdown_${fieldKey}"
+                    class="vld-people-dropdown"
+                    style="display:none;position:absolute;
+                            top:calc(100% + 2px);right:0;left:0;z-index:9999"></div>
+                <input type="hidden"
+                    id="vldDynamic_${fieldKey}"
+                    class="vld-dynamic-field"
+                    data-field-key="${fieldKey}"
+                    value="${escAttr(currentValueStr)}"/>`;
+
+            container.style.position = 'relative';
+
+            // ─── מצא את ה-input המקורי והוסף לפניו ───
+            const originalInput = document.querySelector(
+                `#vldDynamic_${fieldKey}.vld-people-picker`
+            ) || wrapper.querySelector('.vld-people-picker');
+
+            if (originalInput) {
+                originalInput.parentNode.insertBefore(container, originalInput);
+                originalInput.style.display = 'none';
+            } else {
+                wrapper.appendChild(container);
+            }
+
+            // ─── אירועי input ───
+            const textInput = document.getElementById(`vldPeopleInput_${fieldKey}`);
+            if (textInput) {
+                textInput.addEventListener('input', () =>
+                    _onVldPeopleInput(textInput, fieldKey, people, true, null));
+                textInput.addEventListener('focus', () =>
+                    _onVldPeopleInput(textInput, fieldKey, people, true, null));
+                textInput.addEventListener('blur', () =>
+                    setTimeout(() => _closeVldPeopleDropdown(fieldKey), 200));
+            }
+        }
+
+        // ── פתיחת dropdown ──────────────────────────────────────────────
+        function _onVldPeopleInput(inputEl, fieldKey, people, isMultiple, originalInput) {
+            const term     = (inputEl.value || '').trim().toLowerCase();
+            const dropdown = document.getElementById(`vldPeopleDropdown_${fieldKey}`);
+            if (!dropdown) return;
+
+            if (!people || !people.length) {
+                dropdown.innerHTML = `
+                    <div class="vld-people-empty">
+                        <i class="fas fa-exclamation-circle" style="color:#f59e0b"></i>
+                        לא נמצאו עובדים
+                    </div>`;
+                dropdown.style.display = 'block';
+                return;
+            }
+
+            // ─── קבל ערכים קיימים ל-multi ───
+            let currentValues = new Set();
+            if (isMultiple) {
+                const hidden = document.getElementById(`vldDynamic_${fieldKey}`) ||
+                            document.querySelector(`input[type="hidden"][data-field-key="${fieldKey}"]`);
+                if (hidden?.value) {
+                    currentValues = new Set(
+                        hidden.value.split(',').map(v => v.trim()).filter(Boolean)
+                    );
+                }
+            }
+
+            // ─── סנן ───
+            const filtered = term.length < 1
+                ? people.slice(0, 50)
+                : people.filter(p => p.toLowerCase().includes(term)).slice(0, 30);
+
+            if (!filtered.length) {
+                dropdown.innerHTML = `
+                    <div class="vld-people-empty">
+                        <i class="fas fa-search" style="color:#555"></i>
+                        לא נמצאו תוצאות
+                    </div>`;
+                dropdown.style.display = 'block';
+                return;
+            }
+
+            dropdown.innerHTML = filtered.map(p => {
+                const isSelected = isMultiple && currentValues.has(p);
+                return `
+                <div class="vld-people-option ${isSelected ? 'vld-multiselect-selected' : ''}"
+                    data-name="${escAttr(p)}"
+                    onmousedown="event.preventDefault();
+                                _selectVldPerson('${fieldKey}', '${escAttr(p)}',
+                                                ${isMultiple})">
+                    <div class="vld-people-option-avatar">
+                        ${p.charAt(0).toUpperCase()}
+                    </div>
+                    <div class="vld-people-option-name">${escHtml(p)}</div>
+                    ${isSelected
+                        ? '<i class="fas fa-check" style="color:#6366f1;font-size:0.7rem;flex-shrink:0"></i>'
+                        : ''}
+                </div>`;
+            }).join('');
+
+            dropdown.style.display = 'block';
+        }
+
+        // ── בחר אדם ────────────────────────────────────────────────────
+        function _selectVldPerson(fieldKey, personName, isMultiple) {
+            if (!isMultiple) {
+                // ─── Single ───
+                const textInput = document.getElementById(`vldPeopleInput_${fieldKey}`);
+                if (textInput) {
+                    textInput.value = personName;
+                    // ─── סנכרן עם ה-hidden input המקורי ───
+                    const originalInput = document.querySelector(
+                        `.vld-people-picker[data-field-key="${fieldKey}"]`
+                    );
+                    if (originalInput) originalInput.value = personName;
+
+                    const clearBtn = document.getElementById(`vldPeopleClear_${fieldKey}`);
+                    if (clearBtn) clearBtn.style.display = 'flex';
+                }
+                _closeVldPeopleDropdown(fieldKey);
+                return;
+            }
+
+            // ─── Multi ───
+            const hidden = document.getElementById(`vldDynamic_${fieldKey}`) ||
+                        document.querySelector(`input[type="hidden"][data-field-key="${fieldKey}"]`);
+            const tagsContainer = document.getElementById(`vldPeopleTags_${fieldKey}`);
+            if (!hidden || !tagsContainer) return;
+
+            const currentValues = new Set(
+                (hidden.value || '').split(',').map(v => v.trim()).filter(Boolean)
+            );
+
+            if (currentValues.has(personName)) {
+                currentValues.delete(personName);
+            } else {
+                currentValues.add(personName);
+            }
+
+            hidden.value = [...currentValues].join(', ');
+
+            // ─── בנה מחדש את ה-tags ───
+            const searchInput = tagsContainer.querySelector('.vld-people-search-inline');
+            tagsContainer.innerHTML = '';
+
+            [...currentValues].forEach(name => {
+                const tag = document.createElement('span');
+                tag.className      = 'vld-people-tag';
+                tag.dataset.value  = name;
+                tag.innerHTML = `
+                    <i class="fas fa-user" style="font-size:0.6rem"></i>
+                    <span>${escHtml(name)}</span>
+                    <button type="button" class="vld-people-tag-remove"
+                            onclick="_removeVldPeopleTag('${fieldKey}', '${escAttr(name)}')">
+                        <i class="fas fa-times"></i>
+                    </button>`;
+                tagsContainer.appendChild(tag);
+            });
+
+            if (searchInput) {
+                tagsContainer.appendChild(searchInput);
+                searchInput.value = '';
+                searchInput.focus();
+            }
+
+            // ─── רענן dropdown ───
+            const people = _peopleCache || [];
+            _onVldPeopleInput(searchInput || tagsContainer, fieldKey, people, true, null);
+        }
+
+        // ── הסר tag ─────────────────────────────────────────────────────
+        function _removeVldPeopleTag(fieldKey, personName) {
+            const hidden = document.getElementById(`vldDynamic_${fieldKey}`) ||
+                        document.querySelector(`input[type="hidden"][data-field-key="${fieldKey}"]`);
+            const tagsContainer = document.getElementById(`vldPeopleTags_${fieldKey}`);
+            if (!hidden || !tagsContainer) return;
+
+            const currentValues = new Set(
+                (hidden.value || '').split(',').map(v => v.trim()).filter(Boolean)
+            );
+            currentValues.delete(personName);
+            hidden.value = [...currentValues].join(', ');
+
+            const tag = tagsContainer.querySelector(`[data-value="${CSS.escape(personName)}"]`);
+            if (tag) tag.remove();
+        }
+
+        // ── נקה שדה single ──────────────────────────────────────────────
+        function _clearVldPeopleField(fieldKey) {
+            const textInput = document.getElementById(`vldPeopleInput_${fieldKey}`);
+            if (textInput) {
+                textInput.value = '';
+                textInput.focus();
+            }
+            const originalInput = document.querySelector(
+                `.vld-people-picker[data-field-key="${fieldKey}"]`
+            );
+            if (originalInput) originalInput.value = '';
+
+            const clearBtn = document.getElementById(`vldPeopleClear_${fieldKey}`);
+            if (clearBtn) clearBtn.style.display = 'none';
+
+            _closeVldPeopleDropdown(fieldKey);
+        }
+
+        // ── סגור dropdown ────────────────────────────────────────────────
+        function _closeVldPeopleDropdown(fieldKey) {
+            const dropdown = document.getElementById(`vldPeopleDropdown_${fieldKey}`);
+            if (dropdown) dropdown.style.display = 'none';
+        }
+
+        async function loadPeopleList() {
+            if (_peopleCache)
+                return _peopleCache;
+
+            try {
+
+                const res = await fetch(
+                    '/PhoneDirectory/GetPeopleNames',
+                    {
+                        credentials: 'include'
+                    });
+
+                const people = await res.json();
+
+                _peopleCache = people || [];
+
+                return _peopleCache;
+
+            } catch (err) {
+
+                console.warn('loadPeopleList error:', err);
+
+                return [];
+            }
+        }
 
         function showToast(msg, type = 'info') {
             const t = document.getElementById('vldToast');
@@ -1434,13 +1958,18 @@
                 const key = el.dataset.fieldKey;
                 if (!key) return;
 
-                // ─── חפש ערך בכל המקומות ───
                 const val = system[key]
                     || system[key.charAt(0).toUpperCase() + key.slice(1)]
                     || system.dynamicFields?.[key]
                     || '';
 
                 if (!val) return;
+
+                // ─── People Picker - עדכן את ה-hidden input (הפיקר ייבנה מאוחר יותר) ───
+                if (el.classList.contains('vld-people-picker')) {
+                    el.value = val;  // ← ה-initPeoplePickers יקרא אחרי זה עם הערך הנכון
+                    return;
+                }
 
                 // ─── multiselect: hidden input + UI ───
                 if (el.type === 'hidden' && el.closest('.vld-multiselect-wrap')) {
@@ -1951,6 +2480,31 @@
                     el.parentNode.replaceChild(input, el);
                     return;
                 }
+
+                // ══════════════════════════════════════════════════════════════
+                // מקרה 7: השרת מגדיר people/multipeople
+                //         → החלף את ה-input ב-people picker
+                // ══════════════════════════════════════════════════════════════
+                if (fieldType === 'people' || fieldType === 'multipeople') {
+                    const isMultiple = fieldType === 'multipeople';
+
+                    // ─── החלף ל-input מוסתר עם class vld-people-picker ───
+                    const hiddenInput = document.createElement('input');
+                    hiddenInput.type      = 'text';
+                    hiddenInput.id        = elementId;
+                    hiddenInput.className = 'vld-input vld-people-picker';
+                    hiddenInput.dataset.fieldKey     = col.key;
+                    hiddenInput.dataset.peoplePicker = 'true';
+                    hiddenInput.dataset.fieldType    = fieldType;
+                    if (isMultiple) hiddenInput.dataset.peopleMultiple = 'true';
+                    hiddenInput.value        = currentVal;
+                    hiddenInput.style.display = 'none';
+
+                    if (el.dataset.field) hiddenInput.dataset.field = el.dataset.field;
+
+                    el.parentNode.replaceChild(hiddenInput, el);
+                    return;
+                }
             });
 
             // ══════════════════════════════════════════════════════════════
@@ -2076,8 +2630,36 @@
             const isRequired    = col.requiredInValidation === true;
             // ─── בנה input לפי סוג שדה ───
             let inputHtml = '';
+            if (fieldType === 'people') {
+                // ─── Single People Picker ───
+                inputHtml = `
+                    <input type="text"
+                        id="vldDynamic_${escHtml(col.key)}"
+                        class="vld-input vld-dynamic-field vld-people-picker"
+                        data-field-key="${escHtml(col.key)}"
+                        data-people-picker="true"
+                        data-field-type="people"
+                        placeholder="הקלד שם..."
+                        autocomplete="off"
+                        style="display:none"
+                        ${isRequired ? 'data-required="true"' : ''}/>`;
 
-            if (fieldType === 'select' && allowedValues.length > 0) {
+            } else if (fieldType === 'multipeople') {
+                // ─── Multi People Picker ───
+                inputHtml = `
+                    <input type="text"
+                        id="vldDynamic_${escHtml(col.key)}"
+                        class="vld-input vld-dynamic-field vld-people-picker"
+                        data-field-key="${escHtml(col.key)}"
+                        data-people-picker="true"
+                        data-field-type="multipeople"
+                        data-people-multiple="true"
+                        placeholder="הקלד שמות..."
+                        autocomplete="off"
+                        style="display:none"
+                        ${isRequired ? 'data-required="true"' : ''}/>`;
+
+            } else if (fieldType === 'select' && allowedValues.length > 0) {
                 // ─── Dropdown עם ערכים קבועים ───
                 const options = allowedValues
                     .map(v => `<option value="${escHtml(v)}">${escHtml(v)}</option>`)
@@ -2294,7 +2876,16 @@
                     if (!key || key === 'systemId') return;
 
                     let val = '';
-                    if (el.tagName === 'SELECT') {
+
+                    // ─── People Picker - קרא מה-hidden input (לא מה-text input הנסתר) ───
+                    if (el.type === 'hidden' && el.closest('[id^="vldMultiPeoplePicker_"]')) {
+                        val = el.value?.trim() ?? '';
+                    } else if (el.classList.contains('vld-people-picker') && el.style.display === 'none') {
+                        // ─── Single people: ה-text input הנראה מסנכרן לכאן ───
+                        val = el.value?.trim() ?? '';
+                    } else if (el.type === 'hidden') {
+                        val = el.value || '';
+                    } else if (el.tagName === 'SELECT') {
                         val = el.value || '';
                     } else if (el.tagName === 'TEXTAREA') {
                         val = el.value?.trim() ?? '';
@@ -2302,7 +2893,6 @@
                         val = el.value?.trim() ?? '';
                     }
 
-                    // ← אל תדרוס ערך קיים עם ריק
                     if (val || !(key in dynamicPayload)) {
                         dynamicPayload[key] = val;
                     }
@@ -2526,18 +3116,24 @@
         // ─── Auto-fill אוטומטי בעזיבת שדה המנהל ──────────
         document.getElementById('vldManager')
             ?.addEventListener('blur', e => {
-                const val = e.target.value?.trim();
-                if (val?.length >= 2) {
-                    autoFillOrgInfo(val);
-                }
+                const input = e.target;
+                setTimeout(() => {
+                    const val = input.value?.trim();
+                    if (val?.length >= 2) {
+                        autoFillOrgInfo(val);
+                    }
+                }, 1000);
             });
 
         // ── טען בעמוד ─────────────────────────────────────────
         // ─── טען במקביל: נתוני מערכת + ערכים דינמיים ───
-        // ─── טען בסדר נכון: שדות קודם, אחר כך נתונים ───
         loadDynamicOptions()
-        .then(() => loadValidationFields())
-        .then(() => loadSystem())
+            .then(() => loadValidationFields())
+            .then(() => loadSystem())
+            .then(async () => {
+                // ── לאחר שהנתונים מולאו - בנה את ה-people pickers עם ערכים נכונים ──
+                await initPeoplePickers();
+            })
         .then(() => {
             // ─── לאחר טעינת הכל - ודא שהערכים מוגדרים נכון ───
             document.querySelectorAll('.vld-dynamic-select')

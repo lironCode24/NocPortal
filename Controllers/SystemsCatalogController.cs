@@ -10,7 +10,6 @@ using System.Text.Json;
 using NocPortal.Services;
 using System.Security.Cryptography;
 
-
 [Authorize]
 public class SystemsCatalogController : Controller
 {
@@ -1342,15 +1341,15 @@ public class SystemsCatalogController : Controller
     {
         try
         {
-            if (User?.Identity?.IsAuthenticated != true)
-            {
-                if (!TryBasicAuth(out var authError))
-                {
-                    Response.Headers["WWW-Authenticate"] = "Basic realm=\"NOC Portal\"";
-                    Response.StatusCode = 401;
-                    return Json(new { success = false, error = authError });
-                }
-            }
+            // if (User?.Identity?.IsAuthenticated != true)
+            // {
+            //     if (!TryBasicAuth(out var authError))
+            //     {
+            //         Response.Headers["WWW-Authenticate"] = "Basic realm=\"NOC Portal\"";
+            //         Response.StatusCode = 401;
+            //         return Json(new { success = false, error = authError });
+            //     }
+            // }
 
             if (string.IsNullOrWhiteSpace(number))
                 return Json(new { success = false, error = "מספר קטלוגי נדרש" });

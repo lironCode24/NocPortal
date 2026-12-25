@@ -2500,7 +2500,7 @@ class AlertsManager {
                     </label>
                     <input id="bulkMailCc"
                            type="text"
-                           value="noc@menora.co.il"
+                           value="noc@menoramivt.co.il"
                            style="
                                width: 100%;
                                padding: 9px 12px;
@@ -2587,7 +2587,7 @@ class AlertsManager {
                             </div>
                             <div id="bulkPreviewCcLine">
                                 <strong>CC:</strong>
-                                <span>noc@menora.co.il</span>
+                                <span>noc@menoramivt.co.il</span>
                             </div>
                             <div id="bulkPreviewSubjectLine">
                                 <strong>נושא:</strong>
@@ -3474,7 +3474,7 @@ class AlertsManager {
                 </label>
                 <input id="reminderGlobalCc"
                     type="text"
-                    value="noc@menora.co.il;talyoh@menoramivt.co.il"
+                    value="noc@menoramivt.co.il;talyoh@menoramivt.co.il"
                     style="
                         flex:1;
                         min-width:200px;
@@ -7461,7 +7461,7 @@ class AlertsManager {
             const username = (data.username || '').toLowerCase();
 
             // בדוק אם שם המשתמש מכיל "robota"
-            this._isRobota = username.includes('robota');
+            this._isRobota = username.includes('robota') || username.includes('mafil') ;
             this._isRobotaChecked = true;
 
             return this._isRobota;
@@ -7991,7 +7991,7 @@ class AlertsManager {
             if (!alert) throw new Error('התראה לא נמצאה');
 
             const subject = `Problem: ${alert.host} - ${alert.message}`;
-            const cc = 'noc@menora.co.il';
+            const cc = 'noc@menoramivt.co.il';
 
             // הבאקאנד בונה את הגוף — שלח רק subject + cc
             this._openMailEditPopup(alert, subject, cc);

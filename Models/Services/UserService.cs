@@ -496,6 +496,51 @@ namespace NocPortal.Services
                     StringComparison.OrdinalIgnoreCase));
         }
 
+        // ══════════════════════════════════════════════════════════════
+        // יצירת משתמש SSO אוטומטית (ללא סיסמה, Role=Dashboard)
+        // ══════════════════════════════════════════════════════════════
+        public (bool success, string message) CreateSsoUser(
+            string username,
+            string role = "Dashboard",string displayName = "")
+        {
+            try
+            {
+                // ── בדוק שלא קיים כבר ────────────────────────────────
+                if (GetUserByUsername(username) != null)
+                    return (true, "משתמש כבר קיים");
+
+                var users = ReadUsers();
+
+                var newUser = new AppUser
+                {
+                    Id                   = Guid.NewGuid().ToString(),
+                    Username             = username,
+                    DisplayName          = !string.IsNullOrWhiteSpace(displayName) ? displayName : username,
+                    Email                = null,
+                    Role                 = UserRole.Dashboard,  // תמיד Dashboard
+                    IsApproved           = true,                // מאושר אוטומטית
+                    MustChangePassword   = false,
+                    CreatedAt            = DateTime.UtcNow,
+                    PasswordHash         = "",                  // SSO - אין סיסמה
+                    AllowedDashboards    = new List<string>()
+                };
+
+                users.Add(newUser);
+                WriteUsers(users);
+
+                _logger.LogInformation(
+                    "משתמש SSO חדש נוצר אוטומטית: {Username}", username);
+
+                return (true, "משתמש SSO נוצר בהצלחה");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "שגיאה ביצירת משתמש SSO: {Username}", username);
+                return (false, ex.Message);
+            }
+        }
+
         // ── Edit User - עדכון פרטי משתמש ──────────────────────────────
         public (bool success, string message) EditUser(
             string userId,

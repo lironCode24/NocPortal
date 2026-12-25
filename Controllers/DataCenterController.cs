@@ -738,7 +738,7 @@ public class DataCenterController : Controller
 
             var positionsWithConnections = new HashSet<int>();
 
-            // ── סריקת כל קבצי החיבורים של הארון ──
+            // ── סריקת קבצי חיבורים בלבד ──
             string connPattern =
                 $"connections_{dataCenterType}_{rackId}_*.json";
 
@@ -747,18 +747,13 @@ public class DataCenterController : Controller
                 foreach (var file in Directory.GetFiles(
                     _connectionsFolderPath, connPattern))
                 {
-                    // חלץ את ה-startPosition משם הקובץ
-                    // פורמט: connections_PT_B1_5.json  → 5
                     string fileName = Path.GetFileNameWithoutExtension(file);
                     string[] parts  = fileName.Split('_');
 
-                    // parts[0]=connections, parts[1]=PT/RG,
-                    // parts[2]=rackId (יכול להכיל מקפים), parts[last]=position
                     if (parts.Length >= 4 &&
                         int.TryParse(parts[^1], out int pos) &&
                         pos > 0)
                     {
-                        // בדוק שיש תוכן בקובץ (לא ריק)
                         try
                         {
                             string json = System.IO.File.ReadAllText(file);
@@ -771,42 +766,6 @@ public class DataCenterController : Controller
                 }
             }
 
-            // ── סריקת קבצי הזנות חשמל ──
-            string feedsPattern =
-                $"powerfeeds_{dataCenterType}_{rackId}_*.json";
-
-            if (Directory.Exists(_connectionsFolderPath))
-            {
-                foreach (var file in Directory.GetFiles(
-                    _connectionsFolderPath, feedsPattern))
-                {
-                    string fileName = Path.GetFileNameWithoutExtension(file);
-                    string[] parts  = fileName.Split('_');
-
-                    // parts[0]=powerfeeds, parts[1]=PT/RG,
-                    // parts[2]=rackId, parts[last]=position
-                    if (parts.Length >= 4 &&
-                        int.TryParse(parts[^1], out int pos) &&
-                        pos > 0)
-                    {
-                        try
-                        {
-                            string json = System.IO.File.ReadAllText(file);
-                            var feeds   = JsonSerializer
-                                .Deserialize<List<PowerFeed>>(json,
-                                    new JsonSerializerOptions
-                                    {
-                                        PropertyNameCaseInsensitive = true
-                                    })
-                                ?? new List<PowerFeed>();
-
-                            if (feeds.Count > 0)
-                                positionsWithConnections.Add(pos);
-                        }
-                        catch { /* דלג על קבצים פגומים */ }
-                    }
-                }
-            }
 
             return Ok(new
             {
@@ -1923,14 +1882,22 @@ public class DataCenterController : Controller
             if (string.IsNullOrEmpty(request.NewRackId))
                 request.NewRackId = request.RackId;
 
+            // תמיכה בשינוי אתר
+            if (string.IsNullOrEmpty(request.NewDataCenterType))
+                request.NewDataCenterType = request.DataCenterType;
+
             bool isMovingToNewRack = !string.Equals(
                 request.RackId, request.NewRackId, 
                 StringComparison.OrdinalIgnoreCase);
 
-            // טעינת נתונים עדכניים מהקאש
-            var racksData = LoadRacksDataFromExcel(request.DataCenterType);
+            bool isMovingToNewSite = !string.Equals(
+                request.DataCenterType, request.NewDataCenterType,
+                StringComparison.OrdinalIgnoreCase);
 
-            if (!racksData.TryGetValue(request.RackId, out var sourceRackData))
+            // טעינת נתוני אתר המקור
+            var sourceRacksData = LoadRacksDataFromExcel(request.DataCenterType);
+
+            if (!sourceRacksData.TryGetValue(request.RackId, out var sourceRackData))
             {
                 return NotFound(new { success = false, 
                     error = $"Rack {request.RackId} not found" });
@@ -1958,28 +1925,42 @@ public class DataCenterController : Controller
             // הסרה מהארון המקורי
             sourceRackData.RemoveAt(indexToRemove);
 
-            // בדיקת זמינות בארון היעד
-            // (אחרי הסרה מהמקור - כך שאם אותו ארון, המיקום המקורי פנוי)
+            // טעינת נתוני אתר היעד (יכול להיות שונה)
+            Dictionary<string, List<object>> targetRacksData;
             List<object> targetRackData;
-            if (isMovingToNewRack)
+
+            if (isMovingToNewSite)
             {
-                if (!racksData.TryGetValue(request.NewRackId, out targetRackData))
+                // מעבר בין אתרים - טען נתוני אתר היעד
+                targetRacksData = LoadRacksDataFromExcel(request.NewDataCenterType);
+            }
+            else
+            {
+                targetRacksData = sourceRacksData;
+            }
+
+            if (isMovingToNewRack || isMovingToNewSite)
+            {
+                if (!targetRacksData.TryGetValue(request.NewRackId, out targetRackData))
                 {
                     targetRackData = new List<object>();
-                    racksData[request.NewRackId] = targetRackData;
+                    targetRacksData[request.NewRackId] = targetRackData;
                 }
             }
             else
             {
                 targetRackData = sourceRackData;
             }
+            string siteDisplayName = GetSiteDisplayName(request.NewDataCenterType);
+            string rackDisplayName = GetRackDisplayName(request.NewRackId, request.NewDataCenterType);
 
+            // בדיקת זמינות בארון היעד
             bool isSpaceAvailable = IsUPositionAvailable(
                 request.NewRackId,
-                request.DataCenterType,
+                request.NewDataCenterType,
                 request.NewStartPosition,
                 request.NewSizeUnits,
-                targetRackData); // בדיקה על הנתונים אחרי ההסרה
+                targetRackData);
 
             if (!isSpaceAvailable)
             {
@@ -1987,16 +1968,14 @@ public class DataCenterController : Controller
                 sourceRackData.Insert(indexToRemove, new EquipmentItem
                 {
                     StartPosition = request.OriginalStartPosition,
-                    SizeUnits     = GetIntProperty(
-                        sourceRackData.Count > indexToRemove 
-                            ? sourceRackData[indexToRemove] 
-                            : new EquipmentItem(), "size_units"),
+                    SizeUnits     = 1,
                     Equipment     = request.OriginalEquipment,
                     Type          = DetermineEquipmentType(request.OriginalEquipment)
                 });
                 int topPos = request.NewStartPosition + request.NewSizeUnits - 1;
+
                 return BadRequest(new { success = false, 
-                    error = $"מיקום U{request.NewStartPosition}–U{topPos} בארון {request.NewRackId} תפוס" });
+                    error = $"מיקום U{request.NewStartPosition}–U{topPos} בארון {rackDisplayName} תפוס" });
             }
 
             // הוספה לארון היעד
@@ -2016,22 +1995,1210 @@ public class DataCenterController : Controller
                 request.NewRackId,   request.NewStartPosition, 
                 request.NewEquipment);
 
-            // שמירה - מעדכן את הקאש עם כל הנתונים
-            SaveRacksData(request.DataCenterType, racksData);
+            // שמירת שני האתרים
+            SaveRacksData(request.DataCenterType, sourceRacksData);
+
+            if (isMovingToNewSite)
+            {
+                SaveRacksData(request.NewDataCenterType, targetRacksData);
+            }
 
             return Ok(new { 
                 success = true, 
-                movedToNewRack = isMovingToNewRack,
+                movedToNewRack = isMovingToNewRack || isMovingToNewSite,
+                movedToNewSite = isMovingToNewSite,
                 newRackId = request.NewRackId,
-                message = isMovingToNewRack 
-                    ? $"הציוד הועבר בהצלחה לארון {request.NewRackId}" 
-                    : "הציוד עודכן בהצלחה"
+                newDataCenterType = request.NewDataCenterType,
+                message = isMovingToNewSite
+                    ? $"הציוד הועבר בהצלחה לארון {rackDisplayName} באתר {siteDisplayName}"
+                    : isMovingToNewRack 
+                        ? $"הציוד הועבר בהצלחה לארון {rackDisplayName}" 
+                        : "הציוד עודכן בהצלחה"
             });
         }
         catch (Exception ex)
         {
             return BadRequest(new { success = false, error = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// העתקת ציוד - יצירת עותק חדש (לא מוחק את המקור)
+    /// תומך בהעתקה בתוך אותו אתר ובין אתרים
+    /// </summary>
+    [HttpPost]
+    public IActionResult CopyEquipment([FromBody] CopyEquipmentRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(request.SourceRackId)         ||
+                string.IsNullOrEmpty(request.SourceDataCenterType) ||
+                string.IsNullOrEmpty(request.TargetRackId)         ||
+                string.IsNullOrEmpty(request.TargetDataCenterType) ||
+                request.SourceStartPosition <= 0                   ||
+                request.TargetStartPosition <= 0                   ||
+                request.TargetSizeUnits     <= 0)
+            {
+                return BadRequest(new { success = false, 
+                    error = "Missing required parameters" });
+            }
+
+            // טעינת אתר המקור
+            var sourceRacksData = LoadRacksDataFromExcel(request.SourceDataCenterType);
+
+            if (!sourceRacksData.TryGetValue(request.SourceRackId, out var sourceRackData))
+                return NotFound(new { success = false, 
+                    error = $"Rack {request.SourceRackId} not found" });
+
+            // מציאת הציוד המקורי
+            EquipmentItem? sourceItem = null;
+            foreach (var obj in sourceRackData)
+            {
+                int pos = GetIntProperty(obj, "startPosition");
+                string nm = GetStringProperty(obj, "equipment");
+                if (pos == request.SourceStartPosition &&
+                    string.Equals(nm, request.SourceEquipment,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    sourceItem = new EquipmentItem
+                    {
+                        StartPosition = pos,
+                        SizeUnits     = GetIntProperty(obj, "size_units"),
+                        Equipment     = nm,
+                        Type          = GetStringProperty(obj, "type")
+                    };
+                    break;
+                }
+            }
+
+            if (sourceItem == null)
+                return NotFound(new { success = false, 
+                    error = "Equipment not found in source rack" });
+
+            // טעינת אתר היעד (יכול להיות שונה)
+            Dictionary<string, List<object>> targetRacksData;
+
+            bool isCrossSite = !string.Equals(
+                request.SourceDataCenterType,
+                request.TargetDataCenterType,
+                StringComparison.OrdinalIgnoreCase);
+
+            string siteDisplayName = GetSiteDisplayName(request.TargetDataCenterType);
+            string rackDisplayName = GetRackDisplayName(request.TargetRackId, request.TargetDataCenterType);
+
+            if (isCrossSite)
+                targetRacksData = LoadRacksDataFromExcel(request.TargetDataCenterType);
+            else
+                targetRacksData = sourceRacksData;
+
+            if (!targetRacksData.TryGetValue(request.TargetRackId, out var targetRackData))
+            {
+                targetRackData = new List<object>();
+                targetRacksData[request.TargetRackId] = targetRackData;
+            }
+
+            // בדיקת זמינות
+            bool isSpaceAvailable = IsUPositionAvailable(
+                request.TargetRackId,
+                request.TargetDataCenterType,
+                request.TargetStartPosition,
+                request.TargetSizeUnits,
+                targetRackData);
+
+            if (!isSpaceAvailable)
+            {
+                int topPos = request.TargetStartPosition + request.TargetSizeUnits - 1;
+                return BadRequest(new { success = false, 
+                    error = $"מיקום U{request.TargetStartPosition}–U{topPos} בארון {rackDisplayName} תפוס" });
+            }
+
+            // יצירת העותק
+            string targetEquipmentName = string.IsNullOrEmpty(request.TargetEquipment)
+                ? sourceItem.Equipment
+                : request.TargetEquipment;
+
+            targetRackData.Add(new EquipmentItem
+            {
+                StartPosition = request.TargetStartPosition,
+                SizeUnits     = request.TargetSizeUnits,
+                Equipment     = targetEquipmentName,
+                Type          = DetermineEquipmentType(targetEquipmentName)
+            });
+
+            // שמירה
+            if (isCrossSite)
+            {
+                SaveRacksData(request.TargetDataCenterType, targetRacksData);
+            }
+            else
+            {
+                SaveRacksData(request.SourceDataCenterType, sourceRacksData);
+            }
+
+            return Ok(new { 
+                success = true, 
+                isCrossSite,
+                targetRackId = request.TargetRackId,
+                targetDataCenterType = request.TargetDataCenterType,
+                message = isCrossSite
+                    ? $"הציוד הועתק בהצלחה לארון {rackDisplayName} באתר {siteDisplayName}"
+                    : $"הציוד הועתק בהצלחה לארון {rackDisplayName}"
+            });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// מחזיר שם תצוגה לאתר (DataCenterType)
+    /// </summary>
+    private string GetSiteDisplayName(string dataCenterType)
+    {
+        if (string.IsNullOrEmpty(dataCenterType))
+            return dataCenterType ?? "";
+
+        // בדוק אם זה אתר דינמי (layout:xxx)
+        if (dataCenterType.StartsWith("layout:", 
+                StringComparison.OrdinalIgnoreCase))
+        {
+            // נסה לקחת שם מה-RoomLayouts
+            string roomId = dataCenterType.Substring("layout:".Length);
+            var rooms = _roomLayouts.GetRooms();
+            var room = rooms.FirstOrDefault(r => 
+                string.Equals(r.Id, roomId, 
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (room != null && !string.IsNullOrEmpty(room.SiteName))
+                return room.SiteName;
+
+            return roomId; // fallback לID
+        }
+
+        // אתרים קלאסיים
+        return dataCenterType switch
+        {
+            "RG" => "רמת גן",
+            "PT" => "פתח תקווה",
+            _    => dataCenterType
+        };
+    }
+
+    /// <summary>
+    /// מחזיר שם תצוגה לארון (RackId)
+    /// אם יש שם מוגדר ב-RoomLayouts - מחזיר אותו,
+    /// אחרת מחזיר את ה-ID
+    /// </summary>
+    private string GetRackDisplayName(string rackId, string dataCenterType)
+    {
+        if (string.IsNullOrEmpty(rackId))
+            return rackId ?? "";
+
+        try
+        {
+            // נסה לקחת שם מה-RoomLayouts
+            var rooms = _roomLayouts.GetRooms();
+
+            foreach (var room in rooms)
+            {
+                if (room.Rows == null) continue;
+
+                foreach (var row in room.Rows)
+                {
+                    if (row.Racks == null) continue;
+
+                    foreach (var rack in row.Racks)
+                    {
+                        if (string.Equals(rack.Id, rackId,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            // יש שם מוגדר - החזר אותו
+                            if (!string.IsNullOrEmpty(rack.Label))
+                                return rack.Label;
+
+                            // אין שם - החזר את ה-ID
+                            return rackId;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[GetRackDisplayName] Error: {ex.Message}");
+        }
+
+        // fallback - החזר את ה-ID
+        return rackId;
+    }
+
+    /// <summary>
+    /// העתקת ארון שלם - כל הציודים עוברים לאותם U בארון היעד
+    /// תומך בהעתקה בתוך אותו אתר ובין אתרים
+    /// </summary>
+    [HttpPost]
+    public IActionResult CopyRack([FromBody] CopyRackRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(request.SourceRackId)         ||
+                string.IsNullOrEmpty(request.SourceDataCenterType) ||
+                string.IsNullOrEmpty(request.TargetRackId)         ||
+                string.IsNullOrEmpty(request.TargetDataCenterType))
+            {
+                return BadRequest(new { success = false, 
+                    error = "Missing required parameters" });
+            }
+
+            if (string.Equals(request.SourceRackId, request.TargetRackId,
+                StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(request.SourceDataCenterType, request.TargetDataCenterType,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest(new { success = false,
+                    error = "ארון המקור וארון היעד זהים" });
+            }
+
+            // טעינת נתוני אתר המקור
+            var sourceRacksData = LoadRacksDataFromExcel(request.SourceDataCenterType);
+
+            if (!sourceRacksData.TryGetValue(request.SourceRackId, out var sourceRackData)
+                || sourceRackData.Count == 0)
+            {
+                return NotFound(new { success = false, 
+                    error = $"ארון {GetRackDisplayName(request.SourceRackId, request.SourceDataCenterType)} ריק או לא נמצא" });
+            }
+
+            bool isCrossSite = !string.Equals(
+                request.SourceDataCenterType,
+                request.TargetDataCenterType,
+                StringComparison.OrdinalIgnoreCase);
+
+            string rackDisplayName = GetRackDisplayName(request.TargetRackId, request.TargetDataCenterType);
+            // טעינת נתוני אתר היעד
+            Dictionary<string, List<object>> targetRacksData;
+
+            if (isCrossSite)
+                targetRacksData = LoadRacksDataFromExcel(request.TargetDataCenterType);
+            else
+                targetRacksData = sourceRacksData;
+
+            // הגנה: אם ארון היעד לא ריק ולא מאושר דריסה - שגיאה
+            if (targetRacksData.TryGetValue(request.TargetRackId, out var existingTarget)
+                && existingTarget.Count > 0
+                && !request.OverwriteTarget)
+            {
+                
+                return BadRequest(new { success = false,
+                    error = $"ארון {rackDisplayName} כבר מכיל ציוד. שלח overwriteTarget=true לאישור דריסה.",                    
+                    requiresConfirmation = true,
+                    existingCount = existingTarget.Count
+                });
+            }
+
+            // יצירת רשימת הציודים החדשה (עותק מדויק)
+            var newRackData = new List<object>();
+
+            // ── בדיקת חפיפות אם לא אמור לדרוס ──
+            if (!request.OverwriteTarget &&
+                targetRacksData.TryGetValue(request.TargetRackId, out var existTarget) &&
+                existTarget.Count > 0)
+            {
+                // בדוק אם יש חפיפות ספציפיות
+                var conflictDetails = new List<string>();
+                
+                foreach (var srcObj in sourceRackData)
+                {
+                    int srcStart = GetIntProperty(srcObj, "startPosition");
+                    int srcSize  = GetIntProperty(srcObj, "size_units");
+                    if (srcSize <= 0) srcSize = 1;
+                    int srcEnd   = srcStart + srcSize - 1;
+                    
+                    foreach (var tgtObj in existTarget)
+                    {
+                        int tgtStart = GetIntProperty(tgtObj, "startPosition");
+                        int tgtSize  = GetIntProperty(tgtObj, "size_units");
+                        if (tgtSize <= 0) tgtSize = 1;
+                        int tgtEnd   = tgtStart + tgtSize - 1;
+                        
+                        if (srcStart <= tgtEnd && srcEnd >= tgtStart)
+                        {
+                            string srcName = GetStringProperty(srcObj, "equipment");
+                            string tgtName = GetStringProperty(tgtObj, "equipment");
+                            conflictDetails.Add(
+                                $"U{srcStart}-U{srcEnd}: \"{srcName}\" " +
+                                $"חופף עם \"{tgtName}\"");
+                        }
+                    }
+                }
+                
+                if (conflictDetails.Count > 0)
+                {
+                    return BadRequest(new
+                    {
+                        success              = false,
+                        requiresConfirmation = true,
+                        existingCount        = existTarget.Count,
+                        conflictCount        = conflictDetails.Count,
+                        conflicts            = conflictDetails.Take(5).ToList(),
+                        error = $"נמצאו {conflictDetails.Count} חפיפות בארון היעד"
+                    });
+                }
+            }
+
+            foreach (var obj in sourceRackData)
+            {
+                int startPos = GetIntProperty(obj, "startPosition");
+                int sizeUnits = GetIntProperty(obj, "size_units");
+                string equipment = GetStringProperty(obj, "equipment");
+                string type = GetStringProperty(obj, "type");
+
+                if (sizeUnits <= 0) sizeUnits = 1;
+                if (string.IsNullOrEmpty(type))
+                    type = DetermineEquipmentType(equipment);
+
+                newRackData.Add(new EquipmentItem
+                {
+                    StartPosition = startPos,
+                    SizeUnits     = sizeUnits,
+                    Equipment     = equipment,
+                    Type          = type
+                });
+            }
+
+            // שמירה בארון היעד
+            targetRacksData[request.TargetRackId] = newRackData;
+
+            if (isCrossSite)
+            {
+                SaveRacksData(request.TargetDataCenterType, targetRacksData);
+            }
+            else
+            {
+                SaveRacksData(request.SourceDataCenterType, sourceRacksData);
+            }
+
+            string siteDisplayName = GetSiteDisplayName(request.TargetDataCenterType);
+
+            return Ok(new { 
+                success = true,
+                isCrossSite,
+                copiedCount = newRackData.Count,
+                sourceRackId = request.SourceRackId,
+                targetRackId = request.TargetRackId,
+                targetDataCenterType = request.TargetDataCenterType,
+                message = isCrossSite
+                    ? $"הארון הועתק בהצלחה: {newRackData.Count} ציודים הועתקו לארון {rackDisplayName} באתר {siteDisplayName}"
+                    : $"הארון הועתק בהצלחה: {newRackData.Count} ציודים הועתקו לארון {rackDisplayName}"
+            });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// העלאת קובץ אקסל לארון ספציפי - מחזיר תצוגה מקדימה לפני שמירה
+    /// </summary>
+    [HttpPost]
+    public async Task<IActionResult> UploadRackExcel()
+    {
+        try
+        {
+            if (Request.Form.Files.Count == 0)
+                return BadRequest(new { success = false,
+                    error = "לא נמצא קובץ בבקשה" });
+
+            var file           = Request.Form.Files[0];
+            string rackId      = Request.Form["rackId"];
+            string dcType      = Request.Form["dataCenterType"];
+            bool   saveNow     = Request.Form["saveNow"] == "true"; // ← חדש
+
+            if (string.IsNullOrEmpty(rackId) || string.IsNullOrEmpty(dcType))
+                return BadRequest(new { success = false,
+                    error = "חסרים פרמטרים: rackId, dataCenterType" });
+
+            bool isExcel = file.FileName.EndsWith(".xlsx",
+                            StringComparison.OrdinalIgnoreCase) ||
+                        file.FileName.EndsWith(".xls",
+                            StringComparison.OrdinalIgnoreCase);
+            bool isCsv   = file.FileName.EndsWith(".csv",
+                            StringComparison.OrdinalIgnoreCase);
+
+            if (!isExcel && !isCsv)
+                return BadRequest(new { success = false,
+                    error = "פורמט קובץ לא נתמך. יש להעלות Excel (.xlsx/.xls) או CSV" });
+
+            if (file.Length > 5 * 1024 * 1024)
+                return BadRequest(new { success = false,
+                    error = "הקובץ גדול מדי (מקסימום 5MB)" });
+
+            string tempFilePath = Path.Combine(
+                Path.GetTempPath(),
+                $"rack_upload_{Guid.NewGuid()}{Path.GetExtension(file.FileName)}");
+
+            try
+            {
+                await using (var stream = new FileStream(tempFilePath, FileMode.Create))
+                    await file.CopyToAsync(stream);
+
+                List<EquipmentItem> parsedItems;
+
+                if (isCsv)
+                    parsedItems = ParseRackEquipmentFromCsv(tempFilePath);
+                else
+                    parsedItems = ParseRackEquipmentFromExcel(
+                        tempFilePath, rackId,
+                        GetRackDisplayName(rackId, dcType));
+
+                if (parsedItems.Count == 0)
+                    return BadRequest(new { success = false,
+                        error = "הקובץ ריק או לא מכיל נתונים תקינים." });
+
+                var overlapError = ValidateNoInternalOverlaps(parsedItems, rackId);
+                if (overlapError != null)
+                    return BadRequest(new { success = false, error = overlapError });
+
+                int uLimit = _roomLayouts.GetUSize(rackId);
+                var outOfRange = parsedItems.Where(item =>
+                    item.StartPosition < 1 ||
+                    item.StartPosition + item.SizeUnits - 1 > uLimit).ToList();
+
+                if (outOfRange.Count > 0)
+                {
+                    var names = outOfRange
+                        .Select(i => $"\"{i.Equipment}\" " +
+                                    $"(U{i.StartPosition}–" +
+                                    $"U{i.StartPosition + i.SizeUnits - 1})")
+                        .Take(3);
+                    return BadRequest(new { success = false,
+                        error = $"ציודים חורגים מגבולות הארון ({uLimit}U): " +
+                                $"{string.Join(", ", names)}" });
+                }
+
+                // ── אם saveNow=false → החזר תצוגה מקדימה בלבד ──
+                if (!saveNow)
+                {
+                    return Ok(new
+                    {
+                        success     = true,
+                        previewOnly = true,              // ← סימון שזו תצוגה מקדימה
+                        count       = parsedItems.Count,
+                        rackId,
+                        uLimit,
+                        equipment   = parsedItems,
+                        message     = $"זוהו {parsedItems.Count} ציודים - אשר לשמירה"
+                    });
+                }
+
+                // ── saveNow=true → שמור ──
+                if (dcType.StartsWith("layout:", StringComparison.OrdinalIgnoreCase))
+                    OverwriteRackInLayoutCache(dcType, rackId, parsedItems);
+                else
+                {
+                    var racksData = LoadRacksDataFromExcel(dcType);
+                    racksData[rackId] = parsedItems.Cast<object>().ToList();
+                    SaveRacksData(dcType, racksData);
+                }
+
+                return Ok(new
+                {
+                    success   = true,
+                    previewOnly = false,
+                    count     = parsedItems.Count,
+                    rackId,
+                    equipment = parsedItems,
+                    message   = $"הארון עודכן בהצלחה: {parsedItems.Count} ציודים נטענו"
+                });
+            }
+            finally
+            {
+                if (System.IO.File.Exists(tempFilePath))
+                    try { System.IO.File.Delete(tempFilePath); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[RackExcel] Error: {ex.Message}");
+            return BadRequest(new { success = false,
+                error = $"שגיאה בהעלאת הקובץ: {ex.Message}" });
+        }
+    }
+
+    /// <summary>
+    /// קריאת ציודים מקובץ CSV
+    /// פורמט עמודות: Equipment, StartPosition, SizeUnits, Type
+    /// </summary>
+    private List<EquipmentItem> ParseRackEquipmentFromCsv(string filePath)
+    {
+        var result = new List<EquipmentItem>();
+
+        string[] lines = System.IO.File.ReadAllLines(filePath);
+        if (lines.Length < 2) return result;
+
+        // ── זיהוי אינדקסי עמודות מהכותרת ──
+        string[] headers = lines[0]
+            .Split(',')
+            .Select(h => h.Trim().ToLowerInvariant())
+            .ToArray();
+
+        int idxEquipment  = FindColumnIndex(headers,
+            "equipment", "name", "שם ציוד", "ציוד");
+        int idxPosition   = FindColumnIndex(headers,
+            "startposition", "position", "u", "מיקום", "u position");
+        int idxSize       = FindColumnIndex(headers,
+            "sizeunits", "size", "units", "גודל", "size units");
+        int idxType       = FindColumnIndex(headers,
+            "type", "סוג");
+
+        // Equipment ו-StartPosition חובה
+        if (idxEquipment < 0 || idxPosition < 0)
+        {
+            throw new InvalidDataException(
+                "הקובץ חייב לכלול עמודות: Equipment, StartPosition");
+        }
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrWhiteSpace(line)) continue;
+
+            // תמיכה בגרשיים סביב ערכים
+            string[] values = SplitCsvLine(line);
+
+            string equipment = idxEquipment < values.Length
+                ? values[idxEquipment].Trim() : "";
+
+            if (string.IsNullOrWhiteSpace(equipment)) continue;
+
+            if (!int.TryParse(
+                idxPosition < values.Length
+                    ? values[idxPosition].Trim() : "",
+                out int startPosition) || startPosition <= 0)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[RackExcel] CSV row {i + 1}: " +
+                    $"invalid StartPosition, skipping");
+                continue;
+            }
+
+            int sizeUnits = 1;
+            if (idxSize >= 0 && idxSize < values.Length)
+                int.TryParse(values[idxSize].Trim(), out sizeUnits);
+            if (sizeUnits <= 0) sizeUnits = 1;
+
+            string type = idxType >= 0 && idxType < values.Length
+                ? values[idxType].Trim()
+                : DetermineEquipmentType(equipment);
+
+            if (string.IsNullOrEmpty(type))
+                type = DetermineEquipmentType(equipment);
+
+            result.Add(new EquipmentItem
+            {
+                Equipment     = equipment,
+                StartPosition = startPosition,
+                SizeUnits     = sizeUnits,
+                Type          = type
+            });
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// קריאת ציודים מקובץ Excel.
+    /// תומך בפורמט טבלאי ובפורמט מבנה ארון.
+    /// </summary>
+    private List<EquipmentItem> ParseRackEquipmentFromExcel(
+        string filePath,
+        string rackId,
+        string rackDisplayName)
+    {
+        using var helper = new OfficeInteropHelper(
+            OfficeInteropHelper.OfficeApplication.Excel);
+
+        var workbook = helper.OpenWorkbook(filePath);
+        var worksheet = helper.GetWorksheet(1);
+
+        dynamic usedRange = worksheet.UsedRange;
+
+        int rowCount = usedRange.Row + usedRange.Rows.Count - 1;
+        int colCount = usedRange.Column + usedRange.Columns.Count - 1;
+
+        var headers = new Dictionary<string, int>(
+            StringComparer.OrdinalIgnoreCase);
+
+        for (int col = 1; col <= colCount; col++)
+        {
+            string header = worksheet.Cells[1, col]
+                ?.Value?.ToString()?.Trim() ?? "";
+
+            if (!string.IsNullOrEmpty(header))
+                headers[header] = col;
+        }
+
+        int colEquipment = FindHeaderCol(
+            headers, "Equipment", "Name", "שם ציוד", "ציוד");
+
+        int colPosition = FindHeaderCol(
+            headers, "StartPosition", "Position", "U", "מיקום");
+
+        // פורמט טבלאי קיים
+        if (colEquipment > 0 && colPosition > 0)
+        {
+            return ParseRackEquipmentTable(
+                worksheet, rowCount, headers,
+                colEquipment, colPosition);
+        }
+
+        // פורמט ויזואלי של ארון
+        return ParseRackEquipmentLayout(
+            worksheet,
+            rowCount,
+            colCount,
+            rackId,
+            rackDisplayName);
+    }
+
+    /// <summary>
+    /// הפורמט הטבלאי הקיים.
+    /// </summary>
+    private List<EquipmentItem> ParseRackEquipmentTable(
+        dynamic worksheet,
+        int rowCount,
+        Dictionary<string, int> headers,
+        int colEquipment,
+        int colPosition)
+    {
+        var result = new List<EquipmentItem>();
+
+        int colSize = FindHeaderCol(
+            headers, "SizeUnits", "Size", "Units", "גודל");
+
+        int colType = FindHeaderCol(
+            headers, "Type", "סוג");
+
+        for (int row = 2; row <= rowCount; row++)
+        {
+            string equipment = worksheet.Cells[row, colEquipment]
+                ?.Value?.ToString()?.Trim() ?? "";
+
+            if (string.IsNullOrWhiteSpace(equipment))
+                continue;
+
+            string posStr = worksheet.Cells[row, colPosition]
+                ?.Value?.ToString()?.Trim() ?? "";
+
+            if (!int.TryParse(posStr, out int startPosition) ||
+                startPosition <= 0)
+                continue;
+
+            int sizeUnits = 1;
+
+            if (colSize > 0)
+            {
+                string sizeStr = worksheet.Cells[row, colSize]
+                    ?.Value?.ToString()?.Trim() ?? "";
+
+                if (!int.TryParse(sizeStr, out sizeUnits) ||
+                    sizeUnits <= 0)
+                    sizeUnits = 1;
+            }
+
+            // אחרי קריאת sizeUnits מהעמודה הרגילה, הוסף:
+            if (sizeUnits == 1 && colSize > 0)
+            {
+                // נסה לקרוא מתא ממוזג
+                dynamic sizeCell = worksheet.Cells[row, colSize];
+                bool sizeMerged = false;
+                try { sizeMerged = Convert.ToBoolean(sizeCell.MergeCells); }
+                catch { }
+                
+                if (sizeMerged)
+                {
+                    dynamic mergeArea = sizeCell.MergeArea;
+                    sizeUnits = mergeArea.Rows.Count;
+                }
+            }
+
+            string type = colType > 0
+                ? worksheet.Cells[row, colType]
+                    ?.Value?.ToString()?.Trim() ?? ""
+                : "";
+
+            if (string.IsNullOrWhiteSpace(type))
+                type = DetermineEquipmentType(equipment);
+
+            result.Add(new EquipmentItem
+            {
+                Equipment = equipment,
+                StartPosition = startPosition,
+                SizeUnits = sizeUnits,
+                Type = type
+            });
+        }
+
+        return result;
+    }
+
+
+    /// <summary>
+    /// קריאת Excel במבנה ארון.
+    /// תומך בתאים ממוזגים ובמספרי U יורדים.
+    /// </summary>
+    private List<EquipmentItem> ParseRackEquipmentLayout(
+        dynamic worksheet,
+        int rowCount,
+        int colCount,
+        string rackId,
+        string rackDisplayName)
+    {
+        var result = new List<EquipmentItem>();
+
+        int unitCol = 0;
+        int equipmentCol = 0;
+        int firstDataRow = 0;
+
+        // חיפוש זוג עמודות:
+        // עמודת U ולצדה עמודת ציוד.
+        for (int col = 1; col < colCount; col++)
+        {
+            for (int row = 1; row < Math.Min(rowCount, 15); row++)
+            {
+                if (!TryGetRackU(
+                    worksheet.Cells[row, col]?.Value,
+                    out int currentU))
+                    continue;
+
+                if (!TryGetRackU(
+                    worksheet.Cells[row + 1, col]?.Value,
+                    out int nextU))
+                    continue;
+
+                if (currentU - nextU != 1)
+                    continue;
+
+                unitCol = col;
+                equipmentCol = col + 1;
+                firstDataRow = row;
+                break;
+            }
+
+            if (unitCol > 0)
+                break;
+        }
+
+        if (unitCol == 0)
+        {
+            throw new InvalidDataException(
+                "לא זוהה מבנה ארון תקין. " +
+                "נדרשת עמודת מספרי U יורדים ולצדה עמודת ציוד.");
+        }
+
+        // כאשר יש כמה ארונות בגיליון,
+        // בחר את העמודה המתאימה לארון הנבחר.
+        var rackColumns = new List<(int UnitCol, int EquipmentCol, int FirstRow)>();
+
+        for (int col = 1; col < colCount; col++)
+        {
+            for (int row = 1; row < Math.Min(rowCount, 15); row++)
+            {
+                int u1 = 0;
+                int u2 = 0;
+
+                bool validU1 = TryGetRackU(
+                    worksheet.Cells[row, col]?.Value,
+                    out u1);
+
+                bool validU2 = TryGetRackU(
+                    worksheet.Cells[row + 1, col]?.Value,
+                    out u2);
+
+                if (validU1 && validU2 && u1 - u2 == 1)
+                {
+                    rackColumns.Add((col, col + 1, row));
+                    break;
+                }
+            }
+        }
+
+        if (rackColumns.Count > 1)
+        {
+            var matchingColumns = rackColumns.Where(candidate =>
+            {
+                for (int row = 1; row < candidate.FirstRow; row++)
+                {
+                    string title = worksheet.Cells[
+                        row, candidate.EquipmentCol]
+                        ?.Value?.ToString()?.Trim() ?? "";
+
+                    if (string.Equals(title, rackId,
+                            StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(title, rackDisplayName,
+                            StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                return false;
+            }).ToList();
+
+            if (matchingColumns.Count != 1)
+            {
+                throw new InvalidDataException(
+                    "הקובץ מכיל מספר ארונות, אך לא נמצאה " +
+                    "כותרת ייחודית התואמת לארון שנבחר.");
+            }
+
+            var selected = matchingColumns[0];
+
+            unitCol = selected.UnitCol;
+            equipmentCol = selected.EquipmentCol;
+            firstDataRow = selected.FirstRow;
+        }
+
+        // מיפוי שורות למספרי U
+        var rowToU = new Dictionary<int, int>();
+
+        for (int row = firstDataRow; row <= rowCount; row++)
+        {
+            if (TryGetRackU(
+                worksheet.Cells[row, unitCol]?.Value,
+                out int u))
+            {
+                rowToU[row] = u;
+            }
+        }
+
+        if (rowToU.Count == 0)
+            throw new InvalidDataException("לא נמצאו מספרי U תקינים.");
+
+        var processedRows = new HashSet<int>();
+
+        foreach (var entry in rowToU.OrderBy(x => x.Key))
+        {
+            int row = entry.Key;
+            int topU = entry.Value;
+
+            if (processedRows.Contains(row))
+                continue;
+
+            dynamic cell = worksheet.Cells[row, equipmentCol];
+
+            string equipment = cell?.Value?.ToString()?.Trim() ?? "";
+            if (string.IsNullOrWhiteSpace(equipment))
+                continue;
+
+            int sizeUnits = 1;
+
+            // זיהוי תאים ממוזגים
+            bool isMerged = false;
+            try { isMerged = Convert.ToBoolean(cell.MergeCells); }
+            catch { isMerged = false; }
+
+            if (isMerged)
+            {
+                dynamic mergeArea = cell.MergeArea;
+                int mergeFirstRow = mergeArea.Row;
+                int mergeRowCount = mergeArea.Rows.Count;
+
+                if (row != mergeFirstRow)
+                    continue;
+
+                sizeUnits = mergeRowCount;
+
+                for (int r = mergeFirstRow; r < mergeFirstRow + mergeRowCount; r++)
+                    processedRows.Add(r);
+            }
+            // ───── תיקון: בדיקת צבע/מסגרת לזיהוי המשך אמיתי של ציוד ─────
+            else
+            {
+                processedRows.Add(row);
+                int checkRow = row + 1;
+                while (checkRow <= rowCount)
+                {
+                    if (!rowToU.ContainsKey(checkRow)) break;
+                    if (rowToU[checkRow] != topU - (checkRow - row)) break;
+                    
+                    string nextCellVal = worksheet.Cells[checkRow, equipmentCol]
+                        ?.Value?.ToString()?.Trim() ?? "";
+                    if (!string.IsNullOrWhiteSpace(nextCellVal)) break;
+                    
+                    // ── תיקון: בדוק אם יש מסגרת בין התאים ──
+                    // אם יש מסגרת תחתונה לתא הנוכחי → הציוד מסתיים כאן
+                    bool hasBorderBetween = false;
+                    try
+                    {
+                        dynamic currentCell = worksheet.Cells[row, equipmentCol];
+                        dynamic bottomBorder = currentCell.Borders[9]; // xlEdgeBottom
+                        if (bottomBorder.LineStyle != -4142) // -4142 = xlLineStyleNone
+                            hasBorderBetween = true;
+                    }
+                    catch { }
+                    
+                    if (hasBorderBetween) break;
+                    
+                    // ── תיקון: בדוק צבע רקע - אם השורה הריקה צבעה שונה → ציוד נפרד ──
+                    try
+                    {
+                        dynamic currentCellColor = worksheet.Cells[row, equipmentCol].Interior;
+                        dynamic nextCellColor = worksheet.Cells[checkRow, equipmentCol].Interior;
+                        
+                        int currentArgb = Convert.ToInt32(currentCellColor.Color);
+                        int nextArgb = Convert.ToInt32(nextCellColor.Color);
+                        
+                        // אם הצבעים שונים → שורה ריקה עם צבע שונה = ציוד אחר
+                        if (currentArgb != nextArgb &&
+                            nextArgb != System.Drawing.ColorTranslator.ToOle(System.Drawing.Color.White))
+                            break;
+                    }
+                    catch { }
+                    
+                    sizeUnits++;
+                    processedRows.Add(checkRow);
+                    checkRow++;
+                }
+            }
+
+            int bottomU = topU - sizeUnits + 1;
+
+            if (bottomU < 1)
+            {
+                throw new InvalidDataException(
+                    $"הציוד '{equipment}' חורג מתחת ל-U1.");
+            }
+
+            // ודא שמספרי U רציפים בכל שטח הציוד
+            for (int offset = 0; offset < sizeUnits; offset++)
+            {
+                int expectedRow = row + offset;
+                int expectedU = topU - offset;
+
+                if (!rowToU.TryGetValue(expectedRow, out int actualU) ||
+                    actualU != expectedU)
+                {
+                    throw new InvalidDataException(
+                        $"רצף U לא תקין עבור '{equipment}' " +
+                        $"באזור U{bottomU}-U{topU}.");
+                }
+            }
+
+            result.Add(new EquipmentItem
+            {
+                Equipment = equipment,
+                StartPosition = bottomU,
+                SizeUnits = sizeUnits,
+                Type = DetermineEquipmentType(equipment)
+            });
+        }
+
+        return result
+            .OrderBy(x => x.StartPosition)
+            .ToList();
+    }
+
+    /// <summary>
+    /// המרת ערך תא למספר U.
+    /// תומך ב-52, U52 ובערכים מספריים.
+    /// </summary>
+    private bool TryGetRackU(object value, out int u)
+    {
+        u = 0;
+
+        if (value == null)
+            return false;
+
+        string text = value.ToString()?.Trim() ?? "";
+
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        text = Regex.Replace(
+            text,
+            @"^[Uu]\s*-?\s*",
+            "");
+
+        if (int.TryParse(text, out u))
+            return u > 0;
+
+        if (double.TryParse(text, out double numeric) &&
+            numeric > 0 &&
+            numeric == Math.Truncate(numeric) &&
+            numeric <= int.MaxValue)
+        {
+            u = (int)numeric;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// בדיקת חפיפות פנימיות ברשימת ציודים מהקובץ
+    /// </summary>
+    private string? ValidateNoInternalOverlaps(
+        List<EquipmentItem> items, string rackId)
+    {
+        var sorted = items
+            .OrderBy(i => i.StartPosition)
+            .ToList();
+
+        for (int i = 0; i < sorted.Count - 1; i++)
+        {
+            var current = sorted[i];
+            var next    = sorted[i + 1];
+
+            int currentEnd = current.StartPosition +
+                            current.SizeUnits - 1;
+
+            if (currentEnd >= next.StartPosition)
+            {
+                return $"חפיפה בין ציודים בקובץ: " +
+                    $"\"{current.Equipment}\" " +
+                    $"(U{current.StartPosition}–U{currentEnd}) " +
+                    $"חופף עם " +
+                    $"\"{next.Equipment}\" " +
+                    $"(U{next.StartPosition})";
+            }
+        }
+
+        return null; // אין חפיפות
+    }
+
+    /// <summary>
+    /// דריסת ארון בקובץ קאש של אתר דינמי
+    /// </summary>
+    private void OverwriteRackInLayoutCache(
+        string dcType,
+        string rackId,
+        List<EquipmentItem> newItems)
+    {
+        string cacheFilePath = DataCenterCacheFilePath(dcType);
+
+        // טען קאש קיים או צור חדש
+        Dictionary<string, List<JsonElement>> racksDataRaw;
+
+        if (System.IO.File.Exists(cacheFilePath))
+        {
+            try
+            {
+                string existingJson =
+                    System.IO.File.ReadAllText(cacheFilePath);
+                racksDataRaw = JsonSerializer
+                    .Deserialize<Dictionary<string, List<JsonElement>>>(
+                        existingJson,
+                        new JsonSerializerOptions
+                        {
+                            PropertyNameCaseInsensitive = true
+                        })
+                    ?? new Dictionary<string, List<JsonElement>>();
+            }
+            catch
+            {
+                racksDataRaw =
+                    new Dictionary<string, List<JsonElement>>();
+            }
+        }
+        else
+        {
+            racksDataRaw =
+                new Dictionary<string, List<JsonElement>>();
+        }
+
+        // ── המר EquipmentItem → JsonElement לשמירה עקבית ──
+        var newJsonItems = new List<JsonElement>();
+
+        foreach (var item in newItems)
+        {
+            string itemJson = JsonSerializer.Serialize(new
+            {
+                startPosition = item.StartPosition,
+                size_units    = item.SizeUnits,
+                equipment     = item.Equipment,
+                type          = item.Type
+            });
+
+            newJsonItems.Add(
+                JsonSerializer.Deserialize<JsonElement>(itemJson));
+        }
+
+        // דרוס את הארון
+        racksDataRaw[rackId] = newJsonItems;
+
+        WriteJsonAtomic(cacheFilePath, racksDataRaw);
+
+        System.Diagnostics.Debug.WriteLine(
+            $"[RackExcel] Layout cache updated: " +
+            $"rack={rackId}, dc={dcType}, " +
+            $"items={newItems.Count}");
+    }
+
+    // ── עזרים פרטיים ──────────────────────────────────────────
+
+    /// <summary>
+    /// מציאת אינדקס עמודה ברשימת כותרות CSV (0-based)
+    /// </summary>
+    private int FindColumnIndex(
+        string[] headers, params string[] candidates)
+    {
+        foreach (string candidate in candidates)
+        {
+            for (int i = 0; i < headers.Length; i++)
+            {
+                if (string.Equals(headers[i], candidate,
+                    StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// מציאת מספר עמודה ב-Dictionary של כותרות Excel (1-based)
+    /// </summary>
+    private int FindHeaderCol(
+        Dictionary<string, int> headers,
+        params string[] candidates)
+    {
+        foreach (string candidate in candidates)
+        {
+            if (headers.TryGetValue(candidate, out int col))
+                return col;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// פיצול שורת CSV תוך טיפול בגרשיים
+    /// </summary>
+    private string[] SplitCsvLine(string line)
+    {
+        var result  = new List<string>();
+        bool inQuote = false;
+        var  current = new System.Text.StringBuilder();
+
+        foreach (char ch in line)
+        {
+            if (ch == '"')
+            {
+                inQuote = !inQuote;
+            }
+            else if (ch == ',' && !inQuote)
+            {
+                result.Add(current.ToString());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(ch);
+            }
+        }
+
+        result.Add(current.ToString());
+        return result.ToArray();
     }
 
     private void MoveConnectionsFile(
@@ -2100,6 +3267,93 @@ public class DataCenterController : Controller
 
             System.IO.File.WriteAllText(newFeedsPath, feedsJson);
             System.IO.File.Delete(oldFeedsPath);
+        }
+    }
+
+    /// <summary>
+    /// החלפת ציודים בין שני ארונות - ארון א → ב וארון ב → א
+    /// </summary>
+    [HttpPost]
+    public IActionResult SwapRacks([FromBody] SwapRacksRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(request.RackAId)         ||
+                string.IsNullOrEmpty(request.RackBId)         ||
+                string.IsNullOrEmpty(request.DataCenterTypeA) ||
+                string.IsNullOrEmpty(request.DataCenterTypeB))
+            {
+                return BadRequest(new { success = false,
+                    error = "Missing required parameters" });
+            }
+
+            if (string.Equals(request.RackAId, request.RackBId,
+                    StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(request.DataCenterTypeA, request.DataCenterTypeB,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest(new { success = false,
+                    error = "ארון א וארון ב זהים" });
+            }
+
+            // טעינת נתוני אתר A
+            var racksDataA = LoadRacksDataFromExcel(request.DataCenterTypeA);
+
+            if (!racksDataA.TryGetValue(request.RackAId, out var rackAData))
+                rackAData = new List<object>();
+
+            // טעינת נתוני אתר B
+            Dictionary<string, List<object>> racksDataB;
+            List<object> rackBData;
+
+            bool isSameSite = string.Equals(
+                request.DataCenterTypeA, request.DataCenterTypeB,
+                StringComparison.OrdinalIgnoreCase);
+
+            if (isSameSite)
+            {
+                racksDataB = racksDataA;
+            }
+            else
+            {
+                racksDataB = LoadRacksDataFromExcel(request.DataCenterTypeB);
+            }
+
+            if (!racksDataB.TryGetValue(request.RackBId, out rackBData))
+                rackBData = new List<object>();
+
+            // ── ביצוע ה-SWAP ──
+            // שמור עותקים
+            var tempA = new List<object>(rackAData);
+            var tempB = new List<object>(rackBData);
+
+            // ארון A מקבל את תוכן B
+            racksDataA[request.RackAId] = tempB;
+
+            // ארון B מקבל את תוכן A
+            racksDataB[request.RackBId] = tempA;
+
+            // שמירה
+            SaveRacksData(request.DataCenterTypeA, racksDataA);
+
+            if (!isSameSite)
+            {
+                SaveRacksData(request.DataCenterTypeB, racksDataB);
+            }
+
+            string rackADisplay = GetRackDisplayName(request.RackAId, request.DataCenterTypeA);
+            string rackBDisplay = GetRackDisplayName(request.RackBId, request.DataCenterTypeB);
+
+            return Ok(new {
+                success = true,
+                rackACount = tempB.Count,  // מה ש-A קיבל
+                rackBCount = tempA.Count,  // מה ש-B קיבל
+                message = $"הארונות הוחלפו בהצלחה: {rackADisplay} ↔ {rackBDisplay}"
+            });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
         }
     }
 
@@ -2228,39 +3482,101 @@ public class DataCenterController : Controller
                     error = "Missing required parameters" });
             }
 
-            var racksData = LoadRacksDataFromExcel(request.DataCenterType);
+            // ─── תיקון: אתרים דינמיים ────────────────────────────
+            bool isLayoutDC = request.DataCenterType
+                .StartsWith("layout:", StringComparison.OrdinalIgnoreCase);
 
-            if (!racksData.TryGetValue(request.RackId, out var rackData))
+            if (!isLayoutDC)
             {
-                return NotFound(new { success = false,
-                    error = $"Rack {request.RackId} not found" });
-            }
+                // ─── אתר קלאסי: הקוד המקורי ───
+                var racksData = LoadRacksDataFromExcel(request.DataCenterType);
 
-            int indexToRemove = -1;
-            for (int i = 0; i < rackData.Count; i++)
-            {
-                int    startPos  = GetIntProperty(rackData[i], "startPosition");
-                string equipName = GetStringProperty(rackData[i], "equipment");
+                if (!racksData.TryGetValue(request.RackId, out var rackData))
+                    return NotFound(new { success = false,
+                        error = $"Rack {request.RackId} not found" });
 
-                if (startPos == request.StartPosition &&
-                    string.Equals(equipName, request.Equipment,
-                        StringComparison.OrdinalIgnoreCase))
+                int indexToRemove = -1;
+                for (int i = 0; i < rackData.Count; i++)
                 {
-                    indexToRemove = i;
-                    break;
+                    int    startPos  = GetIntProperty(rackData[i], "startPosition");
+                    string equipName = GetStringProperty(rackData[i], "equipment");
+
+                    if (startPos == request.StartPosition &&
+                        string.Equals(equipName, request.Equipment,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        indexToRemove = i;
+                        break;
+                    }
+                }
+
+                if (indexToRemove < 0)
+                    return NotFound(new { success = false,
+                        error = "Equipment not found" });
+
+                rackData.RemoveAt(indexToRemove);
+                SaveRacksData(request.DataCenterType, racksData);
+            }
+            else
+            {
+                // ─── אתר דינמי: עדכון קובץ קאש ───────────────────
+                string cacheFilePath =
+                    DataCenterCacheFilePath(request.DataCenterType);
+
+                if (System.IO.File.Exists(cacheFilePath))
+                {
+                    try
+                    {
+                        string cacheJson =
+                            System.IO.File.ReadAllText(cacheFilePath);
+
+                        var racksDataDynamic =
+                            JsonSerializer.Deserialize<
+                                Dictionary<string, List<JsonElement>>>(
+                                cacheJson,
+                                new JsonSerializerOptions
+                                {
+                                    PropertyNameCaseInsensitive = true
+                                });
+
+                        if (racksDataDynamic != null &&
+                            racksDataDynamic.TryGetValue(
+                                request.RackId, out var rackListDynamic))
+                        {
+                            rackListDynamic.RemoveAll(elem =>
+                            {
+                                int    pos = 0;
+                                string nm  = "";
+
+                                if (elem.TryGetProperty(
+                                    "startPosition", out var p1) ||
+                                    elem.TryGetProperty(
+                                    "StartPosition", out p1))
+                                    p1.TryGetInt32(out pos);
+
+                                if (elem.TryGetProperty(
+                                    "equipment", out var e1) ||
+                                    elem.TryGetProperty(
+                                    "Equipment", out e1))
+                                    nm = e1.GetString() ?? "";
+
+                                return pos == request.StartPosition &&
+                                    string.Equals(nm, request.Equipment,
+                                        StringComparison.OrdinalIgnoreCase);
+                            });
+
+                            WriteJsonAtomic(cacheFilePath, racksDataDynamic);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[Remove] Layout cache error: {ex.Message}");
+                    }
                 }
             }
 
-            if (indexToRemove < 0)
-            {
-                return NotFound(new { success = false,
-                    error = "Equipment not found" });
-            }
-
-            rackData.RemoveAt(indexToRemove);
-            SaveRacksData(request.DataCenterType, racksData);
-
-            // ── מחיקת קובץ חיבורים ──
+            // ─── מחיקת קובץ חיבורים (משותף לשני סוגי האתרים) ───
             string connPath = Path.Combine(_connectionsFolderPath,
                 $"connections_{request.DataCenterType}_" +
                 $"{request.RackId}_{request.StartPosition}.json");
@@ -2268,7 +3584,7 @@ public class DataCenterController : Controller
             if (System.IO.File.Exists(connPath))
                 System.IO.File.Delete(connPath);
 
-            // ── מחיקת קובץ הזנות חשמל ──
+            // ─── מחיקת קובץ הזנות חשמל ───
             string feedsPath = GetPowerFeedsFilePath(
                 request.DataCenterType,
                 request.RackId,
@@ -3163,6 +4479,63 @@ public class DataCenterController : Controller
         }
     }
 
+    [HttpPost]
+    public async Task<IActionResult> UploadRoomImage(string roomId)
+    {
+        try
+        {
+            if (Request.Form.Files.Count == 0)
+                return BadRequest(new { success = false, error = "לא נמצאה תמונה" });
+
+            var file = Request.Form.Files[0];
+
+            // בדיקת סוג קובץ
+            var allowedTypes = new[] { "image/jpeg", "image/png", "image/webp", "image/gif" };
+            if (!allowedTypes.Contains(file.ContentType.ToLower()))
+                return BadRequest(new { success = false, error = "פורמט תמונה לא נתמך" });
+
+            // הגבלת גודל - 2MB
+            if (file.Length > 2 * 1024 * 1024)
+                return BadRequest(new { success = false, error = "התמונה גדולה מדי (מקסימום 2MB)" });
+
+            // קריאת התמונה
+            using var ms = new MemoryStream();
+            await file.CopyToAsync(ms);
+            var base64 = Convert.ToBase64String(ms.ToArray());
+
+            // שמירה
+            var rooms = _roomLayouts.GetRooms();
+            var room = rooms.FirstOrDefault(r => r.Id == roomId);
+            if (room == null)
+                return NotFound(new { success = false, error = "החדר לא נמצא" });
+
+            // עדכון התמונה דרך ה-service
+            var result = _roomLayouts.UpdateRoomImage(roomId, base64, file.ContentType);
+            if (!result.Success)
+                return BadRequest(new { success = false, error = result.Error });
+
+            return Ok(new { success = true, imageBase64 = base64, mimeType = file.ContentType });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
+    [HttpDelete]
+    public IActionResult RemoveRoomImage(string roomId)
+    {
+        try
+        {
+            var result = _roomLayouts.UpdateRoomImage(roomId, null, null);
+            return Json(result);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { success = false, error = ex.Message });
+        }
+    }
+
     // מתודה חדשה ליצירת נתונים מדומים
     private RackMetricsResponse GenerateMockRackMetrics(string rackId, string side, int minutes)
     {
@@ -3444,6 +4817,98 @@ public class DataCenterController : Controller
                     error = "שגיאה בהוספה לגריטה" });
 
             // 2. מחק מהארון
+            // ─── תיקון: אתרים דינמיים (layout:xxx) ───────────────
+            bool isLayoutDC = request.DataCenterType
+                .StartsWith("layout:", StringComparison.OrdinalIgnoreCase);
+
+            if (isLayoutDC)
+            {
+                // ─── אתר דינמי: מחק ישירות מקובץ הקאש ───
+                string cacheFilePath =
+                    DataCenterCacheFilePath(request.DataCenterType);
+
+                if (System.IO.File.Exists(cacheFilePath))
+                {
+                    try
+                    {
+                        string cacheJson =
+                            System.IO.File.ReadAllText(cacheFilePath);
+
+                        var racksDataDynamic =
+                            JsonSerializer.Deserialize<
+                                Dictionary<string, List<JsonElement>>>(
+                                cacheJson,
+                                new JsonSerializerOptions
+                                {
+                                    PropertyNameCaseInsensitive = true
+                                });
+
+                        if (racksDataDynamic != null &&
+                            racksDataDynamic.TryGetValue(
+                                request.RackId, out var rackListDynamic))
+                        {
+                            // מצא ומחק את הציוד
+                            int removed = rackListDynamic.RemoveAll(elem =>
+                            {
+                                int    pos = 0;
+                                string nm  = "";
+
+                                if (elem.TryGetProperty(
+                                    "startPosition", out var p1) ||
+                                    elem.TryGetProperty(
+                                    "StartPosition", out p1))
+                                    p1.TryGetInt32(out pos);
+
+                                if (elem.TryGetProperty(
+                                    "equipment", out var e1) ||
+                                    elem.TryGetProperty(
+                                    "Equipment", out e1))
+                                    nm = e1.GetString() ?? "";
+
+                                return pos == request.StartPosition &&
+                                    string.Equals(nm, request.Equipment,
+                                        StringComparison.OrdinalIgnoreCase);
+                            });
+
+                            if (removed > 0)
+                            {
+                                // שמור חזרה לקאש
+                                WriteJsonAtomic(cacheFilePath, racksDataDynamic);
+                            }
+                            // אם לא נמצא - לא שגיאה, ייתכן שכבר נמחק
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[Scrap] Error removing from layout cache: " +
+                            $"{ex.Message}");
+                        // לא קריטי - הציוד נוסף לגריטה בכל מקרה
+                    }
+                }
+
+                // ─── מחיקת קובץ חיבורים ───
+                string connPath = Path.Combine(_connectionsFolderPath,
+                    $"connections_{request.DataCenterType}_" +
+                    $"{request.RackId}_{request.StartPosition}.json");
+
+                if (System.IO.File.Exists(connPath))
+                    System.IO.File.Delete(connPath);
+
+                // ─── מחיקת קובץ הזנות חשמל ───
+                string feedsPath = GetPowerFeedsFilePath(
+                    request.DataCenterType,
+                    request.RackId,
+                    request.StartPosition);
+
+                if (System.IO.File.Exists(feedsPath))
+                    System.IO.File.Delete(feedsPath);
+
+                return Ok(new { success = true,
+                    message = "הציוד הועבר לגריטה בהצלחה" });
+            }
+
+            // ─── אתר קלאסי (PT / RG): הקוד המקורי ───────────────
             var racksData = LoadRacksDataFromExcel(request.DataCenterType);
 
             if (!racksData.TryGetValue(request.RackId, out var rackData))
@@ -3473,21 +4938,21 @@ public class DataCenterController : Controller
             SaveRacksData(request.DataCenterType, racksData);
 
             // 3. מחיקת קובץ חיבורים
-            string connPath = Path.Combine(_connectionsFolderPath,
+            string connFilePath = Path.Combine(_connectionsFolderPath,
                 $"connections_{request.DataCenterType}_" +
                 $"{request.RackId}_{request.StartPosition}.json");
 
-            if (System.IO.File.Exists(connPath))
-                System.IO.File.Delete(connPath);
+            if (System.IO.File.Exists(connFilePath))
+                System.IO.File.Delete(connFilePath);
 
             // 4. מחיקת קובץ הזנות חשמל
-            string feedsPath = GetPowerFeedsFilePath(
+            string feedsFilePath = GetPowerFeedsFilePath(
                 request.DataCenterType,
                 request.RackId,
                 request.StartPosition);
 
-            if (System.IO.File.Exists(feedsPath))
-                System.IO.File.Delete(feedsPath);
+            if (System.IO.File.Exists(feedsFilePath))
+                System.IO.File.Delete(feedsFilePath);
 
             return Ok(new { success = true,
                 message = "הציוד הועבר לגריטה בהצלחה" });
@@ -4066,6 +5531,16 @@ public class DataCenterController : Controller
             return Json(new { success = false, error = ex.Message });
         }
     }
+    
+    [HttpDelete]
+    public IActionResult DeleteRoom([FromBody] DeleteRoomRequest request)
+    {
+        if (request == null || string.IsNullOrEmpty(request.Id))
+            return Json(new { success = false, error = "מזהה חדר חסר" });
+
+        var result = _roomLayouts.DeleteRoom(request.Id);
+        return Json(result);
+    }
 
     // ─── עזרים פרטיים ───────────────────────────────────────────
     private string GetCurrentUsername()
@@ -4091,8 +5566,19 @@ public class DataCenterController : Controller
 
     // ===== פונקציות עזר פרטיות =====
 
-    private string GetScrapFilePath(string dataCenterType) =>
-        Path.Combine(_scrapFolderPath, $"scrap_{dataCenterType}.json");
+    private string GetScrapFilePath(string dataCenterType)
+    {
+        // ─── נקה תווים לא חוקיים משם הקובץ ───
+        var invalid = Path.GetInvalidFileNameChars();
+        var safe = new string((dataCenterType ?? "unknown")
+            .Select(ch => invalid.Contains(ch) ? '_' : ch)
+            .ToArray());
+
+        if (string.IsNullOrWhiteSpace(safe))
+            safe = "unknown";
+
+        return Path.Combine(_scrapFolderPath, $"scrap_{safe}.json");
+    }
 
     private void WriteJsonAtomic<T>(string filePath, T data)
     {
@@ -4136,6 +5622,17 @@ public class DataCenterController : Controller
         return Json(result);
     }
 
+    [HttpPut]
+    public IActionResult UpdateRowRacksPerRow(
+        [FromBody] UpdateRowRacksRequest request)
+    {
+        if (request == null)
+            return Json(new { success = false, error = "בקשה לא תקינה" });
+        
+        var result = _roomLayouts.UpdateRowRacksPerRow(request);
+        return Json(result);
+    }
+
     [HttpPost]
     public IActionResult AddRackToRow([FromBody] AddRackRequest request)
     {
@@ -4154,6 +5651,153 @@ public class DataCenterController : Controller
 
         var result = _roomLayouts.UpdateRackUSize(request);
         return Json(result);
+    }
+
+    /// <summary>
+    /// ספירת סה"כ רשומות תיעוד (חיבורים או הזנות חשמל) לאתר
+    /// משמש ל"סיכום מיפויים" בממשק המפה
+    /// </summary>
+    /// <param name="dataCenterType">PT או RG</param>
+    /// <param name="type">connections | powerfeeds</param>
+    [HttpGet]
+    public IActionResult GetAllDocumentationCounts(
+        string dataCenterType, string type)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(dataCenterType) ||
+                string.IsNullOrEmpty(type))
+            {
+                return BadRequest(new
+                {
+                    success    = false,
+                    error      = "חסרים פרמטרים נדרשים",
+                    totalItems = 0
+                });
+            }
+
+            if (!Directory.Exists(_connectionsFolderPath))
+            {
+                return Ok(new
+                {
+                    success    = true,
+                    totalItems = 0
+                });
+            }
+
+            int totalItems = 0;
+
+            if (type == "connections")
+            {
+                // ── ספירת רשומות חיבורים ──
+                // פורמט קובץ: connections_{dataCenterType}_{rackId}_{position}.json
+                string pattern =
+                    $"connections_{dataCenterType}_*.json";
+
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, pattern))
+                {
+                    try
+                    {
+                        string json = System.IO.File.ReadAllText(file);
+
+                        if (string.IsNullOrWhiteSpace(json))
+                            continue;
+
+                        var connections = ReadConnectionsFlexible(json);
+
+                        // ספור רק חיבורים שיש להם לפחות port מוגדר
+                        int validCount = connections.Count(c =>
+                            !string.IsNullOrWhiteSpace(c.Port));
+
+                        totalItems += validCount;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[DocCounts] Error reading connections file " +
+                            $"{Path.GetFileName(file)}: {ex.Message}");
+                        // דלג על קבצים פגומים
+                    }
+                }
+            }
+            else if (type == "powerfeeds")
+            {
+                // ── ספירת רשומות הזנות חשמל ──
+                // פורמט קובץ: powerfeeds_{dataCenterType}_{rackId}_{position}.json
+                string pattern =
+                    $"powerfeeds_{dataCenterType}_*.json";
+
+                foreach (var file in Directory.GetFiles(
+                    _connectionsFolderPath, pattern))
+                {
+                    try
+                    {
+                        string json = System.IO.File.ReadAllText(file);
+
+                        if (string.IsNullOrWhiteSpace(json))
+                            continue;
+
+                        var feeds = JsonSerializer
+                            .Deserialize<List<PowerFeed>>(json,
+                                new JsonSerializerOptions
+                                {
+                                    PropertyNameCaseInsensitive = true
+                                })
+                            ?? new List<PowerFeed>();
+
+                        // ספור רק הזנות שיש להם לפחות socketType מוגדר
+                        int validCount = feeds.Count(f =>
+                            !string.IsNullOrWhiteSpace(f.SocketType) ||
+                            !string.IsNullOrWhiteSpace(f.Current)    ||
+                            !string.IsNullOrWhiteSpace(f.Consumption));
+
+                        totalItems += validCount;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[DocCounts] Error reading powerfeeds file " +
+                            $"{Path.GetFileName(file)}: {ex.Message}");
+                        // דלג על קבצים פגומים
+                    }
+                }
+            }
+            else
+            {
+                return BadRequest(new
+                {
+                    success    = false,
+                    error      = $"סוג לא נתמך: {type}",
+                    totalItems = 0
+                });
+            }
+
+            System.Diagnostics.Debug.WriteLine(
+                $"[DocCounts] dataCenterType={dataCenterType}, " +
+                $"type={type}, totalItems={totalItems}");
+
+            return Ok(new
+            {
+                success    = true,
+                totalItems,
+                dataCenterType,
+                type
+            });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[DocCounts] Error: {ex.Message}");
+
+            // החזרת 0 במקום שגיאה - לא קריטי לממשק
+            return Ok(new
+            {
+                success    = false,
+                totalItems = 0,
+                error      = ex.Message
+            });
+        }
     }
 
     public class RackMetricsRequest
@@ -4197,6 +5841,29 @@ public class DataCenterController : Controller
         public int NewStartPosition { get; set; }
         public int NewSizeUnits { get; set; }
         public string NewEquipment { get; set; }
+        public string NewDataCenterType { get; set; }
+    }
+
+    public class CopyEquipmentRequest
+    {
+        public string SourceRackId          { get; set; }
+        public string SourceDataCenterType  { get; set; }
+        public int    SourceStartPosition   { get; set; }
+        public string SourceEquipment       { get; set; }
+        public string TargetRackId          { get; set; }
+        public string TargetDataCenterType  { get; set; }
+        public int    TargetStartPosition   { get; set; }
+        public int    TargetSizeUnits       { get; set; }
+        public string TargetEquipment       { get; set; } // אופציונלי - שם חדש
+    }
+
+    public class CopyRackRequest
+    {
+        public string SourceRackId          { get; set; }
+        public string SourceDataCenterType  { get; set; }
+        public string TargetRackId          { get; set; }
+        public string TargetDataCenterType  { get; set; }
+        public bool   OverwriteTarget       { get; set; } = false;
     }
 
     public class RemoveEquipmentRequest
@@ -4356,5 +6023,19 @@ public class DataCenterController : Controller
         public int    StartPosition           { get; set; }
         public bool   HasConnectionsCompleted { get; set; } = false;
         public bool   HasPowerFeedsCompleted  { get; set; } = false;
+    }
+
+    public class DeleteRoomRequest
+    {
+        public string? Id { get; set; }
+    }
+    
+    // ── מחלקת הבקשה ──
+    public class SwapRacksRequest
+    {
+        public string RackAId          { get; set; }
+        public string DataCenterTypeA  { get; set; }
+        public string RackBId          { get; set; }
+        public string DataCenterTypeB  { get; set; }
     }
 }

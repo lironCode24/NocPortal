@@ -1108,7 +1108,10 @@
                                 @if ((eventTypes ?? Array.Empty<string>()).Contains(et))
                                 {
                                     <a href="/Auth/AuditLog?filterType=@et"
-                                    class="audit-chip audit-chip-@(et.ToLower().Replace("_", "-")) @((ViewBag.FilterType as string) == et ? "active" : "")">
+                                    class="audit-chip audit-chip-@et.ToLower()
+                                            .Replace("_", "-")
+                                            @((ViewBag.FilterType as string) == et
+                                                ? "active" : "")">
                                         <i class="fas @icon"></i>
                                         @label
                                     </a>
@@ -1138,7 +1141,10 @@
                                 @if ((eventTypes ?? Array.Empty<string>()).Contains(et))
                                 {
                                     <a href="/Auth/AuditLog?filterType=@et"
-                                    class="audit-chip audit-chip-@(et.ToLower().Replace("_", "-")) @((ViewBag.FilterType as string) == et ? "active" : "")">
+                                    class="audit-chip audit-chip-@et.ToLower()
+                                            .Replace("_", "-")
+                                            @((ViewBag.FilterType as string) == et
+                                                ? "active" : "")">
                                         <i class="fas @icon"></i>
                                         @label
                                     </a>
@@ -1166,7 +1172,10 @@
                                 @if ((eventTypes ?? Array.Empty<string>()).Contains(et))
                                 {
                                     <a href="/Auth/AuditLog?filterType=@et"
-                                    class="audit-chip audit-chip-@(et.ToLower().Replace("_", "-")) @((ViewBag.FilterType as string) == et ? "active" : "")">
+                                    class="audit-chip audit-chip-@et.ToLower()
+                                            .Replace("_", "-")
+                                            @((ViewBag.FilterType as string) == et
+                                                ? "active" : "")">
                                         <i class="fas @icon"></i>
                                         מיילים @label
                                         @if (et == "EMAIL_SENT")

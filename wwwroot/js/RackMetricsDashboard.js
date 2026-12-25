@@ -147,16 +147,11 @@ class RackMetricsDashboard {
                     </div>
 
                     <div class="rmd-datacenter-buttons">
-                        <button id="dataCenterRGButton" class="rmd-datacenter-btn">
-                            <i class="fas fa-server"></i>
-                            <span>RG Racks Map</span>
-                            <i class="fas fa-map-marked-alt rmd-btn-icon" aria-hidden="true" style="font-size:19px"></i>
-                        </button>
-
-                        <button id="dataCenterPTButton" class="rmd-datacenter-btn">
-                            <i class="fas fa-server"></i>
-                            <span>DR Racks Map</span>
-                            <i class="fas fa-map-marked-alt rmd-btn-icon" aria-hidden="true"  style="font-size:19px"></i>
+                        <button id="rmdGoToDataCenterBtn" class="rmd-datacenter-btn rmd-nav-highlight">
+                            <i class="fas fa-map-marked-alt"></i>
+                            <span>Data Center</span>
+                            <i class="fas fa-arrow-right rmd-btn-icon" 
+                            aria-hidden="true" style="font-size:14px"></i>
                         </button>
                     </div>
                     <div class="rmd-toolbar-right">
@@ -204,15 +199,12 @@ class RackMetricsDashboard {
             });
         }
 
-        // ===== כפתורי DataCenter =====
-        const rgBtn = this.container.querySelector('#dataCenterRGButton');
-        if (rgBtn) {
-            rgBtn.addEventListener('click', () => this.openDataCenter('RG'));
-        }
-
-        const ptBtn = this.container.querySelector('#dataCenterPTButton');
-        if (ptBtn) {
-            ptBtn.addEventListener('click', () => this.openDataCenter('PT'));
+        // כפתור מעבר ל-DataCenter Dashboard
+        const goToDcBtn = this.container.querySelector('#rmdGoToDataCenterBtn');
+        if (goToDcBtn) {
+            goToDcBtn.addEventListener('click', () => {
+                window.location.href = '?dashboard=data-center';
+            });
         }
     }
 
@@ -1912,6 +1904,20 @@ class RackMetricsDashboard {
         [data-theme="light"] .rmd-loading i,
         [data-theme="light"] .rmd-empty i {
             color: #bbb;
+        }
+
+        /* כפתור מעבר מהיר - מודגש */
+        .rmd-nav-highlight {
+            background: #320F5B !important;
+            border-color: #7c3aed !important;
+            color: #fff !important;
+        }
+        .rmd-nav-highlight:hover {
+            background: #4a1a8c !important;
+            border-color: #a78bfa !important;
+        }
+        .rmd-nav-highlight i {
+            color: #a78bfa !important;
         }
         `;
         document.head.appendChild(style);

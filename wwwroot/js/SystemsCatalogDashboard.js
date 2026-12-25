@@ -56,6 +56,9 @@ class SystemsCatalogDashboard {
 
         this.isNoc = false;
         this.canSendValidation = false;
+        this._peopleCache = null;
+        this._peopleCacheTime = null;
+        this._peopleCacheMaxAge = 5 * 60 * 1000; // 5 דקות
     }
 
     async initialize() {
@@ -156,6 +159,361 @@ class SystemsCatalogDashboard {
         } catch (err) {
             console.warn('_loadColumnDefinitionsFromServer error:', err);
         }
+    }
+    
+    async _loadPeopleList(forceRefresh = false) {
+        const now = Date.now();
+        
+        // ─── השתמש ב-cache אם תקף ───
+        if (!forceRefresh && 
+            this._peopleCache && 
+            this._peopleCacheTime &&
+            (now - this._peopleCacheTime) < this._peopleCacheMaxAge) {
+            return this._peopleCache;
+        }
+
+        try {
+            const res = await fetch('/PhoneDirectory/GetPeopleNames', {
+                credentials: 'include'
+            });
+
+            const people = await res.json();
+            if (people?.length > 0) {
+                this._peopleCache = people;
+                this._peopleCacheTime = now;
+                return people;
+            }
+        } catch (err) {
+            console.warn('_loadPeopleList error:', err);
+        }
+        
+        return this._peopleCache || [];
+    }
+
+    // ══════════════════════════════════════════════════════════
+    // People Picker - Autocomplete מספר הטלפונים
+    // ══════════════════════════════════════════════════════════
+    _buildPeoplePicker({
+        fieldKey,
+        elementId,
+        currentValue = '',
+        placeholder = 'הקלד שם...',
+        readOnly = false,
+        allowMultiple = false,
+    }) {
+        const isDisabled    = readOnly;
+        const disabledAttr  = isDisabled ? 'disabled' : '';
+        const readOnlyClass = isDisabled ? 'sc-edit-input-readonly' : '';
+
+        if (allowMultiple) {
+            // ─── Multi People Picker ───
+            const currentValues = currentValue
+                ? currentValue.split(',').map(v => v.trim()).filter(Boolean)
+                : [];
+
+            const tagsHtml = currentValues.map(v => `
+                <span class="sc-people-tag"
+                    data-value="${this.escHtml(v)}">
+                    <i class="fas fa-user" style="font-size:0.65rem"></i>
+                    <span>${this.escHtml(v)}</span>
+                    ${!isDisabled ? `
+                    <button type="button"
+                            class="sc-people-tag-remove"
+                            onclick="window._scDashboard
+                                ._removePeopleTag('${this.escHtml(fieldKey)}',
+                                    '${this.escHtml(v)}')">
+                        <i class="fas fa-times"></i>
+                    </button>` : ''}
+                </span>`).join('');
+
+            return `
+            <div class="sc-people-picker-wrap ${readOnlyClass}"
+                id="scPeoplePicker_${this.escHtml(fieldKey)}"
+                data-field-key="${this.escHtml(fieldKey)}"
+                data-allow-multiple="true"
+                data-current-value="${this.escHtml(currentValue)}">
+                <div class="sc-people-tags-container"
+                    id="scPeopleTags_${this.escHtml(fieldKey)}">
+                    ${tagsHtml}
+                    ${!isDisabled ? `
+                    <input type="text"
+                        id="${elementId}_input"
+                        class="sc-people-search-input"
+                        placeholder="${this.escHtml(placeholder)}"
+                        autocomplete="off"
+                        oninput="window._scDashboard
+                            ._onPeopleSearchInput(this,
+                                '${this.escHtml(fieldKey)}', true)"/>
+                    ` : ''}
+                </div>
+                <div class="sc-people-dropdown"
+                    id="scPeopleDropdown_${this.escHtml(fieldKey)}"
+                    style="display:none">
+                </div>
+                <input type="hidden"
+                    id="${elementId}"
+                    value="${this.escHtml(currentValue)}"/>
+            </div>`;
+        }
+
+        // ─── Single People Picker ───
+        return `
+        <div class="sc-people-picker-wrap ${readOnlyClass}"
+            id="scPeoplePicker_${this.escHtml(fieldKey)}"
+            data-field-key="${this.escHtml(fieldKey)}"
+            data-allow-multiple="false">
+            <div class="sc-people-input-wrap">
+                <i class="fas fa-user sc-people-icon"></i>
+                <input type="text"
+                    id="${elementId}"
+                    class="sc-edit-input sc-people-search-input"
+                    data-dynamic-key="${this.escHtml(fieldKey)}"
+                    value="${this.escHtml(currentValue)}"
+                    placeholder="${this.escHtml(placeholder)}"
+                    autocomplete="off"
+                    ${disabledAttr}
+                   oninput="window._scDashboard
+                        ._onPeopleSearchInput(this,
+                            '${this.escHtml(fieldKey)}', false)"
+                    onfocus="window._scDashboard
+                        ._onPeopleSearchInput(this,
+                            '${this.escHtml(fieldKey)}', false)"
+                    onclick="window._scDashboard
+                        ._onPeopleSearchInput(this,
+                            '${this.escHtml(fieldKey)}', false)"
+                    onblur="setTimeout(() =>
+                        window._scDashboard
+                            ._closePeopleDropdown(
+                                '${this.escHtml(fieldKey)}'),
+                        200)"/>
+                ${!isDisabled ? `
+                <button type="button"
+                        class="sc-people-clear-btn"
+                        style="display:${currentValue ? 'flex' : 'none'}"
+                        onclick="window._scDashboard
+                            ._clearPeopleField('${this.escHtml(fieldKey)}',
+                                '${elementId}')">
+                    <i class="fas fa-times"></i>
+                </button>` : ''}
+            </div>
+            <div class="sc-people-dropdown"
+                id="scPeopleDropdown_${this.escHtml(fieldKey)}"
+                style="display:none">
+            </div>
+        </div>`;
+    }
+
+    // ─── עדכן input - הצג dropdown ───
+    async _onPeopleSearchInput(inputEl, fieldKey, allowMultiple) {
+        const term     = (inputEl.value || '').trim().toLowerCase();
+        const dropdown = document.getElementById(
+            `scPeopleDropdown_${fieldKey}`);
+        if (!dropdown) return;
+
+        // ─── טען רשימת אנשים (עם cache) ───
+        const people = await this._loadPeopleList();
+
+        if (!people.length) {
+            dropdown.innerHTML = `
+                <div class="sc-people-dropdown-empty">
+                    <i class="fas fa-exclamation-circle" style="color:#f59e0b"></i>
+                    <span>לא נמצאו עובדים - בדוק חיבור לספר הטלפונים</span>
+                </div>`;
+            dropdown.style.display = 'block';
+            
+            // ─── לוג לאיתור תקלה ───
+            console.warn('People list is empty for field:', fieldKey);
+            return;
+        }
+
+        // ─── סנן לפי חיפוש ───
+        const filtered = term.length < 1
+            ? people.slice(0, 50)
+            : people.filter(p =>
+                p.toLowerCase().includes(term)
+            ).slice(0, 30);
+
+        if (!filtered.length) {
+            dropdown.innerHTML = `
+                <div class="sc-people-dropdown-empty">
+                    <i class="fas fa-search" style="color:#555"></i>
+                    <span>לא נמצאו תוצאות</span>
+                </div>`;
+            dropdown.style.display = 'block';
+            return;
+        }
+
+        // ─── קבל ערכים נוכחיים (ל-multi) ───
+        let currentValues = new Set();
+        if (allowMultiple) {
+            const wrap = document.getElementById(
+                `scPeoplePicker_${fieldKey}`);
+            const hiddenInput = wrap?.querySelector('input[type="hidden"]');
+            const val = hiddenInput?.value || '';
+            currentValues = new Set(
+                val.split(',').map(v => v.trim()).filter(Boolean));
+        }
+
+        dropdown.innerHTML = filtered.map(p => {
+            const isSelected = allowMultiple && currentValues.has(p);
+            return `
+            <div class="sc-people-option ${isSelected
+                    ? 'sc-people-option-selected' : ''}"
+                onclick="window._scDashboard._selectPerson(
+                    '${this.escHtml(fieldKey)}',
+                    '${this.escHtml(p)}',
+                    ${allowMultiple})"
+                title="${this.escHtml(p.email || '')}">
+                <div class="sc-people-option-avatar">
+                    ${p.charAt(0).toUpperCase()}
+                </div>
+                <div class="sc-people-option-info">
+                    <div class="sc-people-option-name">
+                        ${this.escHtml(p)}
+                    </div>
+                </div>
+                ${isSelected ? `
+                <i class="fas fa-check"
+                style="color:#6366f1;font-size:0.7rem;
+                        flex-shrink:0"></i>` : ''}
+            </div>`;
+        }).join('');
+
+        dropdown.style.display = 'block';
+    }
+
+    // ─── בחר אדם מה-dropdown ───
+    _selectPerson(fieldKey, personName, allowMultiple) {
+        const dropdown = document.getElementById(
+            `scPeopleDropdown_${fieldKey}`);
+
+        if (!allowMultiple) {
+            // ─── Single: עדכן input ישירות ───
+            // נסה למצוא לפי ID או לפי data-dynamic-key
+            const input = document.getElementById(fieldKey) ||
+                document.getElementById(`scEditDynamic_${fieldKey}`) ||
+                document.getElementById(`scAddDynamic_${fieldKey}`) ||
+                document.querySelector(`[data-dynamic-key="${fieldKey}"].sc-people-search-input`);
+            
+            if (input) {
+                input.value = personName;
+                // ─── עדכן גם כפתור clear ───
+                const wrap = document.getElementById(`scPeoplePicker_${fieldKey}`);
+                const clearBtn = wrap?.querySelector('.sc-people-clear-btn');
+                if (clearBtn) clearBtn.style.display = 'flex';
+            }
+
+            this._closePeopleDropdown(fieldKey);
+            return;
+        }
+
+        // ─── Multi: הוסף tag ───
+        const wrap       = document.getElementById(
+            `scPeoplePicker_${fieldKey}`);
+        const hiddenInput = wrap?.querySelector('input[type="hidden"]');
+        const tagsContainer = document.getElementById(
+            `scPeopleTags_${fieldKey}`);
+
+        if (!hiddenInput || !tagsContainer) return;
+
+        const currentValues = new Set(
+            (hiddenInput.value || '')
+                .split(',')
+                .map(v => v.trim())
+                .filter(Boolean)
+        );
+
+        if (currentValues.has(personName)) {
+            // ─── הסר אם כבר נבחר ───
+            currentValues.delete(personName);
+        } else {
+            currentValues.add(personName);
+        }
+
+        hiddenInput.value     = [...currentValues].join(', ');
+        wrap.dataset.currentValue = hiddenInput.value;
+
+        // ─── בנה מחדש את ה-tags ───
+        const searchInput = tagsContainer.querySelector(
+            '.sc-people-search-input');
+        tagsContainer.innerHTML = '';
+
+        [...currentValues].forEach(name => {
+            const tag = document.createElement('span');
+            tag.className  = 'sc-people-tag';
+            tag.dataset.value = name;
+            tag.innerHTML  = `
+                <i class="fas fa-user" style="font-size:0.65rem"></i>
+                <span>${this.escHtml(name)}</span>
+                <button type="button" class="sc-people-tag-remove"
+                        onclick="window._scDashboard
+                            ._removePeopleTag('${this.escHtml(fieldKey)}',
+                                '${this.escHtml(name)}')">
+                    <i class="fas fa-times"></i>
+                </button>`;
+            tagsContainer.appendChild(tag);
+        });
+
+        if (searchInput) {
+            tagsContainer.appendChild(searchInput);
+            searchInput.value = '';
+            searchInput.focus();
+        }
+
+        // ─── רענן dropdown ───
+        this._onPeopleSearchInput(
+            searchInput || tagsContainer,
+            fieldKey,
+            true
+        );
+    }
+
+    // ─── הסר tag ───
+    _removePeopleTag(fieldKey, personName) {
+        const wrap        = document.getElementById(
+            `scPeoplePicker_${fieldKey}`);
+        const hiddenInput = wrap?.querySelector('input[type="hidden"]');
+        const tagsContainer = document.getElementById(
+            `scPeopleTags_${fieldKey}`);
+
+        if (!hiddenInput || !tagsContainer) return;
+
+        const currentValues = new Set(
+            (hiddenInput.value || '')
+                .split(',')
+                .map(v => v.trim())
+                .filter(Boolean)
+        );
+        currentValues.delete(personName);
+        hiddenInput.value = [...currentValues].join(', ');
+
+        // ─── הסר tag מה-DOM ───
+        const tag = tagsContainer.querySelector(
+            `[data-value="${CSS.escape(personName)}"]`);
+        if (tag) tag.remove();
+    }
+
+    // ─── נקה שדה ───
+    _clearPeopleField(fieldKey, elementId) {
+        const input = document.getElementById(elementId);
+        if (input) {
+            input.value = '';
+            input.focus();
+        }
+
+        const wrap = document.getElementById(
+            `scPeoplePicker_${fieldKey}`);
+        const clearBtn = wrap?.querySelector('.sc-people-clear-btn');
+        if (clearBtn) clearBtn.style.display = 'none';
+
+        this._closePeopleDropdown(fieldKey);
+    }
+
+    // ─── סגור dropdown ───
+    _closePeopleDropdown(fieldKey) {
+        const dropdown = document.getElementById(
+            `scPeopleDropdown_${fieldKey}`);
+        if (dropdown) dropdown.style.display = 'none';
     }
 
     // ══════════════════════════════════════════════════════════
@@ -289,10 +647,6 @@ class SystemsCatalogDashboard {
             const el = document.getElementById(id);
             if (el) el.style.display = isLoggedIn ? '' : 'none';
         });
-
-        // ── back-to-main-btn - מוסתר כשאין משתמש ──
-        const backBtn = document.querySelector('.back-to-main-btn');
-        if (backBtn) backBtn.style.display = isLoggedIn ? '' : 'none';
 
         // ── user-info בתוך user-menu-section ──
         // מוסתר כשאין משתמש (הכפתור לוגין יחליף אותו)
@@ -1415,6 +1769,11 @@ class SystemsCatalogDashboard {
                                 <i class="fas fa-chevron-down sc-filters-chevron"
                                    id="scFiltersChevron"></i>
                             </button>
+                            <button id="scClearFilters"
+                                    class="sc-clear-filters-btn">
+                                <i class="fas fa-filter-circle-xmark"></i>
+                                נקה הכל
+                            </button>
                             <div id="scActiveFilterTags"
                                  class="sc-active-filter-tags"></div>
                         </div>
@@ -1427,11 +1786,6 @@ class SystemsCatalogDashboard {
                                     <i class="fas fa-filter"></i>
                                     סינון מערכות
                                 </span>
-                                <button id="scClearFilters"
-                                        class="sc-clear-filters-btn">
-                                    <i class="fas fa-filter-circle-xmark"></i>
-                                    נקה הכל
-                                </button>
                             </div>
                             <div class="sc-filters-popup-grid">
                                 ${this._buildFilterGroups()}
@@ -1537,39 +1891,6 @@ class SystemsCatalogDashboard {
 
             <div id="scToast" class="sc-toast"></div>
 
-            <!-- ══ Multi-Select Toolbar ══ -->
-            <div id="scMultiToolbar" class="sc-multi-toolbar" style="display:none">
-                <div class="sc-multi-toolbar-right">
-                    <span class="sc-multi-count">
-                        <i class="fas fa-check-square"></i>
-                        <span id="scMultiCount">0</span>
-                        מערכות נבחרו
-                    </span>
-                    <button class="sc-multi-clear-btn" id="scMultiClear">
-                        <i class="fas fa-times"></i> בטל בחירה
-                    </button>
-                </div>
-                <div class="sc-multi-toolbar-left">
-                    <button id="scBulkValidateBtn"
-                            class="sc-multi-action-btn sc-multi-validate-btn"
-                            title="שלח תיקוף לנבחרים"
-                            style="display:none">
-                        <i class="fas fa-envelope"></i>
-                        שלח תיקוף לנבחרים
-                    </button>
-                    <button class="sc-multi-action-btn sc-multi-edit-btn"
-                            id="scMultiEditBtn"
-                            style="display:none">
-                        <i class="fas fa-edit"></i> ערוך נבחרים
-                    </button>
-                    <button class="sc-multi-action-btn sc-multi-delete-btn"
-                            id="scMultiDeleteBtn"
-                            style="display:none">
-                        <i class="fas fa-trash-alt"></i> מחק נבחרים
-                    </button>
-                </div>
-            </div>
-
             <div class="sc-scroll-wrapper">
                 <div id="scContent" class="sc-content"></div>
             </div>
@@ -1592,157 +1913,170 @@ class SystemsCatalogDashboard {
 
 
     async _openBulkValidationModal() {
-        if ((!this.isAdmin && !this.canSendValidation) || this.selectedSystems.size === 0) return;
+        if ((!this.isAdmin && !this.canSendValidation) || 
+            this.selectedSystems.size === 0) return;
 
-        // בנה מפה של מנהל → מייל (דרך PhoneDirectory)
         const systemIds = [...this.selectedSystems];
-        const systems = systemIds.map(id =>
-            this.allSystems.find(s => s.id === id)).filter(Boolean);
+        const systems = systemIds
+            .map(id => this.allSystems.find(s => s.id === id))
+            .filter(Boolean);
 
-        // הצג מודל עם רשימת מערכות + שדות מייל
+        // ── הסר מודל קיים ──
+        document.getElementById('scBulkValidateModal')?.remove();
+
         const modal = document.createElement('div');
         modal.id = 'scBulkValidateModal';
         modal.className = 'sc-modal-overlay';
 
         const rowsHtml = systems.map(s => `
-        <tr>
-            <td style="padding:6px 10px;font-size:0.82rem;
-                       color:#e0e0e0;font-weight:600">
-                ${this.escHtml(s.name || '')}
-            </td>
-            <td style="padding:6px 10px;font-size:0.78rem;color:#888">
-                ${this.escHtml(s.systemManager || '—')}
-            </td>
-            <td style="padding:6px 10px">
-                <input type="email"
-                       id="scBVEmail_${this.escHtml(s.id)}"
-                       class="sc-edit-input"
-                       style="font-size:0.78rem;padding:4px 8px;
-                              direction:ltr"
-                       placeholder="מייל מנהל..."
-                       value=""/>
-            </td>
-        </tr>`).join('');
+            <tr>
+                <td style="padding:6px 10px;font-size:0.82rem;
+                        color:#e0e0e0;font-weight:600">
+                    ${this.escHtml(s.name || '')}
+                </td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:#888">
+                    ${this.escHtml(s.systemManager || '—')}
+                </td>
+                <td style="padding:6px 10px">
+                    <input type="email"
+                        id="scBVEmail_${this.escHtml(s.id)}"
+                        class="sc-edit-input"
+                        style="font-size:0.78rem;padding:4px 8px;
+                                direction:ltr"
+                        placeholder="מייל מנהל..."
+                        value=""/>
+                </td>
+            </tr>`).join('');
 
-modal.innerHTML = `
-<div class="sc-modal" style="max-width:680px;width:95%">
-    <div class="sc-modal-header">
-        <h3 class="sc-modal-title">
-            <i class="fas fa-envelope" style="color:#6366f1"></i>
-            שליחת תיקוף מרובה
-            <span class="sc-multi-edit-count-badge">
-                ${systems.length} מערכות
-            </span>
-        </h3>
-        <button class="sc-modal-close" id="scBVClose">&times;</button>
-    </div>
-    <div class="sc-modal-body" style="max-height:60vh;overflow-y:auto">
-        
-        <!-- ── אפשרות שליחה מרוכזת ── -->
-        <div style="padding:12px 16px;background:rgba(99,102,241,0.08);
-                    border:1px solid rgba(99,102,241,0.25);border-radius:8px;
-                    margin-bottom:12px;">
-            <div style="font-size:0.85rem;font-weight:700;color:#a5b4fc;
-                        margin-bottom:8px;display:flex;align-items:center;gap:6px">
-                <i class="fas fa-envelope-open-text"></i>
-                שליחה מרוכזת (מומלץ)
+        modal.innerHTML = `
+        <div class="sc-modal" style="max-width:680px;width:95%">
+            <div class="sc-modal-header">
+                <h3 class="sc-modal-title">
+                    <i class="fas fa-envelope" style="color:#6366f1"></i>
+                    שליחת תיקוף מרובה
+                    <span class="sc-multi-edit-count-badge">
+                        ${systems.length} מערכות
+                    </span>
+                </h3>
+                <button type="button" 
+                        class="sc-modal-close" 
+                        id="scBVClose"
+                        style="cursor:pointer">&times;</button>
             </div>
-            <div style="font-size:0.78rem;color:#888;margin-bottom:10px;line-height:1.5">
-                שלח מייל אחד עם כל הקישורים מקובצים לפי מנהל מערכת.
-                המייל יישלח אליך ותוכל להעביר לכל מנהל את הקישורים הרלוונטיים.
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <input type="email"
-                       id="scBVMyEmail"
-                       class="sc-edit-input"
-                       style="flex:1;min-width:200px;font-size:0.82rem;
-                              padding:6px 10px;direction:ltr"
-                       placeholder="המייל שלך..."/>
-                <button id="scBVSendMerged"
-                        style="padding:7px 16px;
-                               background:linear-gradient(135deg,#4f46e5,#7c3aed);
-                               border:none;border-radius:6px;color:white;
-                               font-size:0.82rem;font-weight:700;cursor:pointer;
-                               display:flex;align-items:center;gap:6px;
-                               font-family:inherit;white-space:nowrap">
-                    <i class="fas fa-paper-plane"></i>
-                    שלח מרוכז
-                </button>
-            </div>
-        </div>
+            <div class="sc-modal-body" style="max-height:60vh;overflow-y:auto">
+                
+                <!-- ── אפשרות שליחה מרוכזת ── -->
+                <div style="padding:12px 16px;background:rgba(99,102,241,0.08);
+                            border:1px solid rgba(99,102,241,0.25);border-radius:8px;
+                            margin-bottom:12px;">
+                    <div style="font-size:0.85rem;font-weight:700;color:#a5b4fc;
+                                margin-bottom:8px;display:flex;align-items:center;gap:6px">
+                        <i class="fas fa-envelope-open-text"></i>
+                        שליחה מרוכזת (מומלץ)
+                    </div>
+                    <div style="font-size:0.78rem;color:#888;margin-bottom:10px;line-height:1.5">
+                        שלח מייל אחד עם כל הקישורים מקובצים לפי מנהל מערכת.
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <input type="email"
+                            id="scBVMyEmail"
+                            class="sc-edit-input"
+                            style="flex:1;min-width:200px;font-size:0.82rem;
+                                    padding:6px 10px;direction:ltr"
+                            placeholder="המייל שלך..."/>
+                        <button type="button"
+                                id="scBVSendMerged"
+                                style="padding:7px 16px;
+                                    background:linear-gradient(135deg,#4f46e5,#7c3aed);
+                                    border:none;border-radius:6px;color:white;
+                                    font-size:0.82rem;font-weight:700;cursor:pointer;
+                                    display:flex;align-items:center;gap:6px;
+                                    font-family:inherit;white-space:nowrap">
+                            <i class="fas fa-paper-plane"></i>
+                            שלח מרוכז
+                        </button>
+                    </div>
+                </div>
 
-        <!-- ── הפרדה ── -->
-        <div style="display:flex;align-items:center;gap:10px;margin:12px 0;
-                    color:#444;font-size:0.75rem">
-            <div style="flex:1;height:1px;background:#2a2a4e"></div>
-            <span>או שלח מייל נפרד לכל מנהל</span>
-            <div style="flex:1;height:1px;background:#2a2a4e"></div>
-        </div>
+                <div style="display:flex;align-items:center;gap:10px;margin:12px 0;
+                            color:#444;font-size:0.75rem">
+                    <div style="flex:1;height:1px;background:#2a2a4e"></div>
+                    <span>או שלח מייל נפרד לכל מנהל</span>
+                    <div style="flex:1;height:1px;background:#2a2a4e"></div>
+                </div>
 
-        <div style="font-size:0.82rem;color:#888;margin-bottom:12px;
-                    padding:8px 12px;background:rgba(99,102,241,0.06);
-                    border-radius:6px;border:1px solid rgba(99,102,241,0.2)">
-            <i class="fas fa-info-circle" style="color:#6366f1"></i>
-            המערכות יסומנו כ"נדרש תיקוף" ומייל יישלח לכל מנהל.
-        </div>
-        <table style="width:100%;border-collapse:collapse;
-                      font-size:0.82rem;direction:rtl">
-            <thead>
-                <tr style="background:#1a1a2e">
-                    <th style="padding:8px 10px;color:#888;text-align:right;
-                               font-weight:600;border-bottom:2px solid #2a2a4e">
-                        מערכת
-                    </th>
-                    <th style="padding:8px 10px;color:#888;text-align:right;
-                               font-weight:600;border-bottom:2px solid #2a2a4e">
-                        מנהל מערכת
-                    </th>
-                    <th style="padding:8px 10px;color:#888;text-align:right;
-                               font-weight:600;border-bottom:2px solid #2a2a4e">
-                        מייל מנהל
-                    </th>
-                </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-        </table>
-    </div>
-    <div class="sc-modal-footer" style="justify-content:space-between;
-                                        flex-wrap:wrap;gap:8px">
-        <div style="display:flex;gap:8px">
-            <button class="sc-modal-cancel-btn" id="scBVCancel">
-                <i class="fas fa-times"></i> ביטול
-            </button>
-            <button id="scBVSend"
-                    style="padding:8px 18px;
-                           background:linear-gradient(135deg,#4f46e5,#7c3aed);
-                           border:none;border-radius:6px;color:white;
-                           font-size:0.85rem;font-weight:700;cursor:pointer;
-                           display:flex;align-items:center;gap:6px;
-                           font-family:inherit">
-                <i class="fas fa-paper-plane"></i>
-                שלח נפרד (${systems.length})
-            </button>
-        </div>
-    </div>
-</div>`;
+                <div style="font-size:0.82rem;color:#888;margin-bottom:12px;
+                            padding:8px 12px;background:rgba(99,102,241,0.06);
+                            border-radius:6px;border:1px solid rgba(99,102,241,0.2)">
+                    <i class="fas fa-info-circle" style="color:#6366f1"></i>
+                    המערכות יסומנו כ"נדרש תיקוף" ומייל יישלח לכל מנהל.
+                </div>
+                <table style="width:100%;border-collapse:collapse;
+                            font-size:0.82rem;direction:rtl">
+                    <thead>
+                        <tr style="background:#1a1a2e">
+                            <th style="padding:8px 10px;color:#888;text-align:right;
+                                    font-weight:600;border-bottom:2px solid #2a2a4e">
+                                מערכת
+                            </th>
+                            <th style="padding:8px 10px;color:#888;text-align:right;
+                                    font-weight:600;border-bottom:2px solid #2a2a4e">
+                                מנהל מערכת
+                            </th>
+                            <th style="padding:8px 10px;color:#888;text-align:right;
+                                    font-weight:600;border-bottom:2px solid #2a2a4e">
+                                מייל מנהל
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            </div>
+            <div class="sc-modal-footer" style="justify-content:space-between;
+                                                flex-wrap:wrap;gap:8px">
+                <div style="display:flex;gap:8px">
+                    <button type="button"
+                            class="sc-modal-cancel-btn" 
+                            id="scBVCancel">
+                        <i class="fas fa-times"></i> ביטול
+                    </button>
+                    <button type="button"
+                            id="scBVSend"
+                            style="padding:8px 18px;
+                                background:linear-gradient(135deg,#4f46e5,#7c3aed);
+                                border:none;border-radius:6px;color:white;
+                                font-size:0.85rem;font-weight:700;cursor:pointer;
+                                display:flex;align-items:center;gap:6px;
+                                font-family:inherit">
+                        <i class="fas fa-paper-plane"></i>
+                        שלח נפרד (${systems.length})
+                    </button>
+                </div>
+            </div>
+        </div>`;
 
         document.body.appendChild(modal);
 
         const closeModal = () => modal.remove();
-        document.getElementById('scBVClose')
-            .addEventListener('click', closeModal);
-        document.getElementById('scBVCancel')
-            .addEventListener('click', closeModal);
+        modal.querySelector('#scBVClose')
+            ?.addEventListener('click', closeModal);
+        
+        modal.querySelector('#scBVCancel')
+            ?.addEventListener('click', closeModal);
 
-        // ─── נעל כפתור שליחה בזמן טעינה ───
-        const sendBtn = document.getElementById('scBVSend');
+        // ← סגירה בלחיצה על הרקע
+        modal.addEventListener('click', e => {
+            if (e.target === modal) closeModal();
+        });
+
+        // ── Auto-fill מיילים ──
+        const sendBtn = modal.querySelector('#scBVSend');
         if (sendBtn) {
             sendBtn.disabled = true;
             sendBtn.innerHTML =
                 '<i class="fas fa-spinner fa-spin"></i> טוען מיילים...';
         }
 
-        // ─── פונקציית Auto-fill מיילים ───
         const autoFillEmails = async () => {
             for (const s of systems) {
                 if (!s.systemManager) continue;
@@ -1754,7 +2088,7 @@ modal.innerHTML = `
                     );
                     const data = await res.json();
                     if (data.success && data.email) {
-                        const inp = document.getElementById(`scBVEmail_${s.id}`);
+                        const inp = modal.querySelector(`#scBVEmail_${s.id}`);
                         if (inp && !inp.value) inp.value = data.email;
                     }
                 } catch (err) {
@@ -1763,68 +2097,67 @@ modal.innerHTML = `
             }
         };
 
-        // ─── הפעל אוטומטית, ואחרי סיום - שחרר כפתור שליחה ───
         autoFillEmails().finally(() => {
-            if (sendBtn) {
-                sendBtn.disabled = false;
-                sendBtn.innerHTML =
+            const btn = modal.querySelector('#scBVSend');
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML =
                     `<i class="fas fa-paper-plane"></i> שלח תיקוף (${systems.length})`;
             }
         });
 
-        // ─── Auto-fill מייל המשתמש המחובר ───
-        const autoFillMyEmail = async () => {
-            try {
-                const response = await fetch('/Auth/GetCurrentUserEmail', {
-                    credentials: 'include'
-                });
-                if (!response.ok) return;
+        // ── Auto-fill מייל המשתמש המחובר ──
+        try {
+            const response = await fetch('/Auth/GetCurrentUserEmail', {
+                credentials: 'include'
+            });
+            if (response.ok) {
                 const data = await response.json();
                 const myEmail = data.email || data.username || null;
                 if (myEmail) {
-                    const inp = document.getElementById('scBVMyEmail');
+                    const inp = modal.querySelector('#scBVMyEmail');
                     if (inp && !inp.value) inp.value = myEmail;
                 }
-            } catch (err) {
-                console.warn('GetCurrentUserEmail error:', err);
             }
-        };
+        } catch (err) {
+            console.warn('GetCurrentUserEmail error:', err);
+        }
 
-        // ─── מלא מייל אוטומטית בטעינה ───
-        autoFillMyEmail();
-
-        // ─── שלח מרוכז ───
-        document.getElementById('scBVSendMerged')
+        // ── שלח מרוכז ──
+        modal.querySelector('#scBVSendMerged')
             ?.addEventListener('click', async () => {
-                const myEmail = document.getElementById('scBVMyEmail')?.value?.trim();
+                const myEmail = modal.querySelector('#scBVMyEmail')?.value?.trim();
                 
                 if (!myEmail) {
                     this.showToast('נדרש מייל יעד לשליחה מרוכזת', 'error');
-                    document.getElementById('scBVMyEmail')?.focus();
+                    modal.querySelector('#scBVMyEmail')?.focus();
                     return;
                 }
 
-                const btn = document.getElementById('scBVSendMerged');
+                const btn = modal.querySelector('#scBVSendMerged');
                 if (btn) {
                     btn.disabled = true;
                     btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> שולח...';
                 }
 
                 try {
-                    const res = await fetch('/SystemsCatalog/SendBulkValidationLinksToMe', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        credentials: 'include',
-                        body: JSON.stringify({
-                            systemIds: systemIds,
-                            toEmail: myEmail
-                        })
-                    });
+                    const res = await fetch(
+                        '/SystemsCatalog/SendBulkValidationLinksToMe', 
+                        {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            credentials: 'include',
+                            body: JSON.stringify({
+                                systemIds: systemIds,
+                                toEmail: myEmail
+                            })
+                        }
+                    );
                     const data = await res.json();
 
                     if (!data.success) throw new Error(data.error || 'שגיאה בשליחה');
 
-                    // ─── עדכן מקומית (השרת כבר שמר) ───
+                    // ── עדכן מקומית ──
                     systemIds.forEach(id => {
                         const sys = this.allSystems.find(s => s.id === id);
                         if (sys) {
@@ -1833,41 +2166,20 @@ modal.innerHTML = `
                                 new Date().toISOString().substring(0, 16).replace('T', ' ');
                         }
                     });
+                    
                     this.applyFiltersAndSort();
                     this.renderContent();
                     this.updateStats();
-
-                    // ─── הצג הצלחה ───
-                    const modalBody = modal.querySelector('.sc-modal-body');
-                    const successDiv = document.createElement('div');
-                    successDiv.style.cssText = `
-                        margin-top:12px;padding:12px 16px;
-                        background:rgba(34,197,94,0.12);
-                        border:1px solid rgba(34,197,94,0.35);
-                        border-radius:8px;color:#86efac;
-                        font-size:0.85rem;font-weight:600;
-                        display:flex;align-items:center;gap:8px;
-                    `;
-                    successDiv.innerHTML = `
-                        <i class="fas fa-check-circle" style="color:#22c55e;font-size:1rem"></i>
-                        <div>
-                            <div>✅ מייל מרוכז נשלח ל-${myEmail}</div>
-                            <div style="font-size:0.75rem;color:#888;margin-top:4px">
-                                ${systemIds.length} קישורים מקובצים לפי מנהל מערכת
-                            </div>
-                        </div>
-                    `;
-                    modalBody.insertBefore(successDiv, modalBody.firstChild);
 
                     if (btn) {
                         btn.disabled = false;
                         btn.innerHTML = '<i class="fas fa-check"></i> נשלח!';
                         btn.style.background = 'rgba(34,197,94,0.2)';
-                        btn.style.border = '1px solid rgba(34,197,94,0.4)';
                         setTimeout(() => {
-                            btn.innerHTML = '<i class="fas fa-paper-plane"></i> שלח מרוכז';
-                            btn.style.background = '';
-                            btn.style.border = '';
+                            if (btn) {
+                                btn.innerHTML = '<i class="fas fa-paper-plane"></i> שלח מרוכז';
+                                btn.style.background = '';
+                            }
                         }, 3000);
                     }
 
@@ -1882,90 +2194,19 @@ modal.innerHTML = `
                 }
             });
 
-        // ─── כפתור "מלא מייל שלי" ───
-        document.getElementById('scBVFillMyEmail')
+        // ── שלח נפרד ──
+        modal.querySelector('#scBVSend')
             ?.addEventListener('click', async () => {
-                const fillBtn = document.getElementById('scBVFillMyEmail');
-                
-                // ─── קבל מייל של המשתמש המחובר ───
-                let myEmail = '';
-                
-                if (fillBtn) {
-                    fillBtn.disabled = true;
-                    fillBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> מחפש...';
-                }
-                
-                try {
-                    // ─── נסה לקבל מייל לפי שם המשתמש המחובר ───
-                    const response = await fetch('/Auth/GetCurrentUserEmail', {
-                        credentials: 'include'
-                    });
-
-                    if (!response.ok) {
-                        myEmail = null;
-                        return null;
-                    }
-
-                    const data = await response.json();
-                    myEmail = data.email || data.username || null;
-                    
-                } catch (err) {
-                    console.warn('GetManagerEmail (self) error:', err);
-                }
-                
-                if (!myEmail) {
-                    this.showToast('לא נמצא מייל עבור המשתמש המחובר', 'error');
-                    if (fillBtn) {
-                        fillBtn.disabled = false;
-                        fillBtn.innerHTML = '<i class="fas fa-magic"></i></i> מלא מייל שלי';
-                    }
-                    return;
-                }
-                
-                // ─── מלא את המייל שלי בכל השדות הריקים ───
-                let filledCount = 0;
-                systems.forEach(s => {
-                    const inp = document.getElementById(`scBVEmail_${s.id}`);
-                    if (inp) {
-                        inp.value = myEmail;
-                        inp.style.borderColor = '#6366f1';
-                        inp.style.background = 'rgba(99,102,241,0.06)';
-                        setTimeout(() => {
-                            inp.style.borderColor = '';
-                            inp.style.background = '';
-                        }, 2000);
-                        filledCount++;
-                    }
-                });
-                
-                if (fillBtn) {
-                    fillBtn.disabled = false;
-                    fillBtn.innerHTML = `<i class="fas fa-check"></i> מולאו ${filledCount} שדות`;
-                    fillBtn.style.background = 'rgba(34,197,94,0.15)';
-                    fillBtn.style.borderColor = 'rgba(34,197,94,0.4)';
-                    fillBtn.style.color = '#86efac';
-                    
-                    setTimeout(() => {
-                        fillBtn.innerHTML = '<i class="fas fa-magic"></i></i> מלא מייל שלי';
-                    }, 3000);
-                }
-                
-                this.showToast(`✅ מולא המייל ${myEmail} ב-${filledCount} שדות`, 'success');
-            });
-
-        // שלח
-        document.getElementById('scBVSend')
-            ?.addEventListener('click', async () => {
-                const sendBtn = document.getElementById('scBVSend');
-                if (sendBtn) {
-                    sendBtn.disabled = true;
-                    sendBtn.innerHTML =
+                const btn = modal.querySelector('#scBVSend');
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerHTML =
                         '<i class="fas fa-spinner fa-spin"></i> שולח...';
                 }
 
                 const managerEmailMap = {};
                 systems.forEach(s => {
-                    const inp = document.getElementById(`scBVEmail_${s.id}`);
+                    const inp = modal.querySelector(`#scBVEmail_${s.id}`);
                     if (inp?.value?.trim())
                         managerEmailMap[s.id] = inp.value.trim();
                 });
@@ -1988,11 +2229,7 @@ modal.innerHTML = `
                     if (!data.success)
                         throw new Error(data.error || 'שגיאה בשליחה');
 
-                    // אל תסגור את המודל - הצג סטטוס בתוכו
-                    const sendBtn = document.getElementById('scBVSend');
                     const modalBody = modal.querySelector('.sc-modal-body');
-
-                    // הוסף div סטטוס בתחתית ה-modal body:
                     const statusDiv = document.createElement('div');
                     statusDiv.style.cssText = `
                         margin-top:12px;padding:12px 16px;
@@ -2006,46 +2243,41 @@ modal.innerHTML = `
                         <i class="fas fa-check-circle" style="color:#22c55e;font-size:1rem"></i>
                         <div>
                             <div>✅ ${data.message}</div>
-                            ${data.noManagerCount > 0
-                            ? `<div style="font-size:0.78rem;color:#fcd34d;margin-top:4px">
-                                    ⚠️ ${data.noManagerCount} מערכות ללא מנהל - נשלח סיכום לטל יוחאי
-                                </div>`
-                            : ''}
                             <div style="font-size:0.75rem;color:#888;margin-top:4px">
                                 נשלחו: ${data.sentCount} | סומנו: ${data.markedCount}
                             </div>
                         </div>
                     `;
-                    modalBody.appendChild(statusDiv);
+                    modalBody?.appendChild(statusDiv);
 
-                    // שנה את כפתור השליחה לכפתור סגירה:
-                    if (sendBtn) {
-                        sendBtn.disabled = false;
-                        sendBtn.innerHTML = '<i class="fas fa-times"></i> סגור';
-                        sendBtn.style.background = 'rgba(107,114,128,0.2)';
-                        sendBtn.style.border = '1px solid rgba(107,114,128,0.4)';
-                        // החלף event listener:
-                        sendBtn.replaceWith(sendBtn.cloneNode(true));
-                        document.getElementById('scBVSend')
-                            ?.addEventListener('click', () => {
-                                modal.remove();
-                                this.selectedSystems.clear();
-                                this._updateMultiToolbar();
-                                // עדכן requiresValidation מקומית
-                                systemIds.forEach(id => {
-                                    const sys = this.allSystems.find(s => s.id === id);
-                                    if (sys) sys.requiresValidation = true;
-                                });
-                                this.applyFiltersAndSort();
-                                this.renderContent();
-                                this.updateStats();
+                    // ← החלף כפתור שליחה לכפתור סגירה
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerHTML = '<i class="fas fa-times"></i> סגור';
+                        btn.style.background = 'rgba(107,114,128,0.2)';
+                        
+                        // ← הסר event listener ישן והוסף חדש
+                        const newBtn = btn.cloneNode(true);
+                        btn.parentNode.replaceChild(newBtn, btn);
+                        newBtn.addEventListener('click', () => {
+                            modal.remove();
+                            this.selectedSystems.clear();
+                            this._updateMultiToolbar();
+                            systemIds.forEach(id => {
+                                const sys = this.allSystems.find(s => s.id === id);
+                                if (sys) sys.requiresValidation = true;
                             });
+                            this.applyFiltersAndSort();
+                            this.renderContent();
+                            this.updateStats();
+                        });
                     }
+
                 } catch (err) {
                     this.showToast('שגיאה: ' + err.message, 'error');
-                    if (sendBtn) {
-                        sendBtn.disabled = false;
-                        sendBtn.innerHTML =
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerHTML =
                             `<i class="fas fa-paper-plane"></i> שלח תיקוף`;
                     }
                 }
@@ -2425,8 +2657,17 @@ modal.innerHTML = `
                     const fieldType     = col.fieldType    || 'text';
                     const allowedValues = col.allowedValues || [];
                     let inputHtml = '';
-                    
-                    if (fieldType === 'select' && allowedValues.length > 0) {
+                    if (fieldType === 'people' || fieldType === 'multipeople') {
+                        const allowMultiple = fieldType === 'multipeople';
+                        inputHtml = this._buildPeoplePicker({
+                            fieldKey:     col.key,
+                            elementId:    `scMEDynamic_${col.key}`,
+                            currentValue: '',
+                            placeholder:  '— ללא שינוי —',
+                            readOnly:     false,
+                            allowMultiple,
+                        });
+                    } else if (fieldType === 'select' && allowedValues.length > 0) {
                         const options = allowedValues.map(v =>
                             `<option value="${this.escHtml(v)}">${this.escHtml(v)}</option>`
                         ).join('');
@@ -2600,8 +2841,12 @@ modal.innerHTML = `
 
         document.getElementById('scMEManager')
             ?.addEventListener('blur', e => {
-                const val = e.target.value?.trim();
-                if (val?.length >= 2) this._autoFillOrgInfo(val, 'scME');
+                const input = e.target;
+                setTimeout(() => {
+                    const val = input.value?.trim();
+                    if (val?.length >= 2)
+                        this._autoFillOrgInfo(val, 'scME');
+                }, 1000);
             });
     }
 
@@ -3066,6 +3311,36 @@ modal.innerHTML = `
                 if (builtInFilterKeys.has(col.key)) return;
                 
                 const filterId = `scFltDyn_${col.key}`;
+                const isPeople = col.fieldType === 'people' || 
+                                col.fieldType === 'multipeople';
+                
+                // ─── לשדות people - הוסף פילטר עם autocomplete ───
+                if (isPeople) {
+                    html += `
+                        <div class="sc-filter-group" 
+                            data-filter-key="${col.key}">
+                            <label class="sc-filter-label">
+                                <i class="fas fa-user" 
+                                style="color:#6366f1;font-size:0.7rem"></i>
+                                ${this.escHtml(col.label || col.key)}
+                            </label>
+                            <div class="sc-people-filter-wrap">
+                                <input type="text"
+                                    id="${filterId}_input"
+                                    class="sc-select sc-people-filter-input"
+                                    placeholder="חפש לפי שם..."
+                                    autocomplete="off"
+                                    oninput="window._scDashboard
+                                        ._onPeopleFilterInput(this, 
+                                            '${col.key}')"/>
+                                <select id="${filterId}" 
+                                        class="sc-select"
+                                        style="display:none">
+                                    <option value="all">הכל</option>
+                                </select>
+                            </div>
+                        </div>`;
+                } else {
                 html += `
                     <div class="sc-filter-group" data-filter-key="${col.key}">
                         <label class="sc-filter-label">
@@ -3081,10 +3356,38 @@ modal.innerHTML = `
                 if (!(col.key in this.filters)) {
                     this.filters[col.key] = 'all';
                 }
+            }
             });
         }
 
         return html;
+    }
+
+    _onPeopleFilterInput(inputEl, colKey) {
+        const term = (inputEl.value || '').trim().toLowerCase();
+        
+        // ─── עדכן פילטר ───
+        if (!term) {
+            this.filters[colKey] = 'all';
+        } else {
+            // ─── חפש ב-allSystems לפי הערך ───
+            const matchingValues = [...new Set(
+                this.allSystems
+                    .map(s => this._getDynamicFieldValue(s, colKey))
+                    .filter(v => v && v.toLowerCase().includes(term))
+            )];
+            
+            if (matchingValues.length === 0) {
+                this.filters[colKey] = '__no_match__';
+            } else {
+                this.filters[colKey] = new Set(matchingValues);
+            }
+        }
+        
+        this._savePreferences();
+        this.applyFiltersAndSort();
+        this.renderContent();
+        this.updateStats();
     }
 
     renderContent() {
@@ -3680,7 +3983,11 @@ modal.innerHTML = `
         const sortDir = this.sortDirection;
 
         const colDef = this._serverColumnDefs?.find(c => c.key === colKey);
-        const isMultiSelect = colDef?.fieldType === 'multiselect';
+        const isPeoplePicker = colDef?.fieldType === 'people' ||
+                       colDef?.fieldType === 'multipeople';
+
+        // עבור people picker - השתמש ב-multiselect logic
+        const isMultiSelect = colDef?.fieldType === 'multiselect' || isPeoplePicker;
 
     // ─── שנה: השתמש ב-_getDynamicFieldValue לשדות דינמיים ───
         const getValue = (s) => {
@@ -6762,7 +7069,17 @@ modal.innerHTML = `
                 // ─── בנה input לפי סוג שדה ───
                 let inputHtml = '';
 
-                if (fieldType === 'select' && allowedValues.length > 0) {
+                if (fieldType === 'people' || fieldType === 'multipeople') {
+                    const allowMultiple = fieldType === 'multipeople';
+                    inputHtml = this._buildPeoplePicker({
+                        fieldKey:     col.key,
+                        elementId:    `scEditDynamic_${col.key}`,   // ← תיקון
+                        currentValue: val,                           // ← הוסף ערך נוכחי
+                        placeholder:  `הקלד שם...`,
+                        readOnly:     isAutomationEditor ? true : readOnly,
+                        allowMultiple,
+                    });
+                } else if (fieldType === 'select' && allowedValues.length > 0) {
                     const options = allowedValues
                         .map(v => `<option value="${this.escHtml(v)}"
                                         ${val === v ? 'selected' : ''}>
@@ -7016,7 +7333,10 @@ modal.innerHTML = `
                     <div class="sc-edit-field sc-edit-field-wide">
                         <label class="sc-edit-label">
                             <i class="fas fa-user-tie"></i> מנהל מערכת
-                            <span style="color:#ef4444;margin-right:3px" title="שדה חובה">*</span>
+                            <span id="scEditManagerRequired" 
+                                style="color:#ef4444;margin-right:3px;
+                                        display:${['לא פעילה','מבוטלת','לא פעיל'].includes(system.status) ? 'none' : 'inline'}" 
+                                title="שדה חובה">*</span>
                             ${!readOnly ? `
                             <button type="button"
                                     id="scEditAutoFillBtn"
@@ -7025,19 +7345,25 @@ modal.innerHTML = `
                                 <i class="fas fa-magic"></i>
                             </button>` : ''}
                         </label>
-                        <input type="text" id="scEditManager"
-                            class="sc-edit-input ${readOnly ? 'sc-edit-input-readonly' : ''}"
-                            value="${this.escHtml(system.systemManager || '')}"
-                            ${readOnly ? 'disabled' : ''}/>
+                        ${this._buildBuiltInFieldHtml({
+                            key: 'systemManager',
+                            elementId: 'scEditManager',
+                            currentValue: system.systemManager,
+                            placeholder: 'שם מנהל המערכת...',
+                            readOnly,
+                        })}
                     </div>
                     <div class="sc-edit-field sc-edit-field-wide">
                         <label class="sc-edit-label">
                             <i class="fas fa-user-shield"></i> מנהל מחלקה
                         </label>
-                        <input type="text" id="scEditDeptManager"
-                            class="sc-edit-input ${readOnly ? 'sc-edit-input-readonly' : ''}"
-                            value="${this.escHtml(system.departmentManager || '')}"
-                            ${readOnly ? 'disabled' : ''}/>
+                        ${this._buildBuiltInFieldHtml({
+                            key: 'departmentManager',
+                            elementId: 'scEditDeptManager',
+                            currentValue: system.departmentManager,
+                            placeholder: 'שם מנהל המחלקה...',
+                            readOnly,
+                        })}
                     </div>
                     <div class="sc-edit-field">
                         <label class="sc-edit-label">
@@ -7288,6 +7614,44 @@ modal.innerHTML = `
         </div>`;
 
         document.body.appendChild(modal);
+
+        document.getElementById('scEditStatus')
+            ?.addEventListener('change', e => {
+                const inactiveStatuses = ['לא פעילה', 'מבוטלת', 'לא פעיל'];
+                const isInactive = inactiveStatuses.includes(e.target.value);
+                
+                const requiredBadge = document.getElementById('scEditManagerRequired');
+                const managerInput  = document.getElementById('scEditManager');
+                
+                if (requiredBadge) {
+                    requiredBadge.style.display = isInactive ? 'none' : 'inline';
+                }
+                
+                // ─── אם לא פעיל - הוסף כפתור ניקוי ───
+                if (isInactive && managerInput) {
+                    let clearBtn = document.getElementById('scEditManagerClearBtn');
+                    if (!clearBtn) {
+                        clearBtn = document.createElement('button');
+                        clearBtn.id = 'scEditManagerClearBtn';
+                        clearBtn.type = 'button';
+                        clearBtn.className = 'sc-autofill-btn';
+                        clearBtn.style.cssText = `
+                            background:rgba(239,68,68,0.12);
+                            border-color:rgba(239,68,68,0.3);
+                            color:#fca5a5;margin-right:3px`;
+                        clearBtn.title = 'נקה מנהל מערכת';
+                        clearBtn.innerHTML = '<i class="fas fa-times"></i>';
+                        clearBtn.addEventListener('click', () => {
+                            if (managerInput) managerInput.value = '';
+                        });
+                        managerInput.parentNode?.insertBefore(clearBtn, managerInput);
+                    }
+                    clearBtn.style.display = 'inline-flex';
+                } else {
+                    const clearBtn = document.getElementById('scEditManagerClearBtn');
+                    if (clearBtn) clearBtn.style.display = 'none';
+                }
+            });
         // ─── אם עורך אוטומציה בלבד - Disable כל השדות חוץ מאוטומציה ───
         if (isAutomationEditor) {
             const allInputs = modal.querySelectorAll('input, select, textarea');
@@ -7406,17 +7770,14 @@ modal.innerHTML = `
 
                 document.getElementById('scEditManager')
                     ?.addEventListener('blur', e => {
-                        const val = e.target.value?.trim();
-                        if (val?.length >= 2)
-                            this._autoFillOrgInfo(val, 'scEdit');
+                        const input = e.target;
+                        setTimeout(() => {
+                            const val = input.value?.trim();
+                            if (val?.length >= 2)
+                                this._autoFillOrgInfo(val, 'scEdit');
+                        }, 1000);
                     });
-            }
-            document.getElementById('scEditManager')
-                ?.addEventListener('blur', e => {
-                    const val = e.target.value?.trim();
-                    if (val?.length >= 2)
-                        this._autoFillOrgInfo(val, 'scEdit');
-                });
+                }
 
             document.getElementById('scEditSave')
                 ?.addEventListener('click', () =>
@@ -7554,6 +7915,19 @@ modal.innerHTML = `
         const readOnlyClass = isDisabled ? 'sc-edit-input-readonly' : '';
         const baseClass     = `sc-edit-input ${readOnlyClass} ${extraClass}`.trim();
         const selectClass   = `sc-select sc-edit-select ${extraClass}`.trim();
+
+        // ── people picker ──────────────────────────────────────
+        if (fieldType === 'people' || fieldType === 'multipeople') {
+            const allowMultiple = fieldType === 'multipeople';
+            return this._buildPeoplePicker({
+                fieldKey:      key,
+                elementId,
+                currentValue:  currentValue || '',
+                placeholder:   placeholder || 'הקלד שם...',
+                readOnly:      isDisabled,
+                allowMultiple,
+            });
+        }
 
         // ── text / number / date ────────────────────────────────
         if (fieldType === 'text' || fieldType === 'number' || fieldType === 'date') {
@@ -7823,17 +8197,21 @@ modal.innerHTML = `
                             <i class="fas fa-magic"></i>
                         </button>
                     </label>
-                    <input type="text" id="scAddManager"
-                           class="sc-edit-input"
-                           placeholder="שם מנהל המערכת..."/>
+                    ${this._buildBuiltInFieldHtml({
+                        key: 'systemManager',
+                        elementId: 'scAddManager',
+                        placeholder: 'שם מנהל המערכת...'
+                    })}
                 </div>
                 <div class="sc-edit-field sc-edit-field-wide">
                     <label class="sc-edit-label">
                         <i class="fas fa-user-shield"></i> מנהל מחלקה
                     </label>
-                    <input type="text" id="scAddDeptManager"
-                        class="sc-edit-input"
-                        placeholder="שם מנהל המחלקה..."/>
+                    ${this._buildBuiltInFieldHtml({
+                        key: 'departmentManager',
+                        elementId: 'scAddDeptManager',
+                        placeholder: 'שם מנהל המחלקה...'
+                    })}
                 </div>
                 <div class="sc-edit-field">
                     <label class="sc-edit-label">
@@ -8035,7 +8413,17 @@ modal.innerHTML = `
                         const allowedValues = col.allowedValues || [];
                         let inputHtml = '';
                         
-                        if (fieldType === 'select' && allowedValues.length > 0) {
+                        if (fieldType === 'people' || fieldType === 'multipeople') {
+                            const allowMultiple = fieldType === 'multipeople';
+                            inputHtml = this._buildPeoplePicker({
+                                fieldKey:     col.key,
+                                elementId:    `scAddDynamic_${col.key}`,
+                                currentValue: '',
+                                placeholder:  `הקלד שם...`,
+                                readOnly:     false,
+                                allowMultiple,
+                            });
+                        } else if (fieldType === 'select' && allowedValues.length > 0) {
                             const options = allowedValues.map(v =>
                                 `<option value="${this.escHtml(v)}">${this.escHtml(v)}</option>`
                             ).join('');
@@ -8138,9 +8526,12 @@ modal.innerHTML = `
 
         document.getElementById('scAddManager')
             ?.addEventListener('blur', e => {
-                const val = e.target.value?.trim();
-                if (val?.length >= 2)
-                    this._autoFillOrgInfo(val, 'scAdd');
+                const input = e.target;
+                setTimeout(() => {
+                    const val = input.value?.trim();
+                    if (val?.length >= 2)
+                        this._autoFillOrgInfo(val, 'scAdd');
+                }, 1000);
             });
 
         document.getElementById('scAddSave')
@@ -9038,7 +9429,14 @@ modal.innerHTML = `
                 nameEn: document.getElementById('scEditNameEn')?.value?.trim() || null,
                 description: document.getElementById('scEditDesc')?.value?.trim() || null,
                 status: document.getElementById('scEditStatus')?.value || null,
-                systemManager: document.getElementById('scEditManager')?.value?.trim() || null,
+                systemManager: (() => {
+                    const val = document.getElementById('scEditManager')?.value?.trim();
+                    const statusVal = document.getElementById('scEditStatus')?.value;
+                    const inactiveStatuses = ['לא פעילה', 'מבוטלת', 'לא פעיל'];
+                    // ← מחזיר string ריק אם לא פעיל, או null אם לא הוגדר
+                    if (inactiveStatuses.includes(statusVal || '')) return val ?? '';
+                    return val || null;
+                })(),
                 departmentManager: document.getElementById('scEditDeptManager')?.value?.trim() || null,
                 environment: document.getElementById('scEditEnv')?.value?.trim() || null,
                 domain: document.getElementById('scEditDomain')?.value?.trim() || null,
@@ -9068,34 +9466,57 @@ modal.innerHTML = `
                     'requiresValidation', 'lastValidationEmailSentAt', 'buttons'
                 ]);
 
-                this._serverColumnDefs
-                    .filter(col => !builtInKeys.has(col.key))
-                    .forEach(col => {
-                        // ── multiselect: קרא מ-hidden input ──
-                        const hiddenInput = modal.querySelector(
-                            `input[type="hidden"][id="scEditDynamic_${col.key}"]`
-                        );
-                        if (hiddenInput !== null) {
-                            payload[col.key] = hiddenInput.value || null;
-                            return;
-                        }
-
-                        const input = modal.querySelector(
-                            `[data-dynamic-key="${col.key}"]`
-                        );
-                        if (input) {
-                            // ── multiselect select[multiple] ──
-                            if (input.tagName === 'SELECT' && input.multiple) {
-                                const selected = [...input.selectedOptions]
-                                    .map(o => o.value);
-                                payload[col.key] = selected.length > 0
-                                    ? selected.join(', ')
-                                    : null;
-                            } else {
-                                payload[col.key] = input.value?.trim() || null;
+               this._serverColumnDefs
+                .filter(col => !builtInKeys.has(col.key))
+                .forEach(col => {
+                    // ── people picker - קרא מה-hidden input בתוך ה-wrap ──
+                    if (col.fieldType === 'people' || col.fieldType === 'multipeople') {
+                        if (col.fieldType === 'multipeople') {
+                            // ─── Multi: קרא מ-hidden input בתוך ה-wrap ───
+                            const hiddenInput = modal.querySelector(
+                                `#scPeoplePicker_${col.key} input[type="hidden"]`
+                            );
+                            if (hiddenInput) {
+                                payload[col.key] = hiddenInput.value?.trim() || null;
+                            }
+                        } else {
+                            // ─── Single: קרא מ-text input (זה ה-id שנתנו) ───
+                            const textInput = modal.querySelector(
+                                `#scEditDynamic_${col.key}.sc-people-search-input`
+                            ) || modal.querySelector(
+                                `[data-dynamic-key="${col.key}"].sc-people-search-input`
+                            );
+                            if (textInput) {
+                                payload[col.key] = textInput.value?.trim() || null;
                             }
                         }
-                    });
+                        return;
+                    }
+                    
+                    // ── multiselect: קרא מ-hidden input ──
+                    const hiddenInput = modal.querySelector(
+                        `input[type="hidden"][id="scEditDynamic_${col.key}"]`
+                    );
+                    if (hiddenInput !== null) {
+                        payload[col.key] = hiddenInput.value || null;
+                        return;
+                    }
+
+                    const input = modal.querySelector(
+                        `[data-dynamic-key="${col.key}"]`
+                    );
+                    if (input) {
+                        if (input.tagName === 'SELECT' && input.multiple) {
+                            const selected = [...input.selectedOptions]
+                                .map(o => o.value);
+                            payload[col.key] = selected.length > 0
+                                ? selected.join(', ')
+                                : null;
+                        } else {
+                            payload[col.key] = input.value?.trim() || null;
+                        }
+                    }
+                });
 
             }
             
@@ -11815,7 +12236,7 @@ modal.innerHTML = `
             // ─── בדוק כמה עמודות גלויות ───
             const visibleCount = Object.values(this.visibleColumns)
                 .filter(v => v === true).length;
-            const totalCols = 23; // סה"כ עמודות אפשריות
+            const totalCols = Object.values(this.visibleColumns).length; // סה"כ עמודות אפשריות
 
             const modal = document.createElement('div');
             modal.id = 'scExportOptionsModal';
@@ -20840,6 +21261,243 @@ modal.innerHTML = `
             opacity: 1;
             cursor: not-allowed;
             box-shadow: none;
+        }
+
+        /* ══ People Picker ══ */
+        .sc-people-picker-wrap {
+            position: relative;
+            width: 100%;
+            box-sizing: border-box;
+        }
+
+        .sc-people-input-wrap {
+            position: relative;
+            display: flex;
+            align-items: center;
+        }
+
+        .sc-people-icon {
+            position: absolute;
+            right: 10px;
+            color: #6366f1;
+            font-size: 0.75rem;
+            pointer-events: none;
+            z-index: 1;
+        }
+
+        .sc-people-input-wrap .sc-people-search-input {
+            padding-right: 30px !important;
+            padding-left: 28px !important;
+        }
+
+        .sc-people-clear-btn {
+            position: absolute;
+            left: 8px;
+            background: none;
+            border: none;
+            color: #555;
+            cursor: pointer;
+            font-size: 0.72rem;
+            padding: 2px 4px;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            transition: all 0.15s;
+            z-index: 1;
+        }
+
+        .sc-people-clear-btn:hover {
+            color: #fca5a5;
+            background: rgba(239,68,68,0.15);
+        }
+
+        /* ── Dropdown ── */
+        .sc-people-dropdown {
+            position: absolute;
+            top: calc(100% + 3px);
+            right: 0;
+            left: 0;
+            z-index: 999999;
+            background: #1e1e2e;
+            border: 1px solid #3a3a5a;
+            border-radius: 8px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+            max-height: 220px;
+            overflow-y: auto;
+            padding: 4px;
+            animation: scFadeIn 0.12s ease;
+        }
+
+        .sc-people-dropdown::-webkit-scrollbar { width: 5px; }
+        .sc-people-dropdown::-webkit-scrollbar-track { background: #111; }
+        .sc-people-dropdown::-webkit-scrollbar-thumb {
+            background: #333; border-radius: 3px;
+        }
+
+        .sc-people-option {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 10px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.12s;
+            user-select: none;
+        }
+
+        .sc-people-option:hover {
+            background: rgba(99,102,241,0.12);
+        }
+
+        .sc-people-option-selected {
+            background: rgba(99,102,241,0.15);
+        }
+
+        .sc-people-option-avatar {
+            width: 28px;
+            height: 28px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            color: white;
+            font-size: 0.78rem;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .sc-people-option-info { flex: 1; min-width: 0; }
+
+        .sc-people-option-name {
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: #e0e0e0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .sc-people-option-dept {
+            font-size: 0.7rem;
+            color: #666;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .sc-people-dropdown-empty {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 12px;
+            color: #555;
+            font-size: 0.8rem;
+            font-style: italic;
+        }
+
+        /* ── Multi Tags Container ── */
+        .sc-people-tags-container {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 5px;
+            min-height: 36px;
+            padding: 5px 10px;
+            background: #252535;
+            border: 1px solid #3a3a5a;
+            border-radius: 6px;
+            cursor: text;
+            transition: border-color 0.2s;
+        }
+
+        .sc-people-tags-container:focus-within {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 2px rgba(99,102,241,0.15);
+        }
+
+        .sc-people-tag {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 2px 7px;
+            background: rgba(99,102,241,0.15);
+            border: 1px solid rgba(99,102,241,0.35);
+            border-radius: 8px;
+            color: #a5b4fc;
+            font-size: 0.75rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .sc-people-tag-remove {
+            background: none;
+            border: none;
+            color: #6366f1;
+            cursor: pointer;
+            font-size: 0.6rem;
+            padding: 1px 3px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            transition: all 0.15s;
+            line-height: 1;
+        }
+
+        .sc-people-tag-remove:hover {
+            background: rgba(239,68,68,0.2);
+            color: #fca5a5;
+        }
+
+        .sc-people-search-input {
+            flex: 1;
+            min-width: 100px;
+            background: transparent;
+            border: none;
+            outline: none;
+            color: #e0e0e0;
+            font-size: 0.82rem;
+            font-family: inherit;
+            padding: 2px 4px;
+        }
+
+        .sc-people-search-input::placeholder { color: #444; }
+
+        /* Light Mode */
+        [data-theme="light"] .sc-people-dropdown {
+            background: #fff;
+            border-color: #ccc;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+        }
+
+        [data-theme="light"] .sc-people-option:hover {
+            background: rgba(99,102,241,0.06);
+        }
+
+        [data-theme="light"] .sc-people-option-selected {
+            background: rgba(99,102,241,0.08);
+        }
+
+        [data-theme="light"] .sc-people-option-name { color: #1a1a2e; }
+        [data-theme="light"] .sc-people-option-dept { color: #888; }
+
+        [data-theme="light"] .sc-people-tags-container {
+            background: #fff;
+            border-color: #ccc;
+        }
+
+        [data-theme="light"] .sc-people-tag {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.2);
+            color: #4338ca;
+        }
+
+        [data-theme="light"] .sc-people-search-input {
+            color: #1a1a2e;
+        }
+
+        [data-theme="light"] .sc-people-search-input::placeholder {
+            color: #aaa;
         }
         `;
         document.head.appendChild(style);

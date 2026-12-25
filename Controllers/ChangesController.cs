@@ -28,6 +28,9 @@ public class ChangesController : Controller
     private static readonly string CAB_NOTICE_TEMPLATE_PATH =
         PortalPaths.UnderFiles(@"CAB_Automation\cab_notice_template.json");
 
+    private static readonly string CAB_SUMMARIES_PATH =
+        PortalPaths.UnderFiles(@"CAB_Automation\summaries");
+
     // *** הוספה: נתיב קובץ ה-CSV של המערכת הישנה להעשרת נתונים ***
     private static readonly string OLD_SYSTEM_CSV_PATH =
         PortalPaths.UnderFiles(@"CAB_Automation\Changes_NOC_Portal_ServiceNow.csv");
@@ -42,15 +45,20 @@ public class ChangesController : Controller
 
     private const int PAGE_SIZE = 100;
 
+    private static NocPortal.Services.EmailService _emailService;
+
     // ===== שדות לטיימר CAB יום חמישי =====
     private static System.Threading.Timer _thursdayCabEmailTimer = null;
     private static bool _thursdayCabEmailTimerInitialized = false;
     private static readonly object _cabTimerLock = new object();
     private static AuditLogService _auditLog;
 
-    public ChangesController(AuditLogService auditLog)
+    public ChangesController(
+        AuditLogService auditLog,
+        NocPortal.Services.EmailService emailService)
     {
         _auditLog = auditLog;
+        _emailService = emailService;  // ← הוסף
         EnsureThursdayCabEmailTimerStarted();
     }
 
@@ -760,6 +768,7 @@ public class ChangesController : Controller
         int changeNameIndex     = Array.IndexOf(headers, "שם השינוי");
         int changeDateIndex     = Array.IndexOf(headers, "תאריך השינוי");
         int presentersIndex     = Array.IndexOf(headers, "מציגים");
+        int changeCoordinatorIndex = Array.IndexOf(headers, "Change coordinator");
         int notesIndex          = Array.IndexOf(headers, "הערות");
         int statusIndex         = Array.IndexOf(headers, "סטטוס");
         int needCabIndex        = Array.IndexOf(headers, "Need CAB?");
@@ -844,6 +853,7 @@ public class ChangesController : Controller
                 Status              = SafeGet(columns, statusIndex),
                 Notes               = SafeGet(columns, notesIndex),
                 Presenters          = SafeGet(columns, presentersIndex),
+                ChangeCoordinator = SafeGet(columns, changeCoordinatorIndex),
                 NeedCab             = SafeGet(columns, needCabIndex),
                 CabDate             = SafeGet(columns, cabDateIndex),
 
@@ -1068,6 +1078,7 @@ public class ChangesController : Controller
                 found.Status                = newChange.Status;
                 found.Notes                 = newChange.Notes;
                 found.Presenters            = newChange.Presenters;
+                found.ChangeCoordinator = newChange.ChangeCoordinator;
                 found.NeedCab               = newChange.NeedCab;
                 found.CabDate               = newChange.CabDate;
                 found.System                = newChange.System;
@@ -2510,7 +2521,6 @@ public class ChangesController : Controller
         {
             var now = DateTime.Now;
 
-            // *** בדוק שהיום אכן יום חמישי ***
             if (now.DayOfWeek != DayOfWeek.Thursday)
             {
                 Console.WriteLine(
@@ -2526,124 +2536,65 @@ public class ChangesController : Controller
             string dateDisplay = now.ToString("dd/MM/yyyy");
             string cabUrl = "https://nocport-p1apw1/dashboards?dashboard=changes";
 
-            string subject = $"תזכורת: הכנת דוח CAB שבועי - {dateDisplay}";
+            var subject = $"תזכורת: הכנת דוח CAB שבועי - {dateDisplay}";
 
-            string htmlBody = $@"<!DOCTYPE html>
-    <html dir=""rtl"" lang=""he"">
-    <head>
-    <meta charset=""UTF-8"">
-    </head>
-    <body style=""
-        font-family: Arial, sans-serif;
-        direction: rtl;
-        margin: 0;
-        padding: 30px;
-        background: #f0f4f8;
-        color: #1a2332;
-    "">
-        <div style=""
-            max-width: 560px;
-            margin: 0 auto;
-            background: #ffffff;
-            border-radius: 16px;
-            overflow: hidden;
-            box-shadow: 0 4px 24px rgba(26,58,107,0.12);
-        "">
-            <!-- כותרת -->
-            <div style=""
-                background: linear-gradient(135deg, #1a1030, #320F5B, #4c1d95);
-                padding: 28px 32px;
-                text-align: center;
-            "">
-                <div style=""font-size: 2.5rem; margin-bottom: 12px;"">📋</div>
-                <h1 style=""
-                    margin: 0 0 8px 0;
-                    font-size: 1.4rem;
-                    font-weight: 800;
-                    color: #ffffff;
-                "">תזכורת הכנת CAB שבועי</h1>
-                <p style=""
-                    margin: 0;
-                    font-size: 0.9rem;
-                    color: rgba(255,255,255,0.7);
-                "">{dateDisplay}</p>
-            </div>
-
-            <!-- גוף -->
-            <div style=""padding: 28px 32px;"">
-                <p style=""
-                    margin: 0 0 16px 0;
-                    font-size: 15px;
-                    color: #1a2332;
-                    line-height: 1.6;
-                "">
-                    שלום,<br><br>
-                    תזכורת שבועית להכנת דוח ה-CAB לישיבה הקרובה.
+                // ── גוף המייל ───────────────────────────────────────────
+                var body = $@"
+                <p style=""margin:0 0 16px 0;font-size:16px;color:#1E293B;"">
+                שלום,<br>
+                תזכורת שבועית להכנת דוח ה CAB לישיבה הקרובה.
                 </p>
 
-                <!-- כרטיס הנחיות -->
-                <div style=""
-                    background: #f5f3ff;
-                    border: 1px solid #c4b5fd;
-                    border-right: 4px solid #7c3aed;
-                    border-radius: 10px;
-                    padding: 16px 20px;
-                    margin: 20px 0;
-                "">
-                    <div style=""
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: #5b21b6;
-                        margin-bottom: 10px;
-                        text-transform: uppercase;
-                        letter-spacing: 0.5px;
-                    "">שלבי ההכנה:</div>
-                    <ol style=""
-                        margin: 0;
-                        padding-right: 20px;
-                        font-size: 14px;
-                        color: #374151;
-                        line-height: 2;
-                    "">
-                        <li>
-                            היכנס ל-
-                            <a href=""{cabUrl}""
-                            style=""color:#7c3aed; font-weight:700; text-decoration:none;"">
-                                NOC Portal
-                            </a>
-                            ← לחץ כאן
-                        </li>
-                        <li>לחץ על כפתור <strong>הכן CAB</strong></li>
-                    </ol>
-                </div>
+                <table cellpadding=""0"" cellspacing=""0"" border=""0"" style=""width:100%;"">
+                    <tr>
+                        <td style=""padding:7px 0;font-size:15px;color:#64748B;
+                                width:40%;border-bottom:1px solid #E2E8F0;"">
+                            תאריך
+                        </td>
+                        <td style=""padding:7px 0;font-size:15px;color:#1E293B;
+                                font-weight:600;border-bottom:1px solid #E2E8F0;"">
+                            {dateDisplay}
+                        </td>
+                    </tr>
+                </table>
 
-                <p style=""
-                    margin: 16px 0 0 0;
-                    font-size: 12px;
-                    color: #9ca3af;
-                    text-align: center;
-                    line-height: 1.5;
-                "">
-                    מייל זה נשלח אוטומטית מדי יום חמישי בשעה 11:05<br>
-                    NOC Portal · מנורה מבטחים
-                </p>
-            </div>
-        </div>
-    </body>
-    </html>";
+                <p style=""margin:16px 0 0 0;padding:10px 14px;
+                        border-right:3px solid #D97706;
+                        font-size:15px;color:#92400E;
+                        background-color:transparent;line-height:1.6;"">
+                    <strong>שלבי ההכנה:</strong>
+                    <br>
+                    היכנס ל 
+                    <a href=""{cabUrl}""
+                    style=""color:#2563EB;font-weight:600;text-decoration:none;"">
+                    NOC Portal
+                    </a>
+                    <br>
+                    לחץ על כפתור <strong>הכן CAB</strong>
+                </p>";
 
-            SendCabReminderEmail(
-                subject:     subject,
-                htmlBody:    htmlBody,
-                toAddresses: new List<string>
-                {
-                    "talyoh@menoramivt.co.il"
-                },
-                ccAddresses: new List<string>
-                {
-                    "lirongo@menoramivt.co.il"
-                }
-            );
+                // ── בנה HTML מלא דרך EmailService ───────────────────────
+                var htmlBody = _emailService.BuildAlarmEmailHtml(
+                    accentColor:    "#7C3AED",
+                    headerTitle:    "תזכורת הכנת CAB שבועי",
+                    headerSubtitle: dateDisplay,
+                    bodyContent:    body);
+
+                var encodedSubject =
+                    "=?UTF-8?B?" +
+                    Convert.ToBase64String(
+                        System.Text.Encoding.UTF8.GetBytes(subject)) +
+                    "?=";
+
+                // ── שלח לכל הנמענים ─────────────────────────────────────
+                var toAddresses  = new List<string> { "talyoh@menoramivt.co.il" };
+                var ccAddresses  = new List<string> { "lirongo@menoramivt.co.il" };
+
+                SendCabReminderEmail(
+                    subject:     encodedSubject,
+                    htmlBody:    htmlBody,
+                    toAddresses: toAddresses,
+                    ccAddresses: ccAddresses);
 
             Console.WriteLine(
                 $"[ThursdayCabEmail] Reminder sent successfully for {dateDisplay}");
@@ -3416,6 +3367,96 @@ public class ChangesController : Controller
             throw;
         }
     }
+    
+    // -------------------------------------------------------
+    // POST /Changes/SaveWordSummaryToNetwork
+    // שמירת קובץ Word סיכום CAB לנתיב הרשת
+    // -------------------------------------------------------
+    [HttpPost]
+    public async Task<IActionResult> SaveWordSummaryToNetwork(
+        [FromForm] IFormFile file,
+        [FromForm] string meetingDate)
+    {
+        if (file == null || file.Length == 0)
+            return Json(new { success = false, message = "קובץ חסר" });
+
+        try
+        {
+            // *** בנה תיקיית שנה נוכחית ***
+            int year = DateTime.Now.Year;
+
+            // *** אם נשלח תאריך ישיבה - חלץ שנה ממנו ***
+            if (!string.IsNullOrWhiteSpace(meetingDate))
+            {
+                // פורמט: dd/MM/yyyy או dd-MM-yyyy
+                var cleaned = meetingDate.Replace("-", "/");
+                if (DateTime.TryParseExact(
+                        cleaned,
+                        new[] { "dd/MM/yyyy", "d/M/yyyy", "dd/M/yyyy", "d/MM/yyyy" },
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None,
+                        out var parsedDate))
+                {
+                    year = parsedDate.Year;
+                }
+            }
+
+            var yearPath = Path.Combine(CAB_SUMMARIES_PATH, year.ToString());
+
+            // *** צור תיקייה אם לא קיימת ***
+            Directory.CreateDirectory(yearPath);
+
+            // *** שם הקובץ ***
+            var safeDate = (meetingDate ?? DateTime.Now.ToString("dd-MM-yyyy"))
+                .Replace("/", "-")
+                .Replace("\\", "-");
+
+            var fileName = $"CAB_Summary_{safeDate}.doc";
+            var filePath = Path.Combine(yearPath, fileName);
+
+            // *** אם קובץ קיים - הוסף timestamp למניעת כתיבה מעל ***
+            if (System.IO.File.Exists(filePath))
+            {
+                var ts = DateTime.Now.ToString("HHmmss");
+                fileName = $"CAB_Summary_{safeDate}_{ts}.doc";
+                filePath = Path.Combine(yearPath, fileName);
+            }
+
+            // *** שמור הקובץ ***
+            using (var stream = new FileStream(
+                filePath, FileMode.Create, FileAccess.Write))
+            {
+                await file.CopyToAsync(stream);
+            }
+
+            return Json(new
+            {
+                success  = true,
+                filePath = filePath,
+                fileName = fileName
+            });
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Json(new
+            {
+                success = false,
+                message = $"אין הרשאות גישה לנתיב: {CAB_SUMMARIES_PATH}"
+            });
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return Json(new
+            {
+                success = false,
+                message = $"הנתיב לא נמצא: {CAB_SUMMARIES_PATH}"
+            });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, message = ex.Message });
+        }
+    }
 
     [HttpPost]
     public IActionResult RequestAddToCab([FromBody] AddToCabRequest request)
@@ -3484,50 +3525,102 @@ public class ChangesController : Controller
     // בודק אם מייל כבר נשלח - אם לא, מסמן ומחזיר true
     // -------------------------------------------------------
     [HttpPost]
-    public IActionResult CheckAndMarkAlarmEmail(
+    public async Task<IActionResult> CheckAndMarkAlarmEmail(
         [FromBody] AlarmEmailCheckRequest request)
     {
         if (request == null ||
             string.IsNullOrWhiteSpace(request.EmailKey))
             return Json(new { shouldSend = false });
 
-        try
+        // ── תיקון: פרסור בטוח של emailKey ──
+        // פורמטים אפשריים:
+        // "EMAIL_{changeNumber}_{type}_{dateKey}"
+        // "REMINDER_{changeNumber}_pre30_{dateKey}"
+        
+        string changeNumber = null;
+        var key = request.EmailKey;
+        
+        if (key.StartsWith("EMAIL_") || key.StartsWith("REMINDER_"))
         {
-            lock (_emailLogLock)
+            // מצא את החלק אחרי PREFIX_ ולפני ה-type/pre30
+            int firstUnderscore = key.IndexOf('_');
+            if (firstUnderscore >= 0)
             {
-                var log = LoadSentEmailsLog();
-
-                // *** נקה רשומות ישנות (מעל 24 שעות) ***
-                var cutoff = DateTime.Now.AddHours(-24);
-                log.RemoveAll(e => e.SentAt < cutoff);
-
-                // *** בדוק אם כבר נשלח ***
-                bool alreadySent = log.Any(e => e.EmailKey == request.EmailKey);
-
-                if (alreadySent)
-                    return Json(new { shouldSend = false });
-
-                // *** סמן כנשלח ***
-                log.Add(new SentEmailLogEntry
+                int secondUnderscore = key.IndexOf('_', firstUnderscore + 1);
+                if (secondUnderscore >= 0)
                 {
-                    EmailKey = request.EmailKey,
-                    SentAt   = DateTime.Now
-                });
-
-                SaveSentEmailsLog(log);
-
-                return Json(new { shouldSend = true });
+                    // הכל בין _ הראשון לשני - זה changeNumber
+                    // אבל changeNumber עצמו יכול להכיל - אבל לא _
+                    changeNumber = key.Substring(
+                        firstUnderscore + 1,
+                        secondUnderscore - firstUnderscore - 1);
+                }
             }
         }
-        catch (Exception ex)
+
+        // ── בדוק החלטת CAB רק אם יש changeNumber ──
+        if (!string.IsNullOrWhiteSpace(changeNumber))
         {
-            // במקרה של שגיאה - אפשר לשלוח (עדיף מייל כפול מאשר אין מייל)
-            return Json(new { shouldSend = true, error = ex.Message });
+            var decisions = LoadCabDecisions();
+            var lastDecision = decisions
+                .Where(d => d != null &&
+                            d.ChangeNumber == changeNumber &&
+                            d.Status != "pending" &&
+                            d.Status != "reset" &&
+                            !string.IsNullOrWhiteSpace(d.Status))
+                .OrderByDescending(d => d.DecisionDate)
+                .FirstOrDefault();
+
+            if (lastDecision != null)
+            {
+                var skipStatuses = new[] { "rejected", "rescheduled", "no_cab" };
+                if (skipStatuses.Contains(lastDecision.Status,
+                        StringComparer.OrdinalIgnoreCase))
+                {
+                    return Json(new
+                    {
+                        shouldSend = false,
+                        reason = $"CAB decision: {lastDecision.Status}"
+                    });
+                }
+            }
+        }
+
+       await _emailLogSemaphore.WaitAsync();
+        try
+        {
+            // *** קרא פעמיים - פעם לפני ופעם אחרי Semaphore ***
+            var log = LoadSentEmailsLog();
+            var cutoff = DateTime.Now.AddHours(-24);
+            log.RemoveAll(e => e.SentAt < cutoff);
+
+            bool alreadySent = log.Any(e => e.EmailKey == request.EmailKey);
+            
+            if (alreadySent)
+                return Json(new { shouldSend = false });
+
+            // *** סמן מיידית ***
+            log.Add(new SentEmailLogEntry
+            {
+                EmailKey = request.EmailKey,
+                SentAt   = DateTime.Now
+            });
+            SaveSentEmailsLog(log);
+
+            return Json(new { shouldSend = true });
+        }
+        finally
+        {
+            _emailLogSemaphore.Release();
         }
     }
 
     // *** lock לגישה בו-זמנית ***
     private static readonly object _emailLogLock = new object();
+    private static readonly string _emailLockFile = 
+        Path.Combine(Path.GetTempPath(), "email_send_lock.tmp");
+    private static readonly SemaphoreSlim _emailLogSemaphore = 
+        new SemaphoreSlim(1, 1);
 
     private List<SentEmailLogEntry> LoadSentEmailsLog()
     {
@@ -3551,6 +3644,121 @@ public class ChangesController : Controller
             Encoding.UTF8);
     }
 
+    // POST /Changes/SendPreActivityReminder
+    // שליחת תזכורת 30 דקות לפני תחילת פעילות
+    [HttpPost]
+    public async Task<IActionResult> SendPreActivityReminder(
+        [FromBody] PreActivityReminderRequest request)
+    {
+        if (request == null ||
+            string.IsNullOrWhiteSpace(request.ToEmail) ||
+            string.IsNullOrWhiteSpace(request.ChangeNumber))
+            return Json(new { success = false, message = "נתונים חסרים" });
+
+        // בדוק החלטת CAB - אל תשלח אם נדחה/יתואם מחדש
+        var decisions = LoadCabDecisions();
+        var lastDecision = decisions
+            .Where(d => d != null &&
+                        d.ChangeNumber == request.ChangeNumber &&
+                        d.Status != "pending" &&
+                        d.Status != "reset" &&
+                        !string.IsNullOrWhiteSpace(d.Status))
+            .OrderByDescending(d => d.DecisionDate)
+            .FirstOrDefault();
+
+        if (lastDecision != null)
+        {
+            var skipStatuses = new[] { "rejected", "rescheduled", "no_cab" };
+            if (skipStatuses.Contains(lastDecision.Status,
+                    StringComparer.OrdinalIgnoreCase))
+            {
+                return Json(new
+                {
+                    success = true,
+                    skipped = true,
+                    message = $"מייל לא נשלח - החלטת CAB: {lastDecision.Status}"
+                });
+            }
+        }
+
+        try
+        {
+            var emailService = HttpContext.RequestServices
+                .GetRequiredService<NocPortal.Services.EmailService>();
+
+            var subject = $"⏰ תזכורת: הפעילות \"{request.ChangeName}\" " +
+                        $"נקבעה להתחיל בשעה {request.StartTime}";
+
+            var bodyContent = $@"
+    <p style=""margin:0 0 18px 0;font-size:16px;color:#1E293B;line-height:1.7;"">
+    היי, שים לב <br><br>
+    הפעילות <strong>{System.Net.WebUtility.HtmlEncode(request.ChangeName)}</strong>
+    נקבעה להתחיל בשעה <strong>{System.Net.WebUtility.HtmlEncode(request.StartTime)}</strong>
+    </p>
+
+    <p style=""margin:0 0 16px 0;padding:12px 16px;
+            border-right:3px solid #F59E0B;
+            font-size:15px;color:#92400E;
+            background:#FFFBEB;
+            border-radius:0 6px 6px 0;
+            line-height:1.7;"">
+        אנא זכור לעדכן את <strong>חדר מחשב</strong>
+        בכל אחד מהשלבים הבאים:
+        <br>
+        &nbsp;&nbsp;&nbsp;• <strong>תחילת הפעילות</strong> – ברגע שמתחילים
+        <br>
+        &nbsp;&nbsp;&nbsp;• <strong>סיום הפעילות</strong> – כשהכל בסדר
+        <br>
+        &nbsp;&nbsp;&nbsp;• <strong>כל שינוי</strong> בלוח הזמנים או בסטטוס
+    </p>
+
+    <table cellpadding=""0"" cellspacing=""0"" border=""0""
+        style=""width:100%;margin-top:16px;"">
+    {BuildInfoRow("מספר שינוי", request.ChangeNumber)}
+    {BuildInfoRow("שם הפעילות", request.ChangeName)}
+    {BuildInfoRow("שעת התחלה", $"{request.StartTime} ({request.StartDate})")}
+    {(string.IsNullOrWhiteSpace(request.EndTime) ? "" :
+        BuildInfoRow("שעת סיום מתוכננת", request.EndTime))}
+    {(string.IsNullOrWhiteSpace(request.System) ? "" :
+        BuildInfoRow("מערכת", request.System))}
+    {(string.IsNullOrWhiteSpace(request.ExecutingTeam) ? "" :
+        BuildInfoRow("צוות מבצע", request.ExecutingTeam))}
+    </table>
+
+    {(string.IsNullOrWhiteSpace(request.Link) ? "" : $@"
+    <p style=""margin:16px 0 0 0;"">
+        <a href=""{request.Link}""
+        style=""display:inline-block;padding:10px 20px;
+                background:#7C3AED;color:#fff;
+                border-radius:8px;text-decoration:none;
+                font-size:14px;font-weight:700;"">
+            פתח פרטי השינוי ↗
+        </a>
+    </p>")}";
+
+            var htmlBody = emailService.BuildAlarmEmailHtml(
+                accentColor:    "#F59E0B",
+                headerTitle:    "תזכורת לפני תחילת פעילות",
+                headerSubtitle: $"{request.ChangeNumber}",
+                bodyContent:    bodyContent
+            );
+
+            var (success, message) = await emailService.SendEmailAsync(
+                toEmail:        request.ToEmail,
+                toName:         request.ToName ?? request.Presenters ?? "מוביל פעילות",
+                subject:        subject,
+                htmlBody:       htmlBody,
+                emailEventType: AuditEventTypes.EmailSent
+            );
+
+            return Json(new { success, message });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, message = ex.Message });
+        }
+    }
+
     // -------------------------------------------------------
     // POST /Changes/SendAlarmEmail
     // שליחת מייל התראה לשינוי קרוב - נקרא מה-JS
@@ -3563,6 +3771,32 @@ public class ChangesController : Controller
             string.IsNullOrWhiteSpace(request.ToEmail) ||
             string.IsNullOrWhiteSpace(request.ChangeNumber))
             return Json(new { success = false, message = "נתונים חסרים" });
+
+        // *** חדש: בדוק החלטת CAB לפני שליחה ***
+        var decisions = LoadCabDecisions();
+        var lastDecision = decisions
+            .Where(d => d != null &&
+                        d.ChangeNumber == request.ChangeNumber &&
+                        d.Status != "pending" &&
+                        d.Status != "reset" &&
+                        !string.IsNullOrWhiteSpace(d.Status))
+            .OrderByDescending(d => d.DecisionDate)
+            .FirstOrDefault();
+
+        if (lastDecision != null)
+        {
+            var skipStatuses = new[] { "rejected", "rescheduled", "no_cab" };
+            if (skipStatuses.Contains(lastDecision.Status,
+                    StringComparer.OrdinalIgnoreCase))
+            {
+                return Json(new
+                {
+                    success = true, // לא שגיאה - פשוט לא נשלח
+                    message = $"מייל לא נשלח - החלטת CAB: {lastDecision.Status}",
+                    skipped = true
+                });
+            }
+        }
 
         try
         {
@@ -3917,6 +4151,7 @@ public class ChangeItem
     public string Status     { get; set; } = string.Empty;
     public string Notes      { get; set; } = string.Empty;
     public string Presenters { get; set; } = string.Empty;
+    public string ChangeCoordinator { get; set; } = string.Empty;
     public string Source     { get; set; } = string.Empty;
     public string PlannedStartTime    { get; set; } = string.Empty;
     public string PlannedEndTime      { get; set; } = string.Empty;
@@ -3971,6 +4206,7 @@ public class CabDecision
     public string Notes        { get; set; } = string.Empty;
     public string WeekKey      { get; set; } = string.Empty;
     public string DecidedBy    { get; set; } = string.Empty;
+    public string PresenterOverride { get; set; } = string.Empty;
 
     // *** תיקון: תמוך גם ב-string וגם ב-DateTime ***
     public DateTime DecisionDate { get; set; } = DateTime.Now;
@@ -4083,5 +4319,23 @@ public class CabNoticeItem
     public string LinkText  { get; set; } = string.Empty;
     public string LinkUrl   { get; set; } = string.Empty;
     public string BoldText  { get; set; } = string.Empty;
-    public string AfterText { get; set; } = string.Empty;
+    public bool   BoldEnabled { get; set; } = true;
+    public string AfterText   { get; set; } = string.Empty;
+    public string AfterColor  { get; set; } = string.Empty;
+    public bool   AfterBold   { get; set; } = false;
+}
+
+public class PreActivityReminderRequest
+{
+    public string ToEmail        { get; set; } = string.Empty;
+    public string ToName         { get; set; } = string.Empty;
+    public string ChangeNumber   { get; set; } = string.Empty;
+    public string ChangeName     { get; set; } = string.Empty;
+    public string StartTime      { get; set; } = string.Empty; // "HH:mm"
+    public string StartDate      { get; set; } = string.Empty; // "dd/MM/yyyy"
+    public string EndTime        { get; set; } = string.Empty;
+    public string Presenters     { get; set; } = string.Empty;
+    public string System         { get; set; } = string.Empty;
+    public string ExecutingTeam  { get; set; } = string.Empty;
+    public string Link           { get; set; } = string.Empty;
 }

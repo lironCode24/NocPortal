@@ -28,10 +28,13 @@ class ActivityManager {
 
         this.currentActivityPermissions = []; // הרשאות לפעילות הנוכחית
         this.currentUserHasPermission = false; // האם למשתמש יש הרשאה לפעילות הנוכחית
+        this.currentUserHasPartialPermission = false;
+        this.userResponsibleTaskIds = [];
     }
 
     async checkCurrentUserPermission(activityId) {
         try {
+            this.loadCurrentUserInfo();
             const response = await fetch(
                 `/Activities/CheckUserPermission?activityId=${activityId}`,
                 { credentials: 'include' }
@@ -39,6 +42,11 @@ class ActivityManager {
             const result = await response.json();
             if (result.success) {
                 this.currentUserHasPermission = result.hasPermission;
+                
+                // ── חדש: אחראי על משימה = הרשאה חלקית ──
+                if (!result.hasPermission && result.isResponsibleInTask) {
+                    this.currentUserHasPartialPermission = true;
+                }
             } else {
                 this.currentUserHasPermission = false;
             }
@@ -451,7 +459,8 @@ class ActivityManager {
                 task.dependency,
                 task.disruptionDuration,
                 task.impact,
-                task.alertsToCheck
+                task.alertsToCheck,
+                task.team 
             ].some(field => (field || '').toLowerCase().includes(term));
         });
     }
@@ -534,6 +543,10 @@ class ActivityManager {
         try {
             const today = new Date();
             today.setHours(0, 0, 0, 0); // Reset time to start of day for accurate comparison
+            
+            // *** שבוע אחד אחורה ***
+            const oneWeekAgo = new Date(today);
+            oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
 
             let archivedCount = 0;
             const activitiesToArchive = [];
@@ -545,11 +558,40 @@ class ActivityManager {
                     continue;
                 }
 
-                const activityDate = new Date(activity.activityDate);
-                activityDate.setHours(0, 0, 0, 0);
+                // ── טען את המשימות של הפעילות ──
+                let latestDate = new Date(activity.activityDate);
+                latestDate.setHours(0, 0, 0, 0);
 
                 // If activity date is in the past, mark for archiving
-                if (activityDate < today) {
+                try {
+                    const response = await fetch(
+                        `/Activities/GetActivityTasks` +
+                        `?activityId=${activity.id}` +
+                        `&date=${activity.activityDate}`
+                    );
+                    const tasks = await response.json();
+
+                    if (Array.isArray(tasks)) {
+                        for (const task of tasks) {
+                            if (task.taskDate) {
+                                const taskDate = new Date(task.taskDate);
+                                taskDate.setHours(0, 0, 0, 0);
+                                // ── קח את התאריך המאוחר ביותר ──
+                                if (taskDate > latestDate) {
+                                    latestDate = taskDate;
+                                }
+                            }
+                        }
+                    }
+                } catch (err) {
+                    console.warn(
+                        `Could not load tasks for activity ${activity.id}:`,
+                        err
+                    );
+                }
+
+                // ── ארכב רק אם גם תאריך הפעילות וגם כל תאריכי המשימות עברו ──
+                if (latestDate < oneWeekAgo) {
                     activitiesToArchive.push(activity);
                 }
             }
@@ -567,14 +609,14 @@ class ActivityManager {
                     });
 
                     const result = await response.json();
-
                     if (result.success) {
                         archivedCount++;
-                    } else {
-                        console.error(`Failed to auto-archive activity ${activity.name}:`, result.error);
                     }
                 } catch (error) {
-                    console.error(`Error auto-archiving activity ${activity.name}:`, error);
+                    console.error(
+                        `Error auto-archiving activity ${activity.name}:`,
+                        error
+                    );
                 }
             }
 
@@ -584,14 +626,17 @@ class ActivityManager {
                 this.renderActivityTabs();
 
                 // If current activity was archived, clear selection
-                if (this.currentActivityId && activitiesToArchive.some(a => a.id === this.currentActivityId)) {
+                if (
+                    this.currentActivityId &&
+                    activitiesToArchive.some(a => a.id === this.currentActivityId)
+                ) {
                     this.currentActivityId = null;
                     document.getElementById('activityNameDisplay').textContent = '';
-                    document.getElementById('activityDateDisplay').textContent = 'לא נבחרה פעילות';
+                    document.getElementById('activityDateDisplay').textContent =
+                        'לא נבחרה פעילות';
                     this.displayEmptyState();
                 }
 
-                // Optional: Show notification to user
                 NotificationManager.show(
                     `${archivedCount} פעילויות שתאריכן עבר הועברו אוטומטית לארכיון`,
                     'info'
@@ -750,7 +795,7 @@ class ActivityManager {
     async importExcelActivity() {
         const fileInput = document.querySelector('#importExcelModal #excelFileInput');
         if (!fileInput.files || fileInput.files.length === 0) {
-            NotificationManager.show('יש לבחור קובץ', 'warning');
+            NotificationManager.show('יש לבחור קובץ', 'error');
             return;
         }
 
@@ -761,10 +806,17 @@ class ActivityManager {
         if (!isExcel && !isWord) {
             NotificationManager.show(
                 'יש לבחור קובץ אקסל (.xlsx/.xls) או Word (.docx/.doc)',
-                'warning'
+                'error'
             );
             return;
         }
+
+        const activityDateInput = document.getElementById('excelImportDateHidden');
+        if (!activityDateInput || !activityDateInput.value) {
+            NotificationManager.show('יש לבחור תאריך פעילות', 'error');
+            return;
+        }
+
 
         const submitBtn = document.getElementById('excelImportSubmitBtn');
         const originalBtnText = submitBtn.textContent;
@@ -805,7 +857,6 @@ class ActivityManager {
                 await this.loadActivities();
                 this.renderActivityTabs();
 
-                // *** הענק הרשאה אוטומטית למנהל הפעילות שיובא מהאקסל ***
                 if (result.activityId && result.activityManager) {
                     await this.grantManagerPermissionAuto(
                         result.activityId,
@@ -814,7 +865,10 @@ class ActivityManager {
                 }
 
                 if (result.activityId) {
-                    this.selectActivity(result.activityId);
+                    await this.selectActivity(result.activityId);
+                    
+                    // *** חדש: מלא צוותים לכל המשימות שחסר להן צוות ***
+                    await this._autoFillTeamsForActivity(result.activityId);
                 }
             } else {
                 NotificationManager.show(result.error || 'שגיאה בייבוא הקובץ', 'error');
@@ -827,6 +881,154 @@ class ActivityManager {
             submitBtn.textContent = originalBtnText;
         }
     }
+
+    async _autoFillTeamsForActivity(activityId) {
+    try {
+        // ── טען את כל המשימות של הפעילות ──
+        const response = await fetch(
+            `/Activities/GetActivityTasks` +
+            `?activityId=${activityId}&date=${this.currentDate}`
+        );
+        const tasks = await response.json();
+        if (!Array.isArray(tasks) || tasks.length === 0) return;
+
+        // ── סנן רק משימות ללא צוות שיש להן אחראי ──
+        const tasksNeedingTeam = tasks.filter(t =>
+            (!t.team || !t.team.trim()) &&
+            (t.responsiblePerson || t.secondaryResponsible)
+        );
+
+        if (tasksNeedingTeam.length === 0) return;
+
+        NotificationManager.show(
+            `מחפש צוותים עבור ${tasksNeedingTeam.length} משימות...`,
+            'info'
+        );
+
+        // ── אסוף שמות ייחודיים לחיפוש ──
+        const nameToTeamCache = {};
+        const allUniqueNames  = new Set();
+
+        tasksNeedingTeam.forEach(task => {
+            if (task.responsiblePerson) {
+                task.responsiblePerson
+                    .split('/')
+                    .map(n => n.trim())
+                    .filter(Boolean)
+                    .forEach(n => allUniqueNames.add(n));
+            }
+            if (task.secondaryResponsible) {
+                task.secondaryResponsible
+                    .split('/')
+                    .map(n => n.trim())
+                    .filter(Boolean)
+                    .forEach(n => allUniqueNames.add(n));
+            }
+        });
+
+        // ── חפש צוות לכל שם (עם cache) ──
+        for (const name of allUniqueNames) {
+            if (!name || name.length < 2) continue;
+            try {
+                const res = await fetch(
+                    `/PhoneDirectory/GetEmployeeOrgInfo` +
+                    `?name=${encodeURIComponent(name)}`,
+                    { credentials: 'include' }
+                );
+                const data = await res.json();
+                if (data.success && data.employee?.team) {
+                    nameToTeamCache[name] = data.employee.team.trim();
+                }
+            } catch (err) {
+                console.warn(
+                    `_autoFillTeamsForActivity: failed for "${name}"`,
+                    err
+                );
+            }
+            // ── המתן קצת בין קריאות ──
+            await new Promise(r => setTimeout(r, 60));
+        }
+
+        // ── עדכן כל משימה עם הצוות שנמצא ──
+        let updatedCount = 0;
+
+        for (const task of tasksNeedingTeam) {
+            const teams    = new Set();
+
+            // בנה רשימת צוותים מהאחראים
+            const addTeamsFromField = (fieldValue) => {
+                if (!fieldValue) return;
+                fieldValue
+                    .split('/')
+                    .map(n => n.trim())
+                    .filter(Boolean)
+                    .forEach(name => {
+                        if (nameToTeamCache[name]) {
+                            teams.add(nameToTeamCache[name]);
+                        }
+                    });
+            };
+
+            addTeamsFromField(task.responsiblePerson);
+            addTeamsFromField(task.secondaryResponsible);
+
+            if (teams.size === 0) continue;
+
+            const teamValue = [...teams].join(' / ');
+
+            // ── שמור לשרת ──
+            try {
+                const saveRes = await fetch('/Activities/UpdateTask', {
+                    method:  'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id:                   task.id,
+                        activityId:           activityId,
+                        title:                task.title,
+                        description:          task.description          || '',
+                        priority:             task.priority             || 'medium',
+                        taskDate:             task.taskDate             || '',
+                        taskHour:             task.taskHour             || '',
+                        taskMinute:           task.taskMinute           || '',
+                        responsiblePerson:    task.responsiblePerson    || '',
+                        secondaryResponsible: task.secondaryResponsible || '',
+                        notes:                task.notes                || '',
+                        status:               task.status               || 'חדש',
+                        team:                 teamValue,
+                        alertsToCheck:        task.alertsToCheck        || '',
+                        systemName:           task.systemName           || '',
+                        environment:          task.environment          || '',
+                        dependency:           task.dependency           || '',
+                        disruptionDuration:   task.disruptionDuration   || '',
+                        impact:               task.impact               || '',
+                    })
+                });
+
+                const saveResult = await saveRes.json();
+                if (saveResult.success) {
+                    updatedCount++;
+                }
+            } catch (err) {
+                console.warn(
+                    `_autoFillTeamsForActivity: save failed for task ${task.id}`,
+                    err
+                );
+            }
+        }
+
+        // ── רענן תצוגה אם עודכנו משימות ──
+        if (updatedCount > 0) {
+            await this.loadActivityTasks(activityId, this.currentDate);
+            NotificationManager.show(
+                `✅ צוות מולא אוטומטית ל-${updatedCount} משימות`,
+                'success'
+            );
+        }
+
+    } catch (err) {
+        console.warn('_autoFillTeamsForActivity error:', err);
+    }
+}
 
     // טיפול בבחירת קובץ
     handleFileSelect(event) {
@@ -1003,6 +1205,16 @@ class ActivityManager {
                             ${isAdmin ? `
                             <div class="activity-tab-actions">
                                 ${!activity.archived ? `
+                                <button class="activity-tab-action ${activity.flexMode ? 'flex-mode-active' : ''}"
+                                        onclick="event.stopPropagation();
+                                                activityManager.toggleActivityFlexMode('${activity.id}', ${!activity.flexMode})"
+                                        title="${activity.flexMode 
+                                            ? 'מצב גמיש פעיל — לחץ לביטול' 
+                                            : 'הפעל מצב גמיש (סימון לפני הזמן)'}">
+                                    <i class="fas ${activity.flexMode ? 'fa-unlock' : 'fa-lock'}"></i>
+                                </button>
+                                ` : ''}
+                                ${!activity.archived ? `
                                 <button class="activity-tab-action"
                                         onclick="event.stopPropagation();
                                                 activityManager.editActivity('${activity.id}')"
@@ -1109,7 +1321,7 @@ class ActivityManager {
 
     // הוסף פונקציה לאתחול מאזיני שדות שעה
     initializeTaskTimeInputListeners() {
-        const hourInput = document.getElementById('activityTaskHour');
+        const hourInput   = document.getElementById('activityTaskHour');
         const minuteInput = document.getElementById('activityTaskMinute');
 
         if (hourInput) {
@@ -1120,7 +1332,6 @@ class ActivityManager {
                 }
                 this.updateTaskTimeClearButton();
             });
-
             // עדכן כפתור בזמן אמת
             hourInput.addEventListener('input', () => {
                 this.updateTaskTimeClearButton();
@@ -1132,11 +1343,37 @@ class ActivityManager {
             minuteInput.addEventListener('change', () => {
                 this.updateTaskTimeClearButton();
             });
-
             // עדכן כפתור בזמן אמת
             minuteInput.addEventListener('input', () => {
                 this.updateTaskTimeClearButton();
             });
+        }
+
+        // ──────────────────────────────────────────────────────────
+        // AUTO-FILL TEAM: כאשר משנים אחראי / אחראי משנה
+        // ──────────────────────────────────────────────────────────
+        const responsibleInput  = document.getElementById('activityTaskResponsible');
+        const secondaryInput    = document.getElementById('activityTaskSecondary');
+        const teamInput         = document.getElementById('activityTaskTeam');
+
+        const triggerTeamFill = async () => {
+            // רק אם שדה הצוות ריק (לא דורסים ערך קיים)
+            if (teamInput && teamInput.value.trim()) return;
+            
+            const resp = responsibleInput?.value  || '';
+            const sec  = secondaryInput?.value    || '';
+            
+            if (!resp && !sec) return;
+            
+            await this._autoFillTeamFromResponsible(resp, sec);
+        };
+
+        if (responsibleInput) {
+            responsibleInput.addEventListener('blur', triggerTeamFill);
+        }
+
+        if (secondaryInput) {
+            secondaryInput.addEventListener('blur', triggerTeamFill);
         }
     }
 
@@ -1234,6 +1471,9 @@ class ActivityManager {
         
         const activity = this.activities.find(a => a.id === activityId);
         if (!activity) return;
+        this.currentUserHasPermission = false;
+        this.currentUserHasPartialPermission = false;
+        this.userResponsibleTaskIds = [];
 
         this.currentSearchTerm = '';
         const searchInput = document.getElementById('taskSearchInput');
@@ -1270,7 +1510,15 @@ class ActivityManager {
         const dateDisplay = document.getElementById('activityDateDisplay');
         if (dateDisplay) {
             if (activity && activity.activityDate) {
-                this.currentDate = activity.activityDate;
+                // *** תיקון: שמור currentDate הקודם אם הפעילות כבר נבחרה ***
+                // *** רק בבחירה ראשונה של הפעילות - קבע currentDate ***
+                const isFirstSelection = this.currentActivityId !== activityId;
+                
+                if (isFirstSelection) {
+                    this.currentDate = activity.activityDate;
+                }
+                // *** אם אנחנו חוזרים לאותה פעילות — שמור את currentDate הקיים ***
+                
                 dateDisplay.textContent = this.formatDate(activity.activityDate);
             } else {
                 this.currentDate = new Date().toISOString().split('T')[0];
@@ -1316,9 +1564,12 @@ class ActivityManager {
     }
 
     async checkIfUserIsActivityManager(activityId, activity) {
+        // אפס הרשאות חלקיות בכל בחירת פעילות
+        this.userResponsibleTaskIds = [];
+        this.currentUserHasPartialPermission = false;
+        
         if (!this.currentUser) return;
 
-        // קבל שם משתמש נוכחי בכל הפורמטים האפשריים
         const currentUserName = (
             this.currentUser.displayName ||
             this.currentUser.username ||
@@ -1328,14 +1579,13 @@ class ActivityManager {
 
         if (!currentUserName) return;
 
-        // בדוק אם המשתמש הוא מנהל הפעילות ברמת הפעילות
+        // בדיקה קיימת - מנהל ברמת פעילות
         const activityManagerName = (activity.activityManager || '').trim().toLowerCase();
         if (activityManagerName && activityManagerName === currentUserName) {
             this.currentUserHasPermission = true;
             return;
         }
 
-        // בדוק אם המשתמש הוא מנהל פעילות ברמת אחת המשימות
         try {
             const response = await fetch(
                 `/Activities/GetActivityTasks?activityId=${activityId}&date=${this.currentDate}`
@@ -1343,6 +1593,7 @@ class ActivityManager {
             const tasks = await response.json();
             if (!Array.isArray(tasks)) return;
 
+            // בדיקה קיימת - מנהל ברמת משימה (activityManager בשדה המשימה)
             const isManagerInTask = tasks.some(task => {
                 const taskManagerName = (task.activityManager || '').trim().toLowerCase();
                 return taskManagerName && taskManagerName === currentUserName;
@@ -1350,7 +1601,24 @@ class ActivityManager {
 
             if (isManagerInTask) {
                 this.currentUserHasPermission = true;
+                return;  // ← יוצא - לא ממשיך לבדיקת אחראי
             }
+
+            // *** תיקון: בדוק אחראי/אחראי משנה בנפרד - רק partial ***
+            // *** חשוב: לא לשנות currentUserHasPermission! ***
+            this.userResponsibleTaskIds = tasks
+                .filter(task => {
+                    const resp = (task.responsiblePerson || '').trim().toLowerCase();
+                    const sec  = (task.secondaryResponsible || '').trim().toLowerCase();
+                    return resp === currentUserName || sec === currentUserName;
+                })
+                .map(task => task.id);
+
+            if (this.userResponsibleTaskIds.length > 0) {
+                this.currentUserHasPartialPermission = true;
+                // *** לא מגדיר currentUserHasPermission = true ***
+            }
+
         } catch (err) {
             console.warn('Could not check task managers:', err);
         }
@@ -1530,7 +1798,6 @@ class ActivityManager {
             this.currentActivityId,
             this.currentDate
         );
-        this.updateFilterResultsCount();
         this.updateFilterActiveIndicator();
     }
 
@@ -1568,8 +1835,6 @@ class ActivityManager {
 
     // עדכן מונה תוצאות
     updateFilterResultsCount(count) {
-        if(count==undefined)
-            count=0;
         const countEl = document.getElementById('filterResultsCount');
         if (!countEl) return;
 
@@ -1670,32 +1935,21 @@ class ActivityManager {
             
             // ─── כותרת קבוצה ───
             if (dateKey === noDateKey) {
-                html += `
-                    <div class="task-date-group-header no-date-header collapsible-header"
-                        onclick="activityManager.toggleDateGroup('${groupId}')"
-                        data-group-id="${groupId}">
-                        <div class="date-group-line"></div>
-                        <div class="date-group-label">
-                            <i class="fas fa-calendar-times"></i>
-                            <span>ללא תאריך</span>
-                            <span class="date-group-count">${groupTasks.length}</span>
-                            <i class="fas fa-chevron-up date-group-chevron"></i>
-                        </div>
-                        <div class="date-group-line"></div>
-                    </div>`;
+                // ללא כותרת קבוצה
             } else {
                 const d = new Date(dateKey);
                 const dayName = hebrewDays[d.getDay()];
                 const formattedDate = this.formatDate(dateKey);
                 const isPast = d < new Date(new Date().toDateString());
 
-                const completedCount = groupTasks.filter(t => 
-                    t.completionDates && t.completionDates.includes(this.currentDate)
+                const completedCount = groupTasks.filter(t =>
+                    (t.completionDates && t.completionDates.includes(this.currentDate))
+                    || t.status === 'בוצע'
                 ).length;
-                
+
                 html += `
-                    <div class="task-date-group-header 
-                                ${isToday ? 'today-header' : ''} 
+                    <div class="task-date-group-header
+                                ${isToday ? 'today-header' : ''}
                                 ${isPast && !isToday ? 'past-header' : ''}
                                 collapsible-header"
                         onclick="activityManager.toggleDateGroup('${groupId}')"
@@ -1707,10 +1961,10 @@ class ActivityManager {
                             <span class="date-group-date">${formattedDate}</span>
                             ${isToday ? '<span class="today-badge">היום</span>' : ''}
                             <span class="date-group-count">${groupTasks.length}</span>
-                            ${completedCount > 0 
+                            ${completedCount > 0
                                 ? `<span class="date-group-completed-count">
                                     <i class="fas fa-check"></i>${completedCount}/${groupTasks.length}
-                                </span>` 
+                                </span>`
                                 : ''}
                             <i class="fas fa-chevron-up date-group-chevron"></i>
                         </div>
@@ -2335,7 +2589,7 @@ class ActivityManager {
                         secondaryResponsible: task.secondaryResponsible || "",
                         notes: task.notes || "",
                         noteText: completionNote,
-                        noteUserName: "מערכת",
+                        noteUserName: employeeName,
                         noteTime: completionTime,
                         completedByEmployee: employeeName,
                         completionTime: completionTime,
@@ -2359,12 +2613,35 @@ class ActivityManager {
 
     // Create task HTML 
     createTaskHTML(task) {
-        const isCompleted = task.completionDates && task.completionDates.includes(this.currentDate);
-        const skipReason = task.skipReasons && task.skipReasons[this.currentDate];
-        const skipUserName = task.skipUserNames && task.skipUserNames[this.currentDate];
+        // ── קבל מצב גמיש מהפעילות הנוכחית ──
+        const currentActivity = this.activities.find(
+            a => a.id === this.currentActivityId
+        );
+        const isFlexMode = currentActivity?.flexMode === true;
+        const isCompleted = (task.completionDates && task.completionDates.includes(this.currentDate))
+                 || task.status === 'בוצע';
+        let skipReason = task.skipReasons && task.skipReasons[this.currentDate];
+        let skipUserName = task.skipUserNames && task.skipUserNames[this.currentDate];
+        let skipDate     = skipReason ? this.currentDate : null;
         const isPastDate = this.isDateInPast(this.currentDate);
         const isDraggable = this.sortMode === 'manual' && !isPastDate && this.currentSort === 'selfOrder';
+        const timeNotReached = !isFlexMode && !this.isTaskTimeReached(task) && 
+                            !isCompleted && 
+                            !skipReason;
 
+                            
+        // ── אם לא נמצא בתאריך הנוכחי, חפש לפי סטטוס מבוטלת ──
+        if (!skipReason && task.status === 'מבוטלת' && task.skipReasons) {
+            // מצא את התאריך האחרון שיש בו סיבת דילוג
+            const skipDates = Object.keys(task.skipReasons).sort((a, b) =>
+                new Date(b) - new Date(a)
+            );
+            if (skipDates.length > 0) {
+                skipDate     = skipDates[0];
+                skipReason   = task.skipReasons[skipDate];
+                skipUserName = task.skipUserNames && task.skipUserNames[skipDate];
+            }
+        }
         // מידע על מי ביצע את המשימה - הצגת הביצוע האחרון
         let completedByEmployee = null;
         let completionTime = null;
@@ -2406,7 +2683,11 @@ class ActivityManager {
         </div>
         ` : ''}
         
-        <div class="task-checkbox" onclick="activityManager.toggleTask('${task.id}')">
+        <div class="task-checkbox ${timeNotReached ? 'time-locked' : ''}" 
+            onclick="activityManager.toggleTask('${task.id}')"
+            title="${timeNotReached 
+                ? `ניתן לסמן החל מ-${task.taskHour}:${task.taskMinute}` 
+                : ''}">
             ${isCompleted ? '<i class="fas fa-check"></i>' : ''}
             ${skipReason ? '<i class="fas fa-times"></i>' : ''}
         </div>
@@ -2447,6 +2728,13 @@ class ActivityManager {
                     </span>
                 ` : ''}
 
+                ${task.team ? `
+                    <span class="task-meta-item">
+                        <i class="fas fa-users"></i>
+                        <strong>צוות:</strong> ${task.team}
+                    </span>
+                ` : ''}
+
                 ${task.systemName ? `
                     <span class="task-meta-item">
                         <i class="fas fa-server"></i>
@@ -2465,16 +2753,18 @@ class ActivityManager {
                     <span class="task-meta-item">
                         <i class="fas fa-project-diagram"></i>
                         <strong>תלות:</strong>
-                        ${task.dependency.length > 50
-                            ? task.dependency.substring(0, 50) + '...'
-                            : task.dependency}
+                        ${task.dependency.split('\n').filter(Boolean).length > 1 
+                            ? `${task.dependency.split('\n').filter(Boolean).length} תלויות`
+                            : (task.dependency.length > 50
+                                ? task.dependency.substring(0, 50) + '...'
+                                : task.dependency)}
                     </span>
                 ` : ''}
 
                 ${task.disruptionDuration ? `
                     <span class="task-meta-item">
                         <i class="fas fa-hourglass-half"></i>
-                        <strong>זמן שיבוע:</strong> ${task.disruptionDuration}
+                        <strong>זמן שיבוש:</strong> ${task.disruptionDuration}
                     </span>
                 ` : ''}
 
@@ -2549,7 +2839,13 @@ class ActivityManager {
 
         </div>
 
-        <div class="task-status-dropdown">
+        <div class="task-status-dropdown" 
+                style="${(!this.isUserAdmin() && 
+                        !this.currentUserHasPermission && 
+                        !(this.currentUserHasPartialPermission && 
+                            this.userResponsibleTaskIds && 
+                            this.userResponsibleTaskIds.includes(task.id)))
+                        ? 'display:none' : ''}">
             <label class="status-label">סטטוס:</label>
             <select class="status-select"
                     onchange="activityManager.updateTaskStatus('${task.id}', this.value)">
@@ -2568,13 +2864,26 @@ class ActivityManager {
         </div>
         
         <div class="task-actions">
-            ${!isCompleted && !skipReason && (this.isUserAdmin() || this.currentUserHasPermission) ? `
+            ${!isCompleted && !skipReason && (
+                this.isUserAdmin() || 
+                this.currentUserHasPermission ||
+                (this.currentUserHasPartialPermission && 
+                this.userResponsibleTaskIds && 
+                this.userResponsibleTaskIds.includes(task.id))
+            ) ? `
                 <button class="task-action-btn skip"
-                        onclick="activityManager.openSkipModal('${task.id}')">
+                        onclick="activityManager.openSkipModal('${task.id}')"
+                        title="סמן כלא בוצע">
                     <i class="fas fa-ban"></i>
                 </button>
             ` : ''}
-            ${skipReason && (this.isUserAdmin() || this.currentUserHasPermission) ? `
+            ${skipReason && (
+                this.isUserAdmin() || 
+                this.currentUserHasPermission ||
+                (this.currentUserHasPartialPermission && 
+                this.userResponsibleTaskIds && 
+                this.userResponsibleTaskIds.includes(task.id))
+            ) ? `
                 <button class="task-action-btn clear-skip"
                         onclick="activityManager.clearSkipReason('${task.id}')"
                         title="בטל סיבת אי ביצוע">
@@ -2618,6 +2927,159 @@ class ActivityManager {
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
+    }
+
+    async checkTaskOpenAlertBeforeToggle(taskId, activityId, isFlexMode = false) {
+        try {
+            // קבל את נתוני המשימה
+            const taskResponse = await fetch(
+                `/Activities/GetTask?taskId=${taskId}&activityId=${activityId}`
+            );
+            const taskResult = await taskResponse.json();
+            if (!taskResult.success || !taskResult.task) return true;
+
+            const task = taskResult.task;
+
+            // אם אין הגדרת התראות - אפשר לסמן
+            if (!task.alertsToCheck || !task.alertsToCheck.trim()) return true;
+
+            // נסה לטעון התראות פתוחות מהמערכת
+            let openAlerts = [];
+            let alertsFetched = false;
+
+            try {
+                const alertsResponse = await fetch('/Alerts/GetAlerts', {
+                    method: 'GET',
+                    headers: { 'Accept': 'application/json' },
+                    credentials: 'include'
+                });
+
+                if (alertsResponse.ok) {
+                    const alertsData = await alertsResponse.json();
+                    const allAlerts = alertsData.alerts !== undefined
+                        ? alertsData.alerts
+                        : (Array.isArray(alertsData) ? alertsData : []);
+
+                    openAlerts = allAlerts.filter(a =>
+                        ['OPEN', 'ACK', 'ASSIGN'].includes(a.status)
+                    );
+                    alertsFetched = true;
+                }
+            } catch (alertErr) {
+                console.warn('GetAlerts failed in toggle check:', alertErr);
+                // אם מערכת ההתראות לא זמינה - אפשר לסמן
+                return true;
+            }
+
+            // אם לא הצלחנו לטעון התראות - אפשר לסמן
+            if (!alertsFetched) return true;
+
+            // בדוק כל שורת חיפוש מול ההתראות הפתוחות
+            const searchLines = task.alertsToCheck
+                .split(/[\n]+/)
+                .map(l => l.trim())
+                .filter(Boolean);
+
+            const matchedAlerts = [];
+
+            for (const line of searchLines) {
+                let searchHost = null;
+                let searchMessage = null;
+
+                if (line.includes(' - ')) {
+                    const dashIdx = line.indexOf(' - ');
+                    searchHost    = line.substring(0, dashIdx).trim();
+                    searchMessage = line.substring(dashIdx + 1).trim();
+                } else {
+                    searchMessage = line;
+                }
+
+                for (const alert of openAlerts) {
+                    const alertMessage = (alert.message || '').toLowerCase();
+                    const alertHost    = (alert.host    || '').toLowerCase();
+
+                    if (searchHost && searchMessage) {
+                        const hostMatch    = alertHost.includes(searchHost.toLowerCase()) ||
+                                        searchHost.toLowerCase().includes(alertHost);
+                        const messageMatch = alertMessage.includes(searchMessage.toLowerCase()) ||
+                                        searchMessage.toLowerCase().includes(alertMessage);
+                        if (hostMatch && messageMatch) {
+                            matchedAlerts.push({ line, alert });
+                            break;
+                        }
+                    } else {
+                        const msgLower = searchMessage.toLowerCase();
+                        if (alertMessage.includes(msgLower) ||
+                            msgLower.includes(alertMessage)) {
+                            matchedAlerts.push({ line, alert });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // אם אין התאמות - אפשר לסמן
+            if (matchedAlerts.length === 0) return true;
+
+            // יש התראות פתוחות
+            const alertSummary = matchedAlerts
+                .map(m => `• ${m.line}`)
+                .join('\n');
+
+            if (isFlexMode) {
+                // מצב גמיש - שאל את המשתמש
+                return new Promise((resolve) => {
+                    const confirmed = confirm(
+                        `⚠️ קיימות התראות פתוחות:\n\n${alertSummary}\n\n` +
+                        `האם לסמן את המשימה כבוצעה בכל זאת?`
+                    );
+                    resolve(confirmed);
+                });
+            } else {
+                // מצב רגיל - חסום
+                NotificationManager.show(
+                    `🔒 לא ניתן לסמן - קיימות התראות פתוחות:\n${alertSummary}`,
+                    'error'
+                );
+                return false;
+            }
+
+        } catch (e) {
+            console.warn('checkTaskOpenAlertBeforeToggle failed:', e);
+            return true; // במקרה שגיאה - אל תחסום
+        }
+    }
+
+    async loadCurrentUserInfo() {
+        try {
+            const response = await fetch('/Activities/GetCurrentUserInfo');
+            const data = await response.json();
+            
+            if (data.success && data.isAuthenticated) {
+                const res = await fetch(
+                    `/PhoneDirectory/GetHebrewNameByUsername` +
+                    `?username=${encodeURIComponent(data.username)}`,
+                    { credentials: 'include' }
+                );
+                const dataHebrew = await res.json();
+                // עדכן את currentUser עם השם בעברית
+                if (this.currentUser) {
+                    this.currentUser.hebrewName = data.hebrewName || dataHebrew.fullName || data.username;
+                }
+                
+                // עדכן גם ב-activityManager
+                if (window.activityManager?.currentUser) {
+                    window.activityManager.currentUser.hebrewName = 
+                        data.hebrewName || dataHebrew.fullName || data.username;
+                }
+                
+                return data;
+            }
+            return null;
+        } catch (e) {
+            console.warn('loadCurrentUserInfo failed:', e);
+            return null;
+        }
     }
 
     // ─────────────────────────────────────────────────────────
@@ -2968,12 +3430,30 @@ class ActivityManager {
         popup.addEventListener('click', e => {
             if (e.target === popup) popup.remove();
         });
+
+        // עדכן צבע כפתור לפי תוצאה
+        const alertBtn = document.getElementById(`alertBtn_${task.id}`);
+        if (alertBtn) {
+            if (hasAnyMatch) {
+                alertBtn.style.color = '#ef4444';  // אדום - יש התראה
+                alertBtn.title = 'נמצאה התראה פתוחה!';
+            } else {
+                alertBtn.style.color = '#22c55e';  // ירוק - נקי
+                alertBtn.title = 'אין התראות פתוחות';
+            }
+            // אפס צבע אחרי 30 שניות
+            setTimeout(() => {
+                alertBtn.style.color = '#6b7280';
+                alertBtn.title = 'בדוק התראה פתוחה';
+            }, 30000);
+        }
     }
 
     // Update progress
     updateActivityProgress(tasks) {
         const completed = tasks.filter(t =>
-            t.completionDates && t.completionDates.includes(this.currentDate)
+            (t.completionDates && t.completionDates.includes(this.currentDate))
+            || t.status === 'בוצע'
         ).length;
 
         const total = tasks.length;
@@ -3046,12 +3526,12 @@ class ActivityManager {
             // Get the date from the hidden input (ISO format)
             const dateInput = document.getElementById('activityDateInputHidden');
             if (dateInput && dateInput.value) {
-                activityData.activityDate = dateInput.value; // This is already in ISO format (YYYY-MM-DD)
+                activityData.activityDate = dateInput.value;
             } else {
                 activityData.activityDate = null;
             }
 
-            const url = isEditing ? '/Activities/UpdateActivity' : '/Activities/AddActivity';
+            const url    = isEditing ? '/Activities/UpdateActivity' : '/Activities/AddActivity';
             const method = isEditing ? 'PUT' : 'POST';
 
             const response = await fetch(url, {
@@ -3063,7 +3543,6 @@ class ActivityManager {
             const result = await response.json();
 
             if (result.success) {
-                // *** חדש: הענק הרשאה אוטומטית למנהל הפעילות ***
                 const savedActivityId = isEditing
                     ? activityData.id
                     : result.activity?.id;
@@ -3075,7 +3554,11 @@ class ActivityManager {
                     );
                 }
 
-                activityData.activityManager = document.getElementById('activityManagerInput')?.value || '';
+                activityData.activityManager =
+                    document.getElementById('activityManagerInput')?.value || '';
+
+                // *** תיקון: שמור את currentDate לפני טעינה מחדש ***
+                const savedCurrentDate = this.currentDate;
 
                 await this.loadActivities();
                 this.renderActivityTabs();
@@ -3083,8 +3566,19 @@ class ActivityManager {
                 if (!isEditing && result.activity) {
                     this.selectActivity(result.activity.id);
                 } else if (isEditing && this.currentActivityId) {
-                    // Refresh the current activity after edit
-                    this.selectActivity(this.currentActivityId);
+                    // *** תיקון: שחזר currentDate אחרי selectActivity ***
+                    await this.selectActivity(this.currentActivityId);
+                    
+                    // *** שחזר את currentDate הישן כדי לא לאפס ביצועים ***
+                    if (savedCurrentDate) {
+                        this.currentDate = savedCurrentDate;
+                    }
+                    
+                    // *** טען מחדש את המשימות עם התאריך הנכון ***
+                    await this.loadActivityTasks(
+                        this.currentActivityId,
+                        this.currentDate
+                    );
                 }
 
                 this.closeAddActivityModal();
@@ -3093,10 +3587,49 @@ class ActivityManager {
                     'success'
                 );
             } else {
-                NotificationManager.show(result.error || 'שגיאה בשמירת הפעילות', 'error');
+                NotificationManager.show(
+                    result.error || 'שגיאה בשמירת הפעילות',
+                    'error'
+                );
             }
         } catch (error) {
             console.error('Error saving activity:', error);
+            NotificationManager.show('שגיאה בחיבור לשרת', 'error');
+        }
+    }
+
+    async toggleActivityFlexMode(activityId, newFlexMode) {
+        try {
+            const activity = this.activities.find(a => a.id === activityId);
+            if (!activity) return;
+
+            const response = await fetch('/Activities/SetActivityFlexMode', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    activityId: activityId,
+                    flexMode:   newFlexMode
+                })
+            });
+
+            const result = await response.json();
+
+            if (result.success) {
+                // עדכן locally
+                activity.flexMode = newFlexMode;
+                this.renderActivityTabs();
+
+                NotificationManager.show(
+                    newFlexMode 
+                        ? '✅ מצב גמיש הופעל — ניתן לסמן לפני שעת הביצוע'
+                        : '🔒 מצב גמיש בוטל — חייבים להמתין לשעת הביצוע',
+                    'info'
+                );
+            } else {
+                NotificationManager.show(result.error || 'שגיאה', 'error');
+            }
+        } catch (err) {
+            console.error('toggleActivityFlexMode error:', err);
             NotificationManager.show('שגיאה בחיבור לשרת', 'error');
         }
     }
@@ -3236,7 +3769,6 @@ class ActivityManager {
         }
     }
 
-    // *** פונקציה חדשה - הוסף אחרי toggleTask ***
     async markTaskAsCompletedByCurrentUser(taskId, task) {
         try {
             // קבל את שם היוזר המחובר
@@ -3265,7 +3797,7 @@ class ActivityManager {
                     notes: task.notes || "",
                     completedByEmployee: employeeName,
                     completionTime: completionTime,
-                    executorName: ""
+                    executorName: employeeName
                 })
             });
 
@@ -3291,7 +3823,7 @@ class ActivityManager {
                         notes: task.notes || "",
                         completedByEmployee: employeeName,
                         completionTime: completionTime,
-                        executorName: ""
+                        executorName: employeeName
                     })
                 });
 
@@ -3309,33 +3841,142 @@ class ActivityManager {
         }
     }
 
+    async checkTaskDependency(taskId) {
+        if (!this.currentActivityId) return { canComplete: true };
+
+        try {
+            const taskResponse = await fetch(
+                `/Activities/GetTask?taskId=${taskId}&activityId=${this.currentActivityId}`
+            );
+            const taskResult = await taskResponse.json();
+            if (!taskResult.success || !taskResult.task) 
+                return { canComplete: true };
+
+            const task = taskResult.task;
+            
+            // אם אין תלות - אפשר לסמן
+            if (!task.dependency || !task.dependency.trim()) 
+                return { canComplete: true };
+
+            // *** שינוי: פצל לפי שורות - כמה תלויות אפשריות ***
+            const dependencyTitles = task.dependency
+                .split(/[\n]+/)
+                .map(d => d.trim())
+                .filter(Boolean);
+
+            if (dependencyTitles.length === 0) 
+                return { canComplete: true };
+
+            // טען את כל המשימות של הפעילות
+            const allTasksResponse = await fetch(
+                `/Activities/GetActivityTasks` +
+                `?activityId=${this.currentActivityId}&date=${this.currentDate}`
+            );
+            const allTasks = await allTasksResponse.json();
+            if (!Array.isArray(allTasks)) return { canComplete: true };
+
+            // *** בדוק כל תלות בנפרד ***
+            const uncompletedDependencies = [];
+
+            for (const depTitle of dependencyTitles) {
+                const depTitleLower = depTitle.toLowerCase();
+
+                // חפש משימה עם כותרת תואמת
+                const dependencyTask = allTasks.find(t => 
+                    t.id !== taskId && // לא המשימה עצמה
+                    (t.title || '').trim().toLowerCase() === depTitleLower
+                );
+
+                if (!dependencyTask) {
+                    // לא נמצאה משימה תואמת - דלג על תלות זו (אין חסימה)
+                    continue;
+                }
+
+                // בדוק אם התלות בוצעה
+                const isDepCompleted = (dependencyTask.completionDates && 
+                        dependencyTask.completionDates.includes(this.currentDate))
+                     || dependencyTask.status === 'בוצע';
+
+                if (!isDepCompleted) {
+                    uncompletedDependencies.push({
+                        title: dependencyTask.title,
+                        id: dependencyTask.id
+                    });
+                }
+            }
+
+            if (uncompletedDependencies.length > 0) {
+                return { 
+                    canComplete: false, 
+                    // שמור תאימות לאחור עם קוד קיים שמשתמש ב-dependencyTitle
+                    dependencyTitle: uncompletedDependencies.map(d => d.title).join(', '),
+                    dependencyId: uncompletedDependencies[0].id,
+                    uncompletedDependencies: uncompletedDependencies
+                };
+            }
+
+            return { canComplete: true };
+
+        } catch (err) {
+            console.warn('Dependency check failed:', err);
+            return { canComplete: true }; // במקרה של שגיאה - אל תחסום
+        }
+    }
+
+    isTaskTimeReached(task) {
+        // אם אין שעה מוגדרת - אפשר לסמן תמיד
+        if (!task.taskHour || !task.taskMinute) return true;
+
+        // בדוק אם תאריך המשימה הוא היום
+        const today = new Date().toISOString().split('T')[0];
+        if (task.taskDate && task.taskDate !== today) {
+            // אם התאריך הוא בעבר - אפשר לסמן
+            if (task.taskDate < today) return true;
+            // אם התאריך הוא בעתיד - לא ניתן לסמן
+            if (task.taskDate > today) return false;
+        }
+
+        // בדוק שעה נוכחית מול שעת המשימה
+        const now = new Date();
+        const currentMinutes = now.getHours() * 60 + now.getMinutes();
+        const taskMinutes = parseInt(task.taskHour) * 60 + parseInt(task.taskMinute);
+
+        return currentMinutes >= taskMinutes;
+    }
+
     // Toggle task completion
     async toggleTask(taskId) {
         try {
-            // *** תיקון הלוגיקה: Admin/NOC תמיד יכולים ***
+            // Admin/NOC - תמיד מותר
             if (this.isUserAdmin()) {
-                // ממשיך ללא בדיקה נוספת
-            } else if (this.isReadOnly || !this.currentUser) {
-                // לא מחובר כלל
+                // ממשיך
+            } 
+            // לא מחובר כלל
+            else if (this.isReadOnly || !this.currentUser) {
                 if (window.activitiesDashboard?.showLoginRequired) {
                     window.activitiesDashboard.showLoginRequired();
                 }
                 return;
-            } else if (!this.currentUserHasPermission) {
-                // מחובר אבל אין הרשאה ספציפית לפעילות
+            }
+            // *** תיקון: בדוק הרשאה מלאה לפעילות ***
+            else if (this.currentUserHasPermission) {
+                // יש הרשאה מלאה - ממשיך
+            }
+            // *** תיקון: בדוק הרשאה חלקית (אחראי/אחראי משנה) ***
+            // כאן צריך לבדוק לפני שטוענים את המשימה
+            else if (this.currentUserHasPartialPermission) {
+                // יש הרשאה חלקית - צריך לוודא שזו המשימה שלו
+                // נמשיך ונבדוק אחרי טעינת המשימה
+            }
+            else {
+                // אין הרשאה כלל
                 NotificationManager.show(
                     'אין לך הרשאה לסמן משימות בפעילות זו',
                     'warning'
                 );
                 return;
             }
-            if (this.isReadOnly) {
-                if (window.activitiesDashboard &&
-                    typeof window.activitiesDashboard.showLoginRequired === 'function') {
-                    window.activitiesDashboard.showLoginRequired();
-                }
-                return;
-            }
+
             const taskResponse = await fetch(
                 `/Activities/GetTask?taskId=${taskId}&activityId=${this.currentActivityId}`
             );
@@ -3347,15 +3988,76 @@ class ActivityManager {
             }
 
             const task = taskResult.task;
+            const isCompleted = (task.completionDates && 
+                    task.completionDates.includes(this.currentDate))
+                 || task.status === 'בוצע';
             const isSkipped = task.skipReasons && task.skipReasons[this.currentDate];
+
+            // *** תיקון: בדוק הרשאה חלקית לאחר טעינת המשימה ***
+            if (!this.isUserAdmin() && 
+                !this.currentUserHasPermission && 
+                this.currentUserHasPartialPermission) {
+                
+                // בדוק אם זו המשימה שלו
+                if (!this.userResponsibleTaskIds || 
+                    !this.userResponsibleTaskIds.includes(taskId)) {
+                    NotificationManager.show(
+                        'אין לך הרשאה לסמן משימה זו — אתה אחראי רק על משימות שהוגדרת עליהן',
+                        'warning'
+                    );
+                    return;
+                }
+            }
 
             if (isSkipped) {
                 await this.clearSkipReason(taskId);
                 return;
             }
 
-            const isCompleted = task.completionDates &&
-                task.completionDates.includes(this.currentDate);
+            // בדיקת שעת ביצוע (רק בסימון, לא בביטול)
+            if (!isCompleted) {
+                const currentActivity = this.activities.find(a => a.id === this.currentActivityId);
+                const isFlexMode = currentActivity?.flexMode === true;
+
+                // *** בדוק התראה פתוחה — העבר isFlexMode ***
+                const alertCheck = await this.checkTaskOpenAlertBeforeToggle(
+                    taskId, this.currentActivityId, isFlexMode  // ← הוסף isFlexMode
+                );
+                if (!alertCheck) return;
+
+                // *** בדיקת שעת ביצוע ***
+                if (!isFlexMode && !this.isTaskTimeReached(task)) {
+                    const timeStr = `${task.taskHour}:${task.taskMinute}`;
+                    NotificationManager.show(
+                        `לא ניתן לסמן משימה זו לפני שעת הביצוע (${timeStr})`,
+                        'warning'
+                    );
+                    return;
+                }
+
+                // בדיקת תלות
+                const depCheck = await this.checkTaskDependency(taskId);
+                if (!depCheck.canComplete) {
+                    const depList = depCheck.uncompletedDependencies
+                        ?.map(d => `"${d.title}"`)
+                        .join(', ') || `"${depCheck.dependencyTitle}"`;
+                    
+                    const message = depCheck.uncompletedDependencies?.length > 1
+                        ? `לא ניתן לבצע — יש לבצע קודם: ${depList}`
+                        : `לא ניתן לבצע — יש לבצע קודם: ${depList}`;
+                    
+                    NotificationManager.show(message, 'warning');
+                    return;
+                }
+            }
+
+            
+            const currentUserName = this.currentUser
+                ? (this.currentUser.displayName || 
+                this.currentUser.username || 
+                this.currentUser.name || 
+                'משתמש')
+                : 'משתמש';
 
             if (isCompleted) {
                 // ביטול ביצוע - כמו קודם
@@ -3374,7 +4076,8 @@ class ActivityManager {
                         taskMinute: task.taskMinute || "",
                         responsiblePerson: task.responsiblePerson || "",
                         secondaryResponsible: task.secondaryResponsible || "",
-                        notes: task.notes || ""
+                        notes: task.notes || "",
+                        executorName: currentUserName
                     })
                 });
 
@@ -3399,7 +4102,8 @@ class ActivityManager {
                             taskMinute: task.taskMinute || "",
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
-                            notes: task.notes || ""
+                            notes: task.notes || "",
+                            executorName: currentUserName
                         })
                     });
                     await this.loadActivityTasks(this.currentActivityId, this.currentDate);
@@ -3667,9 +4371,29 @@ class ActivityManager {
                                 <option value="">— בחר משתמש —</option>
                                 ${usersOptionsHTML}
                             </select>
+                            <div style="margin-bottom:9px; display:flex; gap:12px; align-items:center;
+                                        padding: 8px 10px;
+                                        background: rgba(102,126,234,0.04);
+                                        border-radius: 7px;
+                                        border: 1px solid rgba(102,126,234,0.12);">
+                                <label style="display:flex; align-items:center; gap:5px; 
+                                            font-size:0.82rem; cursor:pointer;">
+                                    <input type="checkbox" id="permCanView" checked
+                                        style="accent-color:#667eea; cursor:pointer;">
+                                    <span>צפייה</span>
+                                </label>
+                                <label style="display:flex; align-items:center; gap:5px; 
+                                            font-size:0.82rem; cursor:pointer;">
+                                    <input type="checkbox" id="permCanToggle" checked
+                                        style="accent-color:#667eea; cursor:pointer;">
+                                    <span>סימון</span>
+                                </label>
+                            </div>
                             <button onclick="
                                 var s=document.getElementById('permUsernameSelect');
-                                activityManager.grantPermission('${activityId}',s.value);"
+                                var canView=document.getElementById('permCanView')?.checked ?? true;
+                                var canToggle=document.getElementById('permCanToggle')?.checked ?? true;
+                                activityManager.grantPermission('${activityId}',s.value,canView,canToggle);"
                                 style="
                                     padding: 0 16px;
                                     background: linear-gradient(135deg, #667eea, #764ba2);
@@ -3780,6 +4504,32 @@ class ActivityManager {
                 '</span>'
             ) : '';
 
+            var permBadgesHTML = 
+                '<div style="display:flex; gap:4px; align-items:center;">' +
+                (p.canView || p.CanView 
+                    ? '<span style="' +
+                        'background:rgba(40,167,69,0.1);color:#28a745;' +
+                        'border:1px solid rgba(40,167,69,0.25);' +
+                        'border-radius:5px;font-size:0.65rem;font-weight:600;' +
+                        'padding:1px 5px;display:inline-flex;align-items:center;gap:2px;' +
+                    '"><i class="fas fa-eye"></i> צפייה</span>'
+                    : '<span style="' +
+                        'background:rgba(220,53,69,0.1);color:#dc3545;' +
+                        'border:1px solid rgba(220,53,69,0.25);' +
+                        'border-radius:5px;font-size:0.65rem;font-weight:600;' +
+                        'padding:1px 5px;display:inline-flex;align-items:center;gap:2px;' +
+                    '"><i class="fas fa-eye-slash"></i> ללא צפייה</span>') +
+                (p.canToggle || p.CanToggle
+                    ? '<span style="' +
+                        'background:rgba(102,126,234,0.1);color:#667eea;' +
+                        'border:1px solid rgba(102,126,234,0.25);' +
+                        'border-radius:5px;font-size:0.65rem;font-weight:600;' +
+                        'padding:1px 5px;display:inline-flex;align-items:center;gap:2px;' +
+                    '"><i class="fas fa-check"></i> סימון</span>'
+                    : '') +
+                autoBadgeHTML +
+                '</div>';
+
             // *** הצג grantedBy אלא אם כן זה "מערכת" (כבר מצוין ב-badge) ***
             var grantedByDisplay = (isAuto || grantedBy === 'ע"י מערכת') ? '' : grantedBy;
 
@@ -3819,7 +4569,7 @@ class ActivityManager {
                             '">' +
                                 (grantedByDisplay ? '<span>' + grantedByDisplay + '</span>' : '') +
                                 (grantedAt ? '<span>' + grantedAt + '</span>' : '') +
-                                autoBadgeHTML +
+                                permBadgesHTML +
                             '</div>' +
                         '</div>' +
                     '</div>' +
@@ -3845,7 +4595,7 @@ class ActivityManager {
         return '<div style="display:flex; flex-direction:column; gap:0;">' + itemsHTML + '</div>';
     }
 
-    async grantPermission(activityId, username) {
+    async grantPermission(activityId, username, canView = true, canToggle = true) {
         if (!username) {
             NotificationManager.show('יש לבחור משתמש', 'warning');
             return;
@@ -3857,14 +4607,14 @@ class ActivityManager {
                 body: JSON.stringify({
                     activityId,
                     username,
-                    canToggle: true
+                    canToggle: canToggle,
+                    canView:   canView    // ← חדש
                 })
             });
             const result = await response.json();
             if (result.success) {
                 NotificationManager.show(
                     `הרשאה ניתנה ל-${username}`, 'success');
-                // רענן את המודל
                 await this.openPermissionsModal(activityId);
             } else {
                 NotificationManager.show(result.error || 'שגיאה', 'error');
@@ -3897,6 +4647,29 @@ class ActivityManager {
 
     async updateTaskStatus(taskId, newStatus, showNotification = true) {
         try {
+            // Admin/NOC - תמיד מותר
+            if (this.isUserAdmin()) {
+                // ממשיך
+            } 
+            // *** חדש: בדוק אם הוא אחראי על המשימה הספציפית הזו ***
+            else if (this.currentUserHasPartialPermission && 
+                    this.userResponsibleTaskIds && 
+                    this.userResponsibleTaskIds.includes(taskId)) {
+                // מותר - הוא אחראי על משימה זו
+            }
+            else if (this.isReadOnly || !this.currentUser) {
+                if (window.activitiesDashboard?.showLoginRequired) {
+                    window.activitiesDashboard.showLoginRequired();
+                }
+                return false;
+            } else if (!this.currentUserHasPermission) {
+                NotificationManager.show(
+                    'אין לך הרשאה לשנות סטטוס בפעילות זו',
+                    'warning'
+                );
+                return false;
+            }
+        
             if (this.isReadOnly) {
                 if (window.activitiesDashboard &&
                     typeof window.activitiesDashboard.showLoginRequired === 'function') {
@@ -3960,11 +4733,12 @@ class ActivityManager {
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
                             notes: task.notes || "",
-                            clearSkipForDate: this.currentDate
+                            clearSkipForDate: this.currentDate,
+                            executorName: currentUserName
                         })
                     });
                 }
-
+                
                 // Mark as completed if not already
                 if (!isCurrentlyCompleted) {
                     await fetch('/Activities/ToggleTask', {
@@ -3982,7 +4756,8 @@ class ActivityManager {
                             taskMinute: task.taskMinute || "",
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
-                            notes: task.notes || ""
+                            notes: task.notes || "",
+                            executorName: currentUserName
                         })
                     });
                 }
@@ -4004,7 +4779,8 @@ class ActivityManager {
                             taskMinute: task.taskMinute || "",
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
-                            notes: task.notes || ""
+                            notes: task.notes || "",
+                            executorName: currentUserName
                         })
                     });
                 }
@@ -4028,7 +4804,8 @@ class ActivityManager {
                             taskMinute: task.taskMinute || "",
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
-                            notes: task.notes || ""
+                            notes: task.notes || "",
+                            executorName: currentUserName
                         })
                     });
                 }
@@ -4050,7 +4827,8 @@ class ActivityManager {
                             taskMinute: task.taskMinute || "",
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
-                            notes: task.notes || ""
+                            notes: task.notes || "",
+                            executorName: currentUserName
                         })
                     });
                 }
@@ -4072,7 +4850,8 @@ class ActivityManager {
                             responsiblePerson: task.responsiblePerson || "",
                             secondaryResponsible: task.secondaryResponsible || "",
                             notes: task.notes || "",
-                            clearSkipForDate: this.currentDate
+                            clearSkipForDate: this.currentDate,
+                            executorName: currentUserName
                         })
                     });
                 }
@@ -4094,7 +4873,8 @@ class ActivityManager {
                     taskMinute: task.taskMinute || "",
                     responsiblePerson: task.responsiblePerson || "",
                     secondaryResponsible: task.secondaryResponsible || "",
-                    notes: task.notes || ""
+                    notes: task.notes || "",
+                    executorName: currentUserName
                 })
             });
 
@@ -4249,6 +5029,16 @@ class ActivityManager {
             taskData.dependency         = document.getElementById('activityTaskDependency')?.value         || '';
             taskData.disruptionDuration = document.getElementById('activityTaskDisruptionDuration')?.value || '';
             taskData.impact             = document.getElementById('activityTaskImpact')?.value             || '';
+
+            taskData.team = document.getElementById('activityTaskTeam')?.value || '';
+
+            const currentUserName = this.currentUser
+                ? (this.currentUser.displayName || 
+                this.currentUser.username || 
+                this.currentUser.name || 
+                'משתמש')
+                : 'משתמש';
+            taskData.executorName=currentUserName;
 
             const url    = isEditing ? '/Activities/UpdateTask' : '/Activities/AddTask';
             const method = isEditing ? 'PUT' : 'POST';
@@ -4409,7 +5199,17 @@ class ActivityManager {
             setVal('activityTaskDisruptionDuration', task.disruptionDuration || '');
             setVal('activityTaskImpact',             task.impact             || '');
 
-
+            setVal('activityTaskTeam', task.team || '');
+            // *** אם אין צוות — נסה למלא אוטומטית ***
+            if (!task.team || !task.team.trim()) {
+                const resp = task.responsiblePerson    || '';
+                const sec  = task.secondaryResponsible || '';
+                if (resp || sec) {
+                    setTimeout(async () => {
+                        await this._autoFillTeamFromResponsible(resp, sec);
+                    }, 150);
+                }
+            }
             // *** תאריך ***
             if (task.taskDate) {
                 setVal('activityTaskDateHidden', task.taskDate);
@@ -4595,6 +5395,9 @@ class ActivityManager {
 
             const result = await response.json();
 
+            const currentUserName = this.currentUser
+                ? (this.currentUser.displayName || this.currentUser.username || this.currentUser.name || 'משתמש')
+                : 'משתמש';
             if (!this.handleApiResponse(result)) return;
             if (result.success) {
                 // Update task status to "מבוטלת" while preserving all fields
@@ -4613,7 +5416,8 @@ class ActivityManager {
                         taskMinute: task.taskMinute || "",
                         responsiblePerson: task.responsiblePerson || "",
                         secondaryResponsible: task.secondaryResponsible || "",
-                        notes: task.notes || ""
+                        notes: task.notes || "",
+                        executorName: currentUserName
                     })
                 });
 
@@ -4648,6 +5452,13 @@ class ActivityManager {
             const currentTask = taskResult.task;
 
             // Clear skip reason by updating task - and set status to "חדש"
+            const currentUserName = this.currentUser
+                ? (this.currentUser.displayName || 
+                this.currentUser.username || 
+                this.currentUser.name || 
+                'משתמש')
+                : 'משתמש';
+
             const clearData = {
                 id: taskId,
                 activityId: this.currentActivityId,
@@ -4661,7 +5472,9 @@ class ActivityManager {
                 secondaryResponsible: currentTask.secondaryResponsible || "",
                 notes: currentTask.notes || "",
                 status: "חדש",
-                clearSkipForDate: this.currentDate
+                clearSkipForDate: this.currentDate,
+                noteText: "סיבת אי ביצוע בוטלה",
+                executorName: currentUserName
             };
 
             const response = await fetch('/Activities/UpdateTask', {
@@ -4826,11 +5639,24 @@ class ActivityManager {
             // סגור פופאפ קיים
             this.closeTaskViewPopup();
 
-            const isCompleted = task.completionDates &&
-                task.completionDates.includes(this.currentDate);
-            const skipReason = task.skipReasons &&
-                task.skipReasons[this.currentDate];
-
+            const isCompleted = (task.completionDates && task.completionDates.includes(this.currentDate))
+                    || task.status === 'בוצע';
+            let skipReason = task.skipReasons && task.skipReasons[this.currentDate];
+            let skipUserName = task.skipUserNames && task.skipUserNames[this.currentDate];
+            let skipDate     = skipReason ? this.currentDate : null;
+                            
+            // ── אם לא נמצא בתאריך הנוכחי, חפש לפי סטטוס מבוטלת ──
+            if (!skipReason && task.status === 'מבוטלת' && task.skipReasons) {
+                // מצא את התאריך האחרון שיש בו סיבת דילוג
+                const skipDates = Object.keys(task.skipReasons).sort((a, b) =>
+                    new Date(b) - new Date(a)
+                );
+                if (skipDates.length > 0) {
+                    skipDate     = skipDates[0];
+                    skipReason   = task.skipReasons[skipDate];
+                    skipUserName = task.skipUserNames && task.skipUserNames[skipDate];
+                }
+            }
             const priorityLabels = {
                 high: { label: 'גבוהה', color: '#dc3545' },
                 medium: { label: 'בינונית', color: '#ffc107' },
@@ -4901,13 +5727,16 @@ class ActivityManager {
                                     </div>` : ''}
 
                                     ${task.dependency ? `
-                                    <div style="display:flex; gap:8px; align-items:flex-start;">
-                                        <span style="color:#667eea; font-weight:600; 
-                                                    min-width:120px; flex-shrink:0;">
-                                            <i class="fas fa-project-diagram"></i> תלות:
+                                        <span class="task-meta-item">
+                                            <i class="fas fa-project-diagram"></i>
+                                            <strong>תלות:</strong>
+                                            ${task.dependency.split('\n').filter(Boolean).length > 1 
+                                                ? `${task.dependency.split('\n').filter(Boolean).length} תלויות`
+                                                : (task.dependency.length > 50
+                                                    ? task.dependency.substring(0, 50) + '...'
+                                                    : task.dependency)}
                                         </span>
-                                        <span>${task.dependency}</span>
-                                    </div>` : ''}
+                                    ` : ''}
 
                                     ${task.disruptionDuration ? `
                                     <div style="display:flex; gap:8px; align-items:flex-start;">
@@ -5039,6 +5868,17 @@ class ActivityManager {
                                        </div>
                                    </div>`
                     : ''}
+
+                    ${task.team ? `
+                    <div class="task-view-info-item">
+                        <i class="fas fa-users" style="color:#667eea;"></i>
+                        <div>
+                            <div class="info-label">צוות</div>
+                            <div class="info-value">${task.team}</div>
+                        </div>
+                    </div>
+                ` : ''}
+
                     ${task.activityManager ? `
                         <div class="task-view-info-item">
                             <i class="fas fa-user-tie" style="color:#667eea;"></i>
@@ -5206,9 +6046,10 @@ class ActivityManager {
 
                 <!-- Tab: History -->
                 <div id="taskViewTabHistory"
-                     class="task-view-tab-content"
-                     style="display:none;">
-                    <div class="task-view-body history-body">
+                    class="task-view-tab-content"
+                    style="display:none; flex:1; min-height:0; overflow:hidden;">
+                    <div class="task-view-body history-body" 
+                        style="overflow-y:auto; flex:1; min-height:0; padding:0;">
                         <div class="task-history-list">
                             ${this.renderTaskHistory(history)}
                         </div>
@@ -5263,20 +6104,26 @@ class ActivityManager {
     }
 
     switchTaskViewTab(tabName, btnEl) {
-        // הסר active מכל הטאבים
         document.querySelectorAll('.task-view-tab').forEach(t =>
             t.classList.remove('active')
         );
-        document.querySelectorAll('.task-view-tab-content').forEach(c =>
-            c.style.display = 'none'
-        );
+        document.querySelectorAll('.task-view-tab-content').forEach(c => {
+            c.style.display = 'none';
+            // ← הוסף:
+            c.style.flex = '';
+        });
 
-        // הפעל את הטאב הנבחר
         btnEl.classList.add('active');
         const content = document.getElementById(
             `taskViewTab${tabName.charAt(0).toUpperCase() + tabName.slice(1)}`
         );
-        if (content) content.style.display = 'block';
+        if (content) {
+            content.style.display = 'flex';      // ← flex במקום block
+            content.style.flexDirection = 'column';
+            content.style.flex = '1';
+            content.style.minHeight = '0';
+            content.style.overflow = 'hidden';
+        }
     }
 
     // ─────────────────────────────────────────────
@@ -5305,8 +6152,6 @@ class ActivityManager {
     async checkActivityAlarms() {
         try {
             const today = new Date().toISOString().split('T')[0];
-
-            // בדוק את כל הפעילויות הלא מאורכבות
             const activitiesToCheck = this.activities.filter(a => !a.archived);
 
             for (const activity of activitiesToCheck) {
@@ -5319,27 +6164,146 @@ class ActivityManager {
                 const now = new Date();
                 const currentTime = now.getHours() * 60 + now.getMinutes();
 
-                tasks.forEach(task => {
-                    if (!task.hasAlarm || !task.taskHour || !task.taskMinute) return;
+                for (const task of tasks) {
 
-                    const isCompleted = task.completionDates &&
-                        task.completionDates.includes(today);
-                    if (isCompleted) return;
+                    // קבע את התאריך הרלוונטי לבדיקה
+                    const relevantDate = task.taskDate
+                        ? task.taskDate.split('T')[0]
+                        : (activity.activityDate
+                            ? activity.activityDate.split('T')[0]
+                            : null);
+                    console.log(activity.activityDate)
 
-                    const taskTime = parseInt(task.taskHour) * 60 + parseInt(task.taskMinute);
-                    const diff = taskTime - currentTime;
+                    if (relevantDate) {
 
-                    if (diff >= -5 && diff <= 5) {
-                        const alarmKey = `${task.id}_${today}_${task.taskHour}:${task.taskMinute}`;
-                        if (!this.shownAlarms.has(alarmKey)) {
-                            // שמור את ה-activityId הנכון לתזכורת
-                            this.showActivityAlarmNotification(task, diff, activity.id);
-                            this.shownAlarms.add(alarmKey);
-                            setTimeout(() => this.shownAlarms.delete(alarmKey), 900000);
+                        const isCompleted =
+                            task.completionDates?.includes(today);
+
+                        const isSkipped =
+                            task.skipReasons?.[today];
+
+                        const taskTime =
+                            parseInt(task.taskHour || 0) * 60 +
+                            parseInt(task.taskMinute || 0);
+
+                        const timeReached = currentTime >= taskTime;
+
+                        const datePassed = relevantDate < today;
+                        const dateIsToday = relevantDate === today;
+
+                        // תאריך עבר => ממתין תמיד
+                        // תאריך היום => רק אם השעה הגיעה
+                        const shouldBecomePending =
+                            datePassed ||
+                            (dateIsToday && timeReached);
+
+                        if (
+                            shouldBecomePending &&
+                            !isCompleted &&
+                            !isSkipped &&
+                            task.status === 'חדש'
+                        ) {
+
+                            const alarmKey =
+                                `status_pending_${task.id}_${today}`;
+
+                            if (!this.shownAlarms.has(alarmKey)) {
+
+                                this.shownAlarms.add(alarmKey);
+
+                                try {
+
+                                    await fetch('/Activities/UpdateTask', {
+                                        method: 'PUT',
+                                        headers: {
+                                            'Content-Type': 'application/json'
+                                        },
+                                        body: JSON.stringify({
+                                            id: task.id,
+                                            activityId: activity.id,
+                                            status: 'ממתין',
+                                            title: task.title,
+                                            description: task.description || '',
+                                            priority: task.priority || 'medium',
+                                            taskDate: task.taskDate || '',
+                                            taskHour: task.taskHour || '',
+                                            taskMinute: task.taskMinute || '',
+                                            responsiblePerson: task.responsiblePerson || '',
+                                            secondaryResponsible: task.secondaryResponsible || '',
+                                            notes: task.notes || '',
+                                            hasAlarm: task.hasAlarm || false,
+                                            alertsToCheck: task.alertsToCheck || ''
+                                        })
+                                    });
+
+                                } catch (updateErr) {
+
+                                    console.error(
+                                        `Error updating status for task ${task.id}:`,
+                                        updateErr
+                                    );
+
+                                    this.shownAlarms.delete(alarmKey);
+                                    continue;
+                                }
+
+                                // רענן תצוגה רק אם זו הפעילות הנוכחית
+                                if (this.currentActivityId === activity.id) {
+                                    await this.loadActivityTasks(
+                                        this.currentActivityId,
+                                        this.currentDate
+                                    );
+                                }
+                            }
                         }
                     }
-                });
-            }
+
+                    // ─── בלוק 2: תזכורת פעמון (alarm) ────────────────────────────
+                    // ✅ תיקון: שימוש ב-continue במקום return
+                    if (!task.hasAlarm ||
+                        !task.taskHour ||
+                        !task.taskMinute) {
+                        continue; // ← תיקון: continue ולא return!
+                    }
+
+                    const isCompletedForAlarm = task.completionDates &&
+                        task.completionDates.includes(today);
+                    if (isCompletedForAlarm) continue; // ← תיקון
+
+                    // קבע תאריך רלוונטי גם לתזכורת
+                    const relevantDateForAlarm = task.taskDate
+                        ? task.taskDate
+                        : (activity.activityDate
+                            ? activity.activityDate.split('T')[0]
+                            : null);
+
+                    // הצג תזכורת רק אם התאריך הרלוונטי הוא היום
+                    if (relevantDateForAlarm !== today) continue;
+
+                    const taskTimeForAlarm = parseInt(task.taskHour) * 60 +
+                                            parseInt(task.taskMinute);
+                    const diff = taskTimeForAlarm - currentTime;
+
+                    if (diff >= -5 && diff <= 5) {
+                        const alarmKey =
+                            `${task.id}_${today}` +
+                            `_${task.taskHour}:${task.taskMinute}`;
+
+                        if (!this.shownAlarms.has(alarmKey)) {
+                            this.showActivityAlarmNotification(
+                                task, diff, activity.id
+                            );
+                            this.shownAlarms.add(alarmKey);
+                            setTimeout(
+                                () => this.shownAlarms.delete(alarmKey),
+                                900000
+                            );
+                        }
+                    }
+
+                } // סוף לולאת tasks
+            } // סוף לולאת activities
+
         } catch (error) {
             console.error('Error checking activity alarms:', error);
         }
@@ -5470,6 +6434,12 @@ class ActivityManager {
 
     async toggleTaskAlarm(taskId) {
         try {
+            const currentUserName = this.currentUser
+                ? (this.currentUser.displayName || 
+                this.currentUser.username || 
+                this.currentUser.name || 
+                'משתמש')
+                : 'משתמש';
             const taskResponse = await fetch(
                 `/Activities/GetTask?taskId=${taskId}&activityId=${this.currentActivityId}`
             );
@@ -5495,7 +6465,8 @@ class ActivityManager {
                     secondaryResponsible: task.secondaryResponsible || '',
                     notes: task.notes || '',
                     status: task.status || 'חדש',
-                    hasAlarm: newAlarm
+                    hasAlarm: newAlarm,
+                    executorName: currentUserName
                 })
             });
 
@@ -5572,6 +6543,69 @@ class ActivityManager {
         document.getElementById('activityTaskDate')?.addEventListener('click', () => {
             this.taskDatePicker.open();
         });
+    }
+
+    async _autoFillTeamFromResponsible(responsibleValue, secondaryValue) {
+        // אסוף את כל השמות מהשני שדות
+        const allNames = [];
+        
+        if (responsibleValue && responsibleValue.trim()) {
+            const parts = responsibleValue.split('/').map(n => n.trim()).filter(Boolean);
+            allNames.push(...parts);
+        }
+        
+        if (secondaryValue && secondaryValue.trim()) {
+            const parts = secondaryValue.split('/').map(n => n.trim()).filter(Boolean);
+            allNames.push(...parts);
+        }
+        
+        if (allNames.length === 0) return;
+        
+        const teams = [];
+        const seenTeams = new Set();
+        
+        for (const name of allNames) {
+            if (!name || name.length < 2) continue;
+            try {
+                const res = await fetch(
+                    `/PhoneDirectory/GetEmployeeOrgInfo?name=${encodeURIComponent(name)}`,
+                    { credentials: 'include' }
+                );
+                const data = await res.json();
+                if (data.success && data.employee && data.employee.team) {
+                    const team = data.employee.team.trim();
+                    if (team && !seenTeams.has(team)) {
+                        seenTeams.add(team);
+                        teams.push(team);
+                    }
+                }
+            } catch (err) {
+                console.warn(`_autoFillTeamFromResponsible: failed for "${name}"`, err);
+            }
+            // המתן קצת בין קריאות
+            await new Promise(r => setTimeout(r, 60));
+        }
+        
+        if (teams.length === 0) return;
+        
+        const teamField = document.getElementById('activityTaskTeam');
+        if (!teamField) return;
+        
+        const newTeamValue = teams.join(' / ');
+        teamField.value = newTeamValue;
+        
+        // אנימציה ויזואלית
+        teamField.style.borderColor = '#6366f1';
+        teamField.style.background  = 'rgba(99,102,241,0.06)';
+        setTimeout(() => {
+            teamField.style.borderColor = '';
+            teamField.style.background  = '';
+        }, 2500);
+        
+        NotificationManager.show(
+            `✅ צוות מולא אוטומטית: ${newTeamValue}`,
+            'success'
+        );
     }
 
     // הוסף פונקציה לעדכון כפתור ניקוי שעה

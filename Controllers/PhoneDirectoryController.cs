@@ -35,6 +35,29 @@ public class PhoneDirectoryController : Controller
         }
     }
 
+    [HttpGet]
+    [AllowAnonymous]
+    public IActionResult GetPeopleNames()
+    {
+        try
+        {
+            var people = ReadPhoneDirectoryFromCsv(csvPath);
+
+            var names = people
+                .Select(p => ((dynamic)p).fullName?.ToString())
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct()
+                .OrderBy(name => name)
+                .ToList();
+
+            return Json(names);
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(500, ex.Message);
+        }
+    }
+
     [HttpPost]
     public IActionResult AddContact([FromBody] ContactModel contact)
     {
@@ -106,16 +129,22 @@ public class PhoneDirectoryController : Controller
             // ─── הוסף איש קשר חדש ────────────────────────────────────
             var newContact = new
             {
-                id          = maxId,
-                fullName    = SanitizeCsvField(contact.FullName    ?? ""), 
-                role        = SanitizeCsvField(contact.Role        ?? ""), 
-                domain      = SanitizeCsvField(contact.Domain      ?? ""), 
-                department  = SanitizeCsvField(contact.Department  ?? ""), 
-                team        = SanitizeCsvField(contact.Team        ?? ""), 
+                id = maxId,
+
+                fullName = SanitizeCsvField(contact.FullName ?? ""),
+                role = SanitizeCsvField(contact.Role ?? ""),
+                domain = SanitizeCsvField(contact.Domain ?? ""),
+                department = SanitizeCsvField(contact.Department ?? ""),
+                team = SanitizeCsvField(contact.Team ?? ""),
+
                 phoneNumber = contact.PhoneNumber ?? "",
-                extension   = contact.Extension   ?? "",
-                email       = contact.Email       ?? "",
-                division    = SanitizeCsvField(contact.Division    ?? "")  
+                extension = contact.Extension ?? "",
+                email = contact.Email ?? "",
+
+                division = SanitizeCsvField(contact.Division ?? ""),
+
+                employeeId = contact.EmployeeId ?? "",
+                userName = contact.UserName ?? ""
             };
 
             contacts.Add(newContact);
@@ -215,7 +244,7 @@ public class PhoneDirectoryController : Controller
             for (int i = 1; i < lines.Length; i++)
             {
                 // ─── השתמש ב-CSV parser אמיתי במקום Split(',') ───
-                var cols = ParseCsvLine(lines[i]);
+                var cols = SplitCsvLine(lines[i]);
                 if (cols.Length < 5) continue;
 
                 var fullName   = cols[0]?.Trim() ?? "";
@@ -273,79 +302,133 @@ public class PhoneDirectoryController : Controller
         }
     }
 
-    // ══════════════════════════════════════════════════════════════
-    // CSV Parser אמיתי - מטפל ב:
-    // - שדות עטופים ב-"..."
-    // - גרשיים כפולות "" בתוך שדה
-    // - פסיקים בתוך שדות
-    // ══════════════════════════════════════════════════════════════
-    private static string[] ParseCsvLine(string line)
+    // ─── GET: קבל שם עברי לפי USERNAME (מה שלפני @ במייל) ───────
+    [HttpGet]
+    public IActionResult GetHebrewNameByUsername(string username)
     {
-        if (string.IsNullOrEmpty(line)) 
-            return Array.Empty<string>();
-
-        var fields  = new List<string>();
-        var current = new System.Text.StringBuilder();
-        bool inQuotes = false;
-        int  i        = 0;
-
-        while (i < line.Length)
+        try
         {
-            char c = line[i];
+            // ─── ולידציה ─────────────────────────────────────────────
+            if (string.IsNullOrWhiteSpace(username))
+                return Json(new
+                {
+                    success  = false,
+                    error    = "נדרש USERNAME",
+                    fullName = ""
+                });
 
-            if (inQuotes)
+            // ─── נרמל: הסר רווחים, המר לאותיות קטנות ────────────────
+            var normalizedUsername = username.Trim().ToLowerInvariant();
+
+            // ─── אם הועבר מייל שלם - קח רק את החלק לפני @ ───────────
+            if (normalizedUsername.Contains('@'))
+                normalizedUsername = normalizedUsername
+                    .Split('@')[0].Trim();
+
+            if (string.IsNullOrWhiteSpace(normalizedUsername))
+                return Json(new
+                {
+                    success  = false,
+                    error    = "USERNAME לא תקין",
+                    fullName = ""
+                });
+
+            // ─── בדוק קיום קובץ ──────────────────────────────────────
+            if (!System.IO.File.Exists(csvPath))
+                return Json(new
+                {
+                    success  = false,
+                    error    = "קובץ ספר טלפונים לא נמצא",
+                    fullName = ""
+                });
+
+            var lines = System.IO.File.ReadAllLines(csvPath, Encoding.UTF8);
+
+            if (lines.Length <= 1)
+                return Json(new
+                {
+                    success  = false,
+                    error    = "קובץ ספר טלפונים ריק",
+                    fullName = ""
+                });
+
+            // ─── חפש לפי USERNAME שמופיע לפני @ בשדה המייל ──────────
+            // מבנה CSV:
+            // cols[0]=שם מלא | cols[1]=תפקיד | cols[2]=תחום
+            // cols[3]=מחלקה  | cols[4]=צוות  | cols[5]=טלפון
+            // cols[6]=שלוחה  | cols[7]=מייל  | cols[8]=מזהה | cols[9]=אגף
+
+            string? foundFullName = null;
+            string? foundEmail    = null;
+
+            for (int i = 1; i < lines.Length; i++)
             {
-                if (c == '"')
+                var line = lines[i].Trim();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                var cols = SplitCsvLine(lines[i]);
+                if (cols.Length < 1) continue;
+
+                var fullName = cols[0]?.Trim() ?? "";
+                if (string.IsNullOrWhiteSpace(fullName)) continue;
+
+                // ─── מצא עמודת מייל (cols[7] לפי ברירת מחדל) ────────
+                var email = cols.Length > 7
+                    ? cols[7]?.Trim() ?? ""
+                    : "";
+
+                if (string.IsNullOrWhiteSpace(email)) continue;
+
+                // ─── חלץ USERNAME מהמייל (לפני @) ────────────────────
+                var atIndex = email.IndexOf('@');
+                if (atIndex <= 0) continue;
+
+                var emailUsername = email[..atIndex]
+                    .Trim()
+                    .ToLowerInvariant();
+
+                // ─── השווה USERNAME ───────────────────────────────────
+                if (string.Equals(
+                        emailUsername,
+                        normalizedUsername,
+                        StringComparison.OrdinalIgnoreCase))
                 {
-                    // ─── בדוק אם זה "" (גרשיים כפולות = גרשיים אחת) ───
-                    if (i + 1 < line.Length && line[i + 1] == '"')
-                    {
-                        // ─── הוסף גרשיים בודדות ───
-                        current.Append('"');
-                        i += 2; // ← דלג על שתי הגרשיים
-                        continue;
-                    }
-                    else
-                    {
-                        // ─── סוף שדה עטוף ───
-                        inQuotes = false;
-                        i++;
-                        continue;
-                    }
-                }
-                else
-                {
-                    current.Append(c);
+                    foundFullName = fullName;
+                    foundEmail    = email;
+                    break; // ← נמצאה התאמה מדויקת - עצור
                 }
             }
-            else
-            {
-                if (c == '"')
-                {
-                    // ─── התחלת שדה עטוף ───
-                    inQuotes = true;
-                }
-                else if (c == ',')
-                {
-                    // ─── סוף שדה ───
-                    fields.Add(current.ToString());
-                    current.Clear();
-                }
-                else
-                {
-                    current.Append(c);
-                }
-            }
 
-            i++;
+            // ─── נמצא ────────────────────────────────────────────────
+            if (foundFullName != null)
+                return Json(new
+                {
+                    success  = true,
+                    fullName = foundFullName,
+                    email    = foundEmail,
+                    username = normalizedUsername
+                });
+
+            // ─── לא נמצא ─────────────────────────────────────────────
+            return Json(new
+            {
+                success  = false,
+                error    = $"לא נמצא שם עברי עבור USERNAME: {username}",
+                fullName = "",
+                username = normalizedUsername
+            });
         }
-
-        // ─── הוסף שדה אחרון ───
-        fields.Add(current.ToString());
-
-        return fields.ToArray();
+        catch (Exception ex)
+        {
+            return Json(new
+            {
+                success  = false,
+                error    = ex.Message,
+                fullName = ""
+            });
+        }
     }
-
+    
     // ─── GET: קבל מנהל מחלקה לפי שם מחלקה ──────────────────────
     [HttpGet]
     public IActionResult GetDepartmentManager(string department)
@@ -483,18 +566,26 @@ public class PhoneDirectoryController : Controller
             contacts.Remove(existingContact);
 
             // Add updated contact
+            dynamic existingDyn = existingContact;
+
             var updatedContact = new
             {
-                id          = contact.Id,
-                fullName    = SanitizeCsvField(contact.FullName    ?? ""), 
-                role        = SanitizeCsvField(contact.Role        ?? ""), 
-                domain      = SanitizeCsvField(contact.Domain      ?? ""), 
-                department  = SanitizeCsvField(contact.Department  ?? ""), 
-                team        = SanitizeCsvField(contact.Team        ?? ""), 
+                id = contact.Id,
+
+                fullName = SanitizeCsvField(contact.FullName ?? ""),
+                role = SanitizeCsvField(contact.Role ?? ""),
+                domain = SanitizeCsvField(contact.Domain ?? ""),
+                department = SanitizeCsvField(contact.Department ?? ""),
+                team = SanitizeCsvField(contact.Team ?? ""),
+
                 phoneNumber = contact.PhoneNumber ?? "",
-                extension   = contact.Extension   ?? "",
-                email       = contact.Email       ?? "",
-                division    = SanitizeCsvField(contact.Division    ?? "")  
+                extension = contact.Extension ?? "",
+                email = contact.Email ?? "",
+
+                division = SanitizeCsvField(contact.Division ?? ""),
+
+                employeeId = existingDyn.employeeId?.ToString() ?? "",
+                userName = existingDyn.userName?.ToString() ?? ""
             };
 
             contacts.Add(updatedContact);
@@ -726,16 +817,26 @@ public class PhoneDirectoryController : Controller
 
                             var updatedContact = new
                             {
-                                id          = contact.Id.Value,
-                                fullName    = existingDyn.fullName?.ToString()   ?? "",
-                                role        = existingDyn.role?.ToString()       ?? "",
-                                domain      = existingDyn.domain?.ToString()     ?? "",
-                                department  = existingDyn.department?.ToString() ?? "",
-                                team        = existingDyn.team?.ToString()       ?? "",
-                                phoneNumber = contact.PhoneNumber                ?? "",
-                                extension   = contact.Extension                  ?? "",
-                                email       = existingDyn.email?.ToString()      ?? "",
-                                division    = existingDyn.division?.ToString()   ?? ""  
+                                id = contact.Id.Value,
+                                fullName   = existingDyn.fullName?.ToString() ?? "",
+                                role       = existingDyn.role?.ToString() ?? "",
+                                domain     = existingDyn.domain?.ToString() ?? "",
+                                department = existingDyn.department?.ToString() ?? "",
+                                team       = existingDyn.team?.ToString() ?? "",
+
+                                phoneNumber = contact.PhoneNumber ?? "",
+                                extension   = contact.Extension ?? "",
+                                email       = existingDyn.email?.ToString() ?? "",
+                                division    = existingDyn.division?.ToString() ?? "",
+
+                                // ← תיקון: עדיפות ל-contact אם קיים
+                                employeeId = !string.IsNullOrEmpty(contact.EmployeeId)
+                                    ? contact.EmployeeId
+                                    : existingDyn.employeeId?.ToString() ?? "",
+
+                                userName = !string.IsNullOrEmpty(contact.UserName)
+                                    ? contact.UserName
+                                    : existingDyn.userName?.ToString() ?? ""
                             };
 
                             existingContacts.Add(updatedContact);
@@ -774,16 +875,22 @@ public class PhoneDirectoryController : Controller
 
                     var newContact = new
                     {
-                        id          = maxId,
-                        fullName    = contact.FullName    ?? "",
-                        role        = contact.Role        ?? "",
-                        domain      = contact.Domain      ?? "",
-                        department  = contact.Department  ?? "",
-                        team        = contact.Team        ?? "",
+                        id = maxId,
+
+                        fullName = contact.FullName ?? "",
+                        role = contact.Role ?? "",
+                        domain = contact.Domain ?? "",
+                        department = contact.Department ?? "",
+                        team = contact.Team ?? "",
+
                         phoneNumber = contact.PhoneNumber ?? "",
-                        extension   = contact.Extension   ?? "",
-                        email       = contact.Email       ?? "",
-                        division    = contact.Division    ?? ""
+                        extension = contact.Extension ?? "",
+                        email = contact.Email ?? "",
+
+                        division = contact.Division ?? "",
+
+                        employeeId = contact.EmployeeId ?? "",
+                        userName = contact.UserName ?? ""
                     };
 
                     existingContacts.Add(newContact);
@@ -1255,7 +1362,12 @@ public class PhoneDirectoryController : Controller
 
             // ─── יש שינויים ──────────────────────────────────────
             int? existingIdInt = null;
+            string existingEmployeeIdStr = "";
+            string existingUserNameStr = "";
+
             try { existingIdInt = (int)existing.id; } catch { }
+            try { existingEmployeeIdStr = existing.employeeId?.ToString() ?? ""; } catch { }
+            try { existingUserNameStr = existing.userName?.ToString() ?? ""; } catch { }
 
             changedUsers.Add(new ChangedUserInfo
             {
@@ -1273,7 +1385,9 @@ public class PhoneDirectoryController : Controller
                 SuggestedPhone     = finalPhone,
                 SuggestedExtension = finalExt,
                 SuggestedEmail     = existingEm,
-                ExistingId         = existingIdInt
+                ExistingId         = existingIdInt,
+                ExistingEmployeeId = existingEmployeeIdStr,
+                ExistingUserName   = existingUserNameStr
             });
         }
 
@@ -1317,6 +1431,7 @@ public class PhoneDirectoryController : Controller
             int colExtension  = -1;
             int colEmail      = -1;
             int colEmployeeId = -1;
+            int colUserName = -1;
 
             for (int c = 0; c < headerCols.Length; c++)
             {
@@ -1324,18 +1439,48 @@ public class PhoneDirectoryController : Controller
                             .ToLowerInvariant()
                             .Replace("\"", "");
 
-                if      (h == "שם מלא")                            colFullName   = c;
-                else if (h == "תפקיד")                             colRole       = c;
-                else if (h == "אגף"   || h.Contains("division"))  colDivision   = c;
-                else if (h == "תחום"  || h.Contains("domain"))    colDomain     = c;
-                else if (h == "מחלקה" || h.Contains("dept"))      colDepartment = c;
-                else if (h == "צוות"  || h.Contains("team"))      colTeam       = c;
-                else if (h == "טלפון" || h.Contains("phone"))     colPhone      = c;
-                else if (h == "שלוחה" || h.Contains("ext"))       colExtension  = c;
-                else if (h == "מייל"  || h.Contains("mail")
-                                    || h.Contains("email"))     colEmail      = c;
-                else if (h == "מזהה עובד" || h == "מזהה"
-                                        || h.Contains("id"))    colEmployeeId = c;
+                // ← username חייב להיות לפני name
+                if      (h == "username" || h == "user name" || h == "יוזר")
+                    colUserName = c;
+
+                else if (h == "שם מלא")
+                    colFullName = c;
+
+                // ← Contains("name") רק אם לא "username"
+                else if ((h.Contains("שם") && !h.Contains("משתמש"))
+                        || (h.Contains("name") && !h.Contains("user")))
+                    colFullName = c;
+
+                else if (h == "תפקיד")
+                    colRole = c;
+
+                else if (h.Contains("אגף") || h.Contains("division"))
+                    colDivision = c;
+
+                else if (h.Contains("תחום") || h.Contains("domain"))
+                    colDomain = c;
+
+                else if (h.Contains("מחלקה") || h.Contains("dept"))
+                    colDepartment = c;
+
+                else if (h.Contains("צוות") || h.Contains("team"))
+                    colTeam = c;
+
+                else if (h.Contains("טלפון") || h.Contains("phone"))
+                    colPhone = c;
+
+                else if (h.Contains("שלוחה") || h.Contains("ext"))
+                    colExtension = c;
+
+                else if (h.Contains("מייל") || h.Contains("mail")
+                                            || h.Contains("email"))
+                    colEmail = c;
+
+                // ← id רק אם לא username
+                else if ((h == "מזהה עובד" || h == "מזהה"
+                        || h.Contains("id"))
+                        && !h.Contains("user"))
+                    colEmployeeId = c;
             }
 
             // ─── ברירת מחדל אם כותרות לא זוהו ────────────────────────
@@ -1389,7 +1534,8 @@ public class PhoneDirectoryController : Controller
                     phoneNumber = phoneNumber,
                     extension   = extension,
                     email       = email,
-                    employeeId  = employeeId
+                    employeeId  = employeeId,
+                    userName    = GetCol(columns, colUserName)
                 });
             }
 
@@ -1400,6 +1546,90 @@ public class PhoneDirectoryController : Controller
         catch (Exception)
         {
             return new List<object>();
+        }
+    }
+
+    // ─── GET: חפש אנשים בספר טלפונים לפי שם (לצורך הוספת יוזר) ──────
+    [HttpGet]
+    public IActionResult SearchPhoneDirectoryByName(string query)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(query) || query.Trim().Length < 2)
+                return Json(new { success = false, results = new List<object>() });
+
+            if (!System.IO.File.Exists(csvPath))
+                return Json(new { success = false, error = "קובץ ספר טלפונים לא נמצא" });
+
+            var lines = System.IO.File.ReadAllLines(csvPath, Encoding.UTF8);
+            if (lines.Length < 2)
+                return Json(new { success = false, results = new List<object>() });
+
+            var normalizedQuery = query.Trim().ToLowerInvariant();
+            var results = new List<object>();
+
+            // ─── זהה עמודות מכותרת ───────────────────────────────────
+            var headerCols = SplitCsvLine(lines[0]);
+            int colFullName = -1, colEmail = -1, colUserName = -1;
+
+            for (int c = 0; c < headerCols.Length; c++)
+            {
+                var h = headerCols[c].Trim().ToLowerInvariant().Replace("\"", "");
+
+                if (h == "username" || h == "user name" || h == "יוזר")
+                    colUserName = c;
+                else if (h == "שם מלא")
+                    colFullName = c;
+                else if (h.Contains("מייל") || h.Contains("mail") || h.Contains("email"))
+                    colEmail = c;
+            }
+
+            // ברירת מחדל
+            if (colFullName < 0) colFullName = 0;
+            if (colEmail    < 0) colEmail    = 7;
+
+            string GetCol(string[] cols, int idx) =>
+                idx >= 0 && idx < cols.Length ? cols[idx].Trim().Trim('"') : "";
+
+            for (int i = 1; i < lines.Length; i++)
+            {
+                var line = lines[i].Trim();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                var cols     = SplitCsvLine(line);
+                var fullName = GetCol(cols, colFullName);
+                var email    = GetCol(cols, colEmail);
+                var userName = GetCol(cols, colUserName);
+
+                if (string.IsNullOrWhiteSpace(fullName)) continue;
+
+                // ─── חיפוש לפי שם ────────────────────────────────────
+                if (!fullName.ToLowerInvariant().Contains(normalizedQuery))
+                    continue;
+
+                // ─── אם אין username - נסה לחלץ מהמייל ──────────────
+                if (string.IsNullOrWhiteSpace(userName) && !string.IsNullOrWhiteSpace(email))
+                {
+                    var atIdx = email.IndexOf('@');
+                    if (atIdx > 0)
+                        userName = email[..atIdx];
+                }
+
+                results.Add(new
+                {
+                    fullName = fullName,
+                    email    = email,
+                    userName = userName
+                });
+
+                if (results.Count >= 20) break; // הגבל תוצאות
+            }
+
+            return Json(new { success = true, results });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
         }
     }
 
@@ -1467,7 +1697,7 @@ public class PhoneDirectoryController : Controller
             }
 
             var lines = new List<string>();
-            lines.Add("שם מלא,תפקיד,תחום,מחלקה,צוות,טלפון,שלוחה,מייל,מזהה עובד,אגף");
+            lines.Add("שם מלא,תפקיד,תחום,מחלקה,צוות,טלפון,שלוחה,מייל,מזהה עובד,אגף,יוזר");
 
             var sortedContacts = contacts.OrderBy(c => ((dynamic)c).fullName).ToList();
 
@@ -1486,8 +1716,9 @@ public class PhoneDirectoryController : Controller
                 var email      = c.email?.ToString()       ?? "";
                 var employeeId = c.employeeId?.ToString()  ?? ""; 
                 var division   = SanitizeCsvField(c.division?.ToString()   ?? "");    
+                var userName   = c.userName?.ToString() ?? "";
 
-                lines.Add($"{fullName},{role},{domain},{department},{team},{phone},{extension},{email},{employeeId},{division}");
+                lines.Add($"{fullName},{role},{domain},{department},{team},{phone},{extension},{email},{employeeId},{division},{userName}");
             }
 
             System.IO.File.WriteAllLines(filePath, lines, Encoding.UTF8);
@@ -1523,16 +1754,20 @@ public class PhoneDirectoryController : Controller
 
     public class ContactModel
     {
-        public int?   Id          { get; set; }
-        public string FullName    { get; set; } = "";
-        public string Role        { get; set; } = "";
-        public string Domain      { get; set; } = "";
-        public string Department  { get; set; } = "";
-        public string Team        { get; set; } = "";
+        public int? Id { get; set; }
+
+        public string EmployeeId { get; set; } = "";
+
+        public string FullName { get; set; } = "";
+        public string Role { get; set; } = "";
+        public string Domain { get; set; } = "";
+        public string Department { get; set; } = "";
+        public string Team { get; set; } = "";
         public string PhoneNumber { get; set; } = "";
-        public string Extension   { get; set; } = "";
-        public string Email       { get; set; } = "";
-        public string Division    { get; set; } = "";
+        public string Extension { get; set; } = "";
+        public string Email { get; set; } = "";
+        public string Division { get; set; } = "";
+        public string UserName { get; set; } = "";
     }
 
     public class DeleteContactModel
@@ -1579,6 +1814,8 @@ public class PhoneDirectoryController : Controller
         public string       SuggestedExtension  { get; set; } = "";  // אחרי מיזוג
         public string       SuggestedEmail      { get; set; } = "";
         public int?         ExistingId          { get; set; }
+        public string ExistingEmployeeId  { get; set; } = "";
+        public string ExistingUserName    { get; set; } = "";
     }
 
     public class DuplicateUserInfo

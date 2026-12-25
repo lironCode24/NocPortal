@@ -2373,6 +2373,11 @@ class ProceduresManager {
                 }
             );
 
+            displayContent = displayContent.replace(
+                /<a\s+([^>]*href=["'][^"']+["'][^>]*)>/gi,
+                '<a $1 target="_blank" rel="noopener noreferrer">'
+            );
+
             const hasImages = /<img/i.test(proc.content || '');
             const isLongContent = (proc.content || '').length > 500;
 

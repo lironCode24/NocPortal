@@ -72,6 +72,17 @@ class SuiteResultsDashboard {
 
         this.compactView = userSettings.getItem('sdCompactView') === '1';
 
+        // *** שחזר מצב סינון שמור ***
+        const savedSearch = userSettings.getItem('sdSearchTerm');
+        if (savedSearch) {
+            this.searchTerm = savedSearch;
+        }
+
+        const savedFilter = userSettings.getItem('sdStatusFilter');
+        if (savedFilter && ['all', 'passed', 'failed'].includes(savedFilter)) {
+            this.statusFilter = savedFilter;
+        }
+
         // *** טען מצב collapse שמור — Grid View ***
         try {
             const saved = JSON.parse(
@@ -90,6 +101,8 @@ class SuiteResultsDashboard {
         this.bindEvents();
         // *** applyPermissions מטפל בשני סוגי הרשאות ***
         this.applyPermissions();
+        // *** שחזר מצב UI של סינון ***
+        this._restoreFilterUI();
 
         this._loadDowntimeSystems().then(() => this.loadData());
 
@@ -97,6 +110,28 @@ class SuiteResultsDashboard {
             () => this.loadData(), this.REFRESH_MS);
 
         this._checkRunAllCooldownOnLoad();
+    }
+
+    _restoreFilterUI() {
+        // *** שחזר שדה חיפוש ***
+        const searchInput = document.getElementById('sdSearchInput');
+        if (searchInput && this.searchTerm) {
+            searchInput.value = this.searchTerm;
+            const clearBtn = document.getElementById('sdClearSearch');
+            if (clearBtn)
+                clearBtn.style.display = this.searchTerm ? 'flex' : 'none';
+        }
+
+        // *** שחזר כפתורי סינון ***
+        document.querySelectorAll('.sd-filter-btn').forEach(btn => {
+            btn.classList.toggle(
+                'active',
+                btn.getAttribute('data-f') === this.statusFilter
+            );
+        });
+
+        // *** עדכן באנר חיפוש ***
+        this._updateSearchIndicator();
     }
 
     async _loadPermissionsFromServer() {
@@ -2731,7 +2766,7 @@ class SuiteResultsDashboard {
                     ? this.contactsCache[test.testId]
                     : (test.contacts || []);
             const mailTo = contacts.map(c => c.email).join(';');
-            const cc = 'noc@menora.co.il';
+            const cc = 'noc@menoramivt.co.il';
             const mailSubject = encodeURIComponent(
                 `[Test Failed] ${test.containerName || test.testName || ''}`
             );
@@ -3743,7 +3778,7 @@ class SuiteResultsDashboard {
             : (test.contacts || []);
 
         const mailTo = contacts.map(c => c.email).join(';');
-        const cc = 'noc@menora.co.il';
+        const cc = 'noc@menoramivt.co.il';
         const isPassed = statusLow === 'passed';
 
         const mailSubject = encodeURIComponent(
@@ -3887,7 +3922,7 @@ class SuiteResultsDashboard {
             });
         });
 
-        const cc = 'noc@menora.co.il';
+        const cc = 'noc@menoramivt.co.il';
         const mailTo = allRecipients.map(r => r.email).join(';');
 
         const failedTestLines = failedTests
@@ -4164,6 +4199,9 @@ class SuiteResultsDashboard {
 
     setStatusFilter(filter) {
         this.statusFilter = filter;
+        // *** שמור סינון ב-localStorage ***
+        userSettings.setItem('sdStatusFilter', filter);
+
         document.querySelectorAll('.sd-filter-btn').forEach(btn => {
             btn.classList.toggle('active',
                 btn.getAttribute('data-f') === filter);
@@ -4202,6 +4240,9 @@ class SuiteResultsDashboard {
             // חיפוש ראשי
             if (e.target.id === 'sdSearchInput') {
                 this.searchTerm = e.target.value;
+                // *** שמור טקסט חיפוש ב-localStorage ***
+                userSettings.setItem('sdSearchTerm', this.searchTerm);
+
                 const clearBtn = document.getElementById('sdClearSearch');
                 if (clearBtn)
                     clearBtn.style.display = e.target.value ? 'flex' : 'none';
@@ -4245,6 +4286,9 @@ class SuiteResultsDashboard {
             // ניקוי חיפוש
             if (e.target.closest('#sdClearSearch')) {
                 this.searchTerm = '';
+                // *** נקה שמירה ב-localStorage ***
+                userSettings.removeItem('sdSearchTerm');
+
                 const inp = document.getElementById('sdSearchInput');
                 if (inp) inp.value = '';
                 const clearBtn = document.getElementById('sdClearSearch');
@@ -4259,6 +4303,10 @@ class SuiteResultsDashboard {
             if (e.target.closest('#sdSearchBannerClear')) {
                 this.searchTerm = '';
                 this.statusFilter = 'all';
+                // *** נקה שמירות ב-localStorage ***
+                userSettings.removeItem('sdSearchTerm');
+                userSettings.setItem('sdStatusFilter', 'all');
+
                 const inp = document.getElementById('sdSearchInput');
                 if (inp) inp.value = '';
                 const clearBtn = document.getElementById('sdClearSearch');
@@ -6237,7 +6285,7 @@ class SuiteResultsDashboard {
                 : '');
 
         // ===== מייל =====
-        const cc = 'noc@menora.co.il';
+        const cc = 'noc@menoramivt.co.il';
 
         // *** אסוף את כל הנמענים מאנשי הקשר של הטסטים הכושלים ***
         // contactsCache מכיל { [testId]: [{ name, email }] }
@@ -6586,7 +6634,7 @@ class SuiteResultsDashboard {
     }
 
     buildTestActionHtml(test) {
-        const cc = 'noc@menora.co.il'; // כתובת ה-NOC
+        const cc = 'noc@menoramivt.co.il'; // כתובת ה-NOC
         const name = this.escHtml(test.containerName || test.testName || '-');
         const statusLow = (test.status || 'unknown').toLowerCase();
         const statusIcon = statusLow === 'passed'

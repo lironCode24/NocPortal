@@ -33,7 +33,7 @@ namespace NocPortal.Models
         public string DisplayName { get; set; } = string.Empty;
 
         [JsonPropertyName("email")]
-        public string Email { get; set; } = string.Empty;
+        public string? Email { get; set; }
 
         [JsonPropertyName("mustChangePassword")]
         public bool MustChangePassword { get; set; } = false;
