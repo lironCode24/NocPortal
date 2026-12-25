@@ -20,12 +20,20 @@ namespace NocPortal.Services
             var username = config["Smtp:Username"]
                 ?? config["Email:FromAddress"]
                 ?? "totalinocportal@gmail.com";
-            var password = config["Smtp:Password"]
-                ?? Environment.GetEnvironmentVariable("NOC_PORTAL_SMTP_PASSWORD")
-                ?? string.Empty;
+            var environmentPassword =
+                Environment.GetEnvironmentVariable("NOC_PORTAL_SMTP_PASSWORD");
+            var password = !string.IsNullOrWhiteSpace(environmentPassword)
+                ? environmentPassword
+                : config["Smtp:Password"] ?? string.Empty;
             if (password.StartsWith("ENC:", StringComparison.OrdinalIgnoreCase))
             {
-                password = EncryptionHelper.Decrypt(password.Substring(4));
+                var encryptedPassword = password.Substring(4);
+                password = EncryptionHelper.Decrypt(encryptedPassword);
+                if (password == encryptedPassword)
+                {
+                    throw new InvalidOperationException(
+                        "SMTP password could not be decrypted. Configure NOC_PORTAL_SMTP_PASSWORD in the hosting environment.");
+                }
             }
             password = password.Replace(" ", "");
 
