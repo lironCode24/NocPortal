@@ -15,6 +15,12 @@ class DataCenterDashboard {
         await this.ensureDataCenterManagerLoaded();
         await this.ensureRoomLayoutManagerLoaded();
 
+        if (window.dataCenterManager && !window.dataCenterManager.isInitialized) {
+            await window.dataCenterManager.initialize();
+        }
+        window.dataCenterManager?.createDataCenterModal?.();
+        window.dataCenterManager?.createRackDetailsModal?.();
+
         // *** רק אם לא אותחל עדיין ***
         if (window.dataCenterManager?.initRoomLayouts &&
             !window.dataCenterManager._roomLayoutsInitialized) {
@@ -203,23 +209,27 @@ class DataCenterDashboard {
     }
 
     async ensureDataCenterManagerLoaded() {
+        const ensureReady = async (manager) => {
+            if (!manager) return;
+            window.dataCenterManager = manager;
+            if (!manager.isInitialized) {
+                await manager.initialize();
+            }
+            manager.createDataCenterModal();
+            manager.createRackDetailsModal();
+            if (!manager.dataLoadingStatus?.PT ||
+                !manager.dataLoadingStatus?.RG) {
+                await manager.preloadDataCentersData();
+            }
+        };
+
         if (typeof dataCenterManager !== 'undefined') {
-            window.dataCenterManager = dataCenterManager;
-            if (!window.dataCenterManager.isInitialized) {
-                await window.dataCenterManager.initialize();
-            }
-            if (!window.dataCenterManager.dataLoadingStatus.PT ||
-                !window.dataCenterManager.dataLoadingStatus.RG) {
-                await window.dataCenterManager.preloadDataCentersData();
-            }
+            await ensureReady(dataCenterManager);
             return;
         }
 
         if (typeof DataCenterManager !== 'undefined' && window.dataCenterManager) {
-            if (!window.dataCenterManager.dataLoadingStatus.PT ||
-                !window.dataCenterManager.dataLoadingStatus.RG) {
-                await window.dataCenterManager.preloadDataCentersData();
-            }
+            await ensureReady(window.dataCenterManager);
             return;
         }
 
@@ -227,9 +237,12 @@ class DataCenterDashboard {
             const script = document.createElement('script');
             script.src = '/js/DataCenterManager.js';
             script.onload = async () => {
-                window.dataCenterManager = dataCenterManager;
-                await window.dataCenterManager.preloadDataCentersData();
-                resolve();
+                try {
+                    await ensureReady(window.dataCenterManager || dataCenterManager);
+                    resolve();
+                } catch (err) {
+                    reject(err);
+                }
             };
             script.onerror = () =>
                 reject(new Error('Failed to load DataCenterManager'));
@@ -248,8 +261,10 @@ class DataCenterDashboard {
 
             window.dataCenterManager.createDataCenterModal();
             window.dataCenterManager.createRackDetailsModal();
+            if (!window.dataCenterManager.isInitialized) {
+                await window.dataCenterManager.initialize();
+            }
 
-            // שימוש ב-layout: prefix בדיוק כמו ב-DataCenterManager
             await window.dataCenterManager.showDataCenter(`layout:${roomId}`);
 
         } catch (error) {

@@ -110,7 +110,14 @@ namespace NocPortal.Services
 
             foreach (var row in orderedRows.Take(rowCount))
             {
-                var extra = row.Racks.Count - racksPerRow;
+                int targetCount = racksPerRow;
+                if (rowRacksOverride != null &&
+                    rowRacksOverride.TryGetValue(row.Id, out int overrideCount) &&
+                    overrideCount > 0 && overrideCount <= MaxRacksPerRow)
+                {
+                    targetCount = overrideCount;
+                }
+                var extra = row.Racks.Count - targetCount;
                 if (extra > 0)
                 {
                     warnings.Add(

@@ -112,6 +112,8 @@
 .custom-floor-plan {
     direction: ltr;
     justify-content: center;
+    overflow: auto;
+    max-width: 100%;
 }
 
 .custom-floor-plan .floor-plan {
@@ -132,10 +134,18 @@
     z-index: 1;
     display: flex;
     gap: 16px;
+    align-items: stretch;
+    width: max-content;
+    max-width: 100%;
 }
 
 .custom-building.orientation-portrait .custom-lanes {
     flex-direction: column;
+    width: 100%;
+}
+
+.custom-building.orientation-portrait .custom-lane {
+    width: 100%;
 }
 
 .custom-building.orientation-landscape .custom-lanes {
@@ -151,6 +161,8 @@
     border: 1px solid #d4d4aa;
     border-radius: 4px;
     padding: 8px;
+    min-width: max-content;
+    box-sizing: border-box;
 }
 
 .custom-building.orientation-landscape .custom-lane {
@@ -168,6 +180,10 @@
 .custom-lane-racks {
     display: flex;
     gap: 4px;
+    flex-wrap: nowrap;
+    align-items: flex-end;
+    overflow-x: auto;
+    max-width: 100%;
 }
 
 .custom-building.orientation-portrait .custom-lane-racks {

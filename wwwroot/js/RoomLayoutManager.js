@@ -116,7 +116,11 @@
             const data = await response.json();
             if (!data.success) return;
             this.layoutRooms = data.rooms || [];
-            this.indexRackSizes();
+            if (typeof this.syncLayoutCaches === 'function') {
+                this.syncLayoutCaches(this.layoutRooms);
+            } else {
+                this.indexRackSizes();
+            }
             this.renderCustomRoomButtons();
 
             // ✅ עדכן נראות כפתור הוספה אחרי טעינת נתונים
@@ -240,9 +244,11 @@
 
         // ── event listeners - פתיחת חדר (כולם) ──
         host.querySelectorAll('.custom-room-open').forEach(button => {
-            button.addEventListener('click', (e) => {
+            button.addEventListener('click', async (e) => {
                 if (e.target.closest('.room-card-actions')) return;
-                this.showDataCenter(
+                this.createDataCenterModal();
+                this.createRackDetailsModal();
+                await this.showDataCenter(
                     'layout:' + button.getAttribute('data-room-id'));
             });
         });
@@ -311,7 +317,10 @@
                             { positionIndex: pos })
                     });
                 }
-                rows.push({ id: `draft-row-${index}`, index, racks });
+                rows.push({
+                    id: `draft-row-${index}`, index,
+                    racksPerRow: values.racksPerRow, racks
+                });
             }
             return {
                 siteName: values.siteName, orientation: values.orientation,
@@ -323,6 +332,7 @@
         let rows = (saved.rows || [])
             .map(row => ({
                 id: row.id, index: row.index,
+                racksPerRow: row.racksPerRow || (row.racks || []).length,
                 racks: (row.racks || [])
                     .map(rack => ({
                         id: rack.id,
@@ -339,7 +349,7 @@
             const targetCount =
                 (this._pendingRowRacks && this._pendingRowRacks[row.id] !== undefined)
                     ? this._pendingRowRacks[row.id]
-                    : values.racksPerRow;
+                    : (row.racksPerRow || (row.racks || []).length || values.racksPerRow);
 
             if (row.racks.length > targetCount)
                 row.racks = row.racks.slice(0, targetCount);
@@ -372,7 +382,9 @@
             }
             rows.push({
                 id: `draft-row-${nextIndex}`,
-                index: nextIndex, racks
+                index: nextIndex,
+                racksPerRow: values.racksPerRow,
+                racks
             });
             nextIndex++;
         }
@@ -512,7 +524,61 @@
         });
     };
 
-    DataCenterManager.prototype._changeRowRackCount = function (
+    DataCenterManager.prototype._confirmDialog = function (title, bodyHtml) {
+        return new Promise(resolve => {
+            document.getElementById('roomConfirmModal')?.remove();
+            const modal = document.createElement('div');
+            modal.id = 'roomConfirmModal';
+            modal.className = 'modal-overlay';
+            modal.style.cssText = 'display:flex;z-index:100001;';
+            modal.innerHTML = `
+                <div class="modal-content" style="max-width:480px;width:94%;direction:rtl;">
+                    <div class="modal-header">
+                        <h3>${escapeHtml(title)}</h3>
+                    </div>
+                    <div class="modal-body" style="padding:16px;line-height:1.5;">
+                        ${bodyHtml}
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn-cancel" id="roomConfirmCancel">ביטול</button>
+                        <button type="button" class="btn-primary" id="roomConfirmOk"
+                                style="background:#b42318;border-color:#b42318;">אישור מחיקה</button>
+                    </div>
+                </div>`;
+            document.body.appendChild(modal);
+            const finish = (ok) => {
+                modal.remove();
+                resolve(ok);
+            };
+            modal.querySelector('#roomConfirmCancel').onclick = () => finish(false);
+            modal.querySelector('#roomConfirmOk').onclick = () => finish(true);
+        });
+    };
+
+    DataCenterManager.prototype._countRackEquipment = async function (rackId) {
+        const roomId = document.getElementById('roomFormRoomId')?.value;
+        if (!roomId || !rackId || String(rackId).startsWith('draft-')) return 0;
+        const dcKey = 'layout:' + roomId;
+        let items = this.racksData?.[dcKey]?.[rackId];
+        if (!Array.isArray(items) || items.length === 0) {
+            try {
+                const response = await fetch(
+                    `/DataCenter/GetRackDetails?rackId=${encodeURIComponent(rackId)}` +
+                    `&dataCenterType=${encodeURIComponent(dcKey)}`);
+                if (response.ok) {
+                    const data = await response.json();
+                    items = data.rackData || [];
+                    if (!this.racksData[dcKey]) this.racksData[dcKey] = {};
+                    this.racksData[dcKey][rackId] = items;
+                }
+            } catch (e) {
+                items = items || [];
+            }
+        }
+        return Array.isArray(items) ? items.length : 0;
+    };
+
+    DataCenterManager.prototype._changeRowRackCount = async function (
         rowId, delta, projectedRoom) {
 
         if (!this.isUserAdmin()) return; // ✅ הגנה
@@ -526,7 +592,22 @@
         if (newCount < 1 || newCount > 30) return;
 
         if (delta < 0) {
+            const removed = row.racks[row.racks.length - 1];
+            const rackName = this.rackDisplayName(row, removed);
+            const equipmentCount = await this._countRackEquipment(removed?.id);
+            const impact = equipmentCount > 0
+                ? `<p>בארון <strong>${escapeHtml(rackName)}</strong> מותקנים <strong>${equipmentCount}</strong> פריטי ציוד. מחיקת הארון תסיר אותו מהחדר.</p>`
+                : `<p>הארון <strong>${escapeHtml(rackName)}</strong> ריק. הוא יוסר מהשורה לאחר השמירה.</p>`;
+            const accepted = await this._confirmDialog(
+                'מחיקת ארון מהשורה',
+                `${impact}<p>מזהה ארון: ${escapeHtml(removed?.id || '')}</p>`);
+            if (!accepted) return;
             row.racks = row.racks.slice(0, newCount);
+            this._notify(
+                equipmentCount > 0
+                    ? `הארון ${rackName} סומן להסרה (${equipmentCount} פריטי ציוד). יש לשמור את החדר.`
+                    : `הארון ${rackName} סומן להסרה. יש לשמור את החדר.`,
+                'warning');
         } else {
             let next = row.racks.length
                 ? Math.max(...row.racks.map(r => r.positionIndex)) + 1 : 1;
@@ -942,6 +1023,14 @@
 
         const pendingImage    = this._pendingRoomImage;
         const pendingRowRacks = { ...(this._pendingRowRacks || {}) };
+        const projected = this._currentProjectedRoom;
+        if (projected?.rows) {
+            projected.rows.forEach(row => {
+                if (row?.id && !String(row.id).startsWith('draft-row-')) {
+                    pendingRowRacks[row.id] = (row.racks || []).length;
+                }
+            });
+        }
 
         const payload = {
             siteName:           values.siteName.trim(),
@@ -975,19 +1064,22 @@
 
             if (data.requiresConfirmation) {
                 this.hideGlobalLoader();
-                const accepted = window.confirm(
-                    data.warning ||
-                    'השינוי ימחק נתוני ארונות. להמשיך?');
+                const accepted = await this._confirmDialog(
+                    'אישור שינוי הרסני',
+                    `<p>${escapeHtml(data.warning || 'השינוי ימחק נתוני ארונות.')}</p>`);
                 if (accepted) return this.saveRoomForm(true);
+                this._notify('השמירה בוטלה. הארונות לא נמחקו.', 'info');
                 return;
             }
 
             if (!data.success) {
                 this.hideGlobalLoader();
+                const failMsg = data.error || 'השמירה נכשלה';
                 if (errorsEl) {
-                    errorsEl.textContent   = data.error || 'השמירה נכשלה';
+                    errorsEl.textContent   = failMsg;
                     errorsEl.style.display = 'block';
                 }
+                this._notify(failMsg, 'error');
                 return;
             }
 
@@ -1029,10 +1121,17 @@
             }
 
             await this.refreshRoomLayouts();
+            if (typeof this.fetchLayoutRooms === 'function') {
+                await this.fetchLayoutRooms();
+            }
             this.hideGlobalLoader();
             this.closeRoomForm();
+            this._notify(
+                isEdit ? 'תצוגת החדר נשמרה בהצלחה' : 'האתר נוצר בהצלחה',
+                'success');
 
             if (savedRoomId) {
+                this.createRackDetailsModal();
                 this.showDataCenter('layout:' + savedRoomId);
             }
 
@@ -1052,6 +1151,7 @@
     DataCenterManager.prototype.showLayoutRoom = function (roomId) {
         const room = this.findLayoutRoom(roomId);
         this.createDataCenterModal();
+        this.createRackDetailsModal();
 
         if (!room) {
             const container = document.getElementById('dataCenterContainer');
@@ -1064,6 +1164,12 @@
 
         this.currentDataCenter = 'layout:' + room.id;
         this._layoutSiteName   = room.siteName;
+        if (typeof this.syncLayoutCaches === 'function' && this.layoutRooms) {
+            this.syncLayoutCaches(this.layoutRooms);
+        }
+        if (!this.dataLoadingStatus[this.currentDataCenter]) {
+            this.loadRacksData(this.currentDataCenter).catch(() => {});
+        }
 
         const sizes = (room.rows || [])
             .flatMap(row => (row.racks || []).map(rack => rack.uSize || 42));

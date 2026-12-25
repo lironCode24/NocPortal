@@ -152,6 +152,50 @@ public class RoomLayoutLogicTests
     }
 
     [Fact]
+    public void Update_PreservesMixedRacksPerRow_WhenOverridesProvided()
+    {
+        var doc = new RoomLayoutDocument();
+        var created = RoomLayoutLogic.Create(doc, "Site A", "portrait", 2, 52, 4);
+        var firstRow = created.Room!.Rows.Single(r => r.Index == 1);
+        var secondRow = created.Room.Rows.Single(r => r.Index == 2);
+
+        var shortened = RoomLayoutLogic.UpdateRowRacksPerRow(doc, secondRow.Id, 2);
+        Assert.True(shortened.Success);
+
+        var updated = RoomLayoutLogic.Update(
+            doc, created.Room.Id, "Site A", "portrait", 2, 52, 4,
+            confirmDestructive: false,
+            rowRacksOverride: new Dictionary<string, int>
+            {
+                [firstRow.Id] = 4,
+                [secondRow.Id] = 2
+            });
+
+        Assert.True(updated.Success);
+        Assert.Equal(4, updated.Room!.Rows.Single(r => r.Id == firstRow.Id).Racks.Count);
+        Assert.Equal(2, updated.Room.Rows.Single(r => r.Id == secondRow.Id).Racks.Count);
+        Assert.Equal(2, updated.Room.Rows.Single(r => r.Id == secondRow.Id).RacksPerRow);
+    }
+
+    [Fact]
+    public void Update_WarnsUsingPerRowOverride_NotGlobalDefault()
+    {
+        var doc = new RoomLayoutDocument();
+        var created = RoomLayoutLogic.Create(doc, "Site A", "portrait", 1, 52, 4);
+        var row = created.Room!.Rows[0];
+
+        var blocked = RoomLayoutLogic.Update(
+            doc, created.Room.Id, "Site A", "portrait", 1, 52, 4,
+            confirmDestructive: false,
+            rowRacksOverride: new Dictionary<string, int> { [row.Id] = 2 });
+
+        Assert.False(blocked.Success);
+        Assert.True(blocked.RequiresConfirmation);
+        Assert.Contains("2", blocked.Warning);
+        Assert.Equal(4, created.Room.Rows[0].Racks.Count);
+    }
+
+    [Fact]
     public void Service_RoundTripsHierarchy()
     {
         var path = Path.Combine(Path.GetTempPath(), "room-layouts-" + Guid.NewGuid().ToString("N") + ".json");

@@ -1799,16 +1799,14 @@ public class DataCenterController : Controller
                 return BadRequest(new { success = false, error = "Missing required parameters" });
             }
 
-            // Check if the U positions are available
-            bool isSpaceAvailable = IsUPositionAvailable(
-                request.RackId, 
-                request.DataCenterType, 
-                request.StartPosition, 
+            var placementError = GetUPlacementError(
+                request.RackId,
+                request.DataCenterType,
+                request.StartPosition,
                 request.SizeUnits);
-
-            if (!isSpaceAvailable)
+            if (placementError != null)
             {
-                return BadRequest(new { success = false, error = "The requested U positions are not available" });
+                return BadRequest(new { success = false, error = placementError.Value.Error, reason = placementError.Value.Reason });
             }
 
             // Load current rack data
@@ -1855,8 +1853,18 @@ public class DataCenterController : Controller
     {
         try
         {
-            bool isAvailable = IsUPositionAvailable(rackId, dataCenterType, startPosition, sizeUnits, null, originalStartPosition, originalEquipment);
-            return Ok(new { isAvailable });
+            var placementError = GetUPlacementError(
+                rackId, dataCenterType, startPosition, sizeUnits,
+                null, originalStartPosition, originalEquipment);
+            if (placementError != null)
+            {
+                return Ok(new {
+                    isAvailable = false,
+                    reason = placementError.Value.Reason,
+                    error = placementError.Value.Error
+                });
+            }
+            return Ok(new { isAvailable = true, reason = "available" });
         }
         catch (Exception ex)
         {
@@ -1954,15 +1962,14 @@ public class DataCenterController : Controller
             string siteDisplayName = GetSiteDisplayName(request.NewDataCenterType);
             string rackDisplayName = GetRackDisplayName(request.NewRackId, request.NewDataCenterType);
 
-            // בדיקת זמינות בארון היעד
-            bool isSpaceAvailable = IsUPositionAvailable(
+            var placementError = GetUPlacementError(
                 request.NewRackId,
                 request.NewDataCenterType,
                 request.NewStartPosition,
                 request.NewSizeUnits,
                 targetRackData);
 
-            if (!isSpaceAvailable)
+            if (placementError != null)
             {
                 // החזרת הציוד למקומו המקורי
                 sourceRackData.Insert(indexToRemove, new EquipmentItem
@@ -1972,10 +1979,10 @@ public class DataCenterController : Controller
                     Equipment     = request.OriginalEquipment,
                     Type          = DetermineEquipmentType(request.OriginalEquipment)
                 });
-                int topPos = request.NewStartPosition + request.NewSizeUnits - 1;
 
                 return BadRequest(new { success = false, 
-                    error = $"מיקום U{request.NewStartPosition}–U{topPos} בארון {rackDisplayName} תפוס" });
+                    error = placementError.Value.Error,
+                    reason = placementError.Value.Reason });
             }
 
             // הוספה לארון היעד
@@ -2097,19 +2104,18 @@ public class DataCenterController : Controller
                 targetRacksData[request.TargetRackId] = targetRackData;
             }
 
-            // בדיקת זמינות
-            bool isSpaceAvailable = IsUPositionAvailable(
+            var placementError = GetUPlacementError(
                 request.TargetRackId,
                 request.TargetDataCenterType,
                 request.TargetStartPosition,
                 request.TargetSizeUnits,
                 targetRackData);
 
-            if (!isSpaceAvailable)
+            if (placementError != null)
             {
-                int topPos = request.TargetStartPosition + request.TargetSizeUnits - 1;
                 return BadRequest(new { success = false, 
-                    error = $"מיקום U{request.TargetStartPosition}–U{topPos} בארון {rackDisplayName} תפוס" });
+                    error = placementError.Value.Error,
+                    reason = placementError.Value.Reason });
             }
 
             // יצירת העותק
@@ -3602,6 +3608,36 @@ public class DataCenterController : Controller
         }
     }
 
+    private (string Reason, string Error)? GetUPlacementError(
+        string rackId,
+        string dataCenterType,
+        int startPosition,
+        int sizeUnits,
+        List<object> currentRackData = null,
+        int originalStartPosition = 0,
+        string originalEquipment = null)
+    {
+        int capacity = _roomLayouts.GetUSize(rackId);
+        int endPosition = startPosition + sizeUnits - 1;
+        string rackName = GetRackDisplayName(rackId, dataCenterType);
+
+        if (startPosition < 1 || sizeUnits <= 0 || endPosition > capacity)
+        {
+            return ("overflow",
+                $"הציוד חורג מגודל הארון ({capacity}U): מיקום U{startPosition}–U{endPosition} בארון {rackName} אינו בטווח 1–{capacity}");
+        }
+
+        if (!IsUPositionAvailable(
+                rackId, dataCenterType, startPosition, sizeUnits,
+                currentRackData, originalStartPosition, originalEquipment))
+        {
+            return ("occupied",
+                $"מיקום U{startPosition}–U{endPosition} בארון {rackName} תפוס");
+        }
+
+        return null;
+    }
+
     private bool IsUPositionAvailable(
         string rackId, 
         string dataCenterType, 
@@ -3613,6 +3649,17 @@ public class DataCenterController : Controller
     {
         try
         {
+            // Calculate the range of U positions needed
+            // startPosition = U תחתון, endPosition = U עליון
+            int endPosition = startPosition + sizeUnits - 1;
+
+            // בדיקת גבולות ארון
+            int capacity = _roomLayouts.GetUSize(rackId);
+            if (startPosition < 1 || endPosition > capacity || sizeUnits <= 0)
+            {
+                return false;
+            }
+
             // Load rack data if not provided
             var rackData = currentRackData;
             if (rackData == null)
@@ -3623,17 +3670,6 @@ public class DataCenterController : Controller
                     // If rack doesn't exist, positions are available
                     return true;
                 }
-            }
-
-            // Calculate the range of U positions needed
-            // startPosition = U תחתון, endPosition = U עליון
-            int endPosition = startPosition + sizeUnits - 1;
-
-            // בדיקת גבולות ארון
-            int capacity = _roomLayouts.GetUSize(rackId);
-            if (startPosition < 1 || endPosition > capacity || sizeUnits <= 0)
-            {
-                return false;
             }
 
             // Check if any equipment overlaps with the requested range
@@ -3978,6 +4014,11 @@ public class DataCenterController : Controller
             {
                 return value;
             }
+            else if (propertyName == "size_units" && jsonElement.TryGetProperty("sizeUnits", out propElement) && 
+                propElement.TryGetInt32(out value))
+            {
+                return value;
+            }
             
             return 0;
         }
@@ -4002,6 +4043,10 @@ public class DataCenterController : Controller
                 return Convert.ToInt32(value);
             }
             else if (propertyName == "size_units" && dict.TryGetValue("SizeUnits", out value) && value != null)
+            {
+                return Convert.ToInt32(value);
+            }
+            else if (propertyName == "size_units" && dict.TryGetValue("sizeUnits", out value) && value != null)
             {
                 return Convert.ToInt32(value);
             }
@@ -5619,7 +5664,63 @@ public class DataCenterController : Controller
             return Json(new { success = false, error = "בקשה לא תקינה" });
 
         var result = _roomLayouts.UpdateRoom(request);
+        if (result.RequiresConfirmation && !string.IsNullOrEmpty(request.Id))
+        {
+            int equipmentAtRisk = CountEquipmentOnRacksRemovedByUpdate(request);
+            if (equipmentAtRisk > 0)
+            {
+                result.Warning = (result.Warning ?? "") +
+                    $" השינוי ישפיע על {equipmentAtRisk} פריטי ציוד המותקנים בארונות שיוסרו.";
+            }
+        }
         return Json(result);
+    }
+
+    private int CountEquipmentOnRacksRemovedByUpdate(UpdateRoomRequest request)
+    {
+        try
+        {
+            var room = _roomLayouts.GetRooms()
+                .FirstOrDefault(r => r.Id == request.Id);
+            if (room == null) return 0;
+
+            var racksData = LoadRacksDataFromExcel("layout:" + room.Id);
+            var orderedRows = room.Rows.OrderBy(r => r.Index).ToList();
+            var removedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var row in orderedRows.Skip(request.RowCount))
+            {
+                foreach (var rack in row.Racks)
+                    removedIds.Add(rack.Id);
+            }
+
+            foreach (var row in orderedRows.Take(request.RowCount))
+            {
+                int target = request.RacksPerRow;
+                if (request.RowRacksOverride != null &&
+                    request.RowRacksOverride.TryGetValue(row.Id, out int overrideCount) &&
+                    overrideCount > 0)
+                {
+                    target = overrideCount;
+                }
+
+                var orderedRacks = row.Racks.OrderBy(r => r.PositionIndex).ToList();
+                foreach (var rack in orderedRacks.Skip(target))
+                    removedIds.Add(rack.Id);
+            }
+
+            int count = 0;
+            foreach (var rackId in removedIds)
+            {
+                if (racksData.TryGetValue(rackId, out var items) && items != null)
+                    count += items.Count;
+            }
+            return count;
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     [HttpPut]
