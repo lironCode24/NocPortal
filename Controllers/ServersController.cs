@@ -4016,6 +4016,148 @@ public IActionResult SearchServer(string name)
         }
     }
 
+    private static readonly string _savedFiltersPath =
+        PortalPaths.UnderFiles(@"servers_saved_filters.json");
+    private static readonly object _savedFiltersLock = new object();
+
+    [HttpGet]
+    [AllowAnonymous]
+    public IActionResult GetSavedFilters()
+    {
+        try
+        {
+            var username = User?.Identity?.Name;
+            if (string.IsNullOrWhiteSpace(username))
+                return Json(new { success = true, filters = new List<SrvSavedFilter>(), isGuest = true });
+
+            var all = LoadSrvSavedFilters();
+            var visible = all
+                .Where(f => f.IsGlobal ||
+                    string.Equals(f.CreatedBy, username, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(f => f.IsGlobal)
+                .ThenByDescending(f => f.UpdatedAt)
+                .ToList();
+
+            return Json(new { success = true, filters = visible, isGuest = false });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    [HttpPost]
+    public IActionResult SaveSavedFilter([FromBody] SrvSavedFilter request)
+    {
+        try
+        {
+            var username = User?.Identity?.Name;
+            if (string.IsNullOrWhiteSpace(username))
+                return Json(new { success = false, error = "משתמש אורח לא יכול לשמור פילטרים" });
+
+            if (request == null || string.IsNullOrWhiteSpace(request.Name))
+                return Json(new { success = false, error = "שם הפילטר חסר" });
+
+            bool isAdmin = IsCurrentUserAdmin();
+            request.IsGlobal = request.IsGlobal && isAdmin;
+            request.CreatedBy = username;
+            request.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            if (string.IsNullOrWhiteSpace(request.Id))
+            {
+                request.Id = Guid.NewGuid().ToString("N");
+                request.CreatedAt = request.UpdatedAt;
+            }
+
+            lock (_savedFiltersLock)
+            {
+                var all = LoadSrvSavedFilters();
+                var existing = all.FirstOrDefault(f => f.Id == request.Id);
+                if (existing != null)
+                {
+                    if (!isAdmin &&
+                        !string.Equals(existing.CreatedBy, username, StringComparison.OrdinalIgnoreCase))
+                        return Json(new { success = false, error = "אין הרשאה לעדכן פילטר זה" });
+
+                    existing.Name = request.Name.Trim();
+                    existing.Filters = request.Filters ?? new Dictionary<string, object>();
+                    existing.SearchTerm = request.SearchTerm ?? "";
+                    existing.IsGlobal = request.IsGlobal;
+                    existing.UpdatedAt = request.UpdatedAt;
+                    request = existing;
+                }
+                else
+                {
+                    all.Add(request);
+                }
+                SaveSrvSavedFilters(all);
+            }
+
+            return Json(new { success = true, filter = request });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    [HttpPost]
+    public IActionResult DeleteSavedFilter([FromBody] SrvSavedFilterDeleteRequest request)
+    {
+        try
+        {
+            var username = User?.Identity?.Name;
+            if (string.IsNullOrWhiteSpace(username))
+                return Json(new { success = false, error = "משתמש אורח לא יכול למחוק פילטרים" });
+
+            if (string.IsNullOrWhiteSpace(request?.Id))
+                return Json(new { success = false, error = "מזהה חסר" });
+
+            lock (_savedFiltersLock)
+            {
+                var all = LoadSrvSavedFilters();
+                var existing = all.FirstOrDefault(f => f.Id == request.Id);
+                if (existing == null)
+                    return Json(new { success = false, error = "הפילטר לא נמצא" });
+
+                if (!IsCurrentUserAdmin() &&
+                    !string.Equals(existing.CreatedBy, username, StringComparison.OrdinalIgnoreCase))
+                    return Json(new { success = false, error = "אין הרשאה למחוק פילטר זה" });
+
+                all.Remove(existing);
+                SaveSrvSavedFilters(all);
+            }
+
+            return Json(new { success = true });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message });
+        }
+    }
+
+    private List<SrvSavedFilter> LoadSrvSavedFilters()
+    {
+        if (!System.IO.File.Exists(_savedFiltersPath))
+            return new List<SrvSavedFilter>();
+
+        var json = System.IO.File.ReadAllText(_savedFiltersPath, Encoding.UTF8);
+        var file = JsonSerializer.Deserialize<SrvSavedFiltersFile>(json,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        return file?.Filters ?? new List<SrvSavedFilter>();
+    }
+
+    private void SaveSrvSavedFilters(List<SrvSavedFilter> filters)
+    {
+        var dir = Path.GetDirectoryName(_savedFiltersPath);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            Directory.CreateDirectory(dir);
+
+        var json = JsonSerializer.Serialize(
+            new SrvSavedFiltersFile { Filters = filters },
+            new JsonSerializerOptions { WriteIndented = true });
+        System.IO.File.WriteAllText(_savedFiltersPath, json, Encoding.UTF8);
+    }
+
     // ─── GET: קבל הגדרות עמודות גלובליות לשרתים ────────────────
     [HttpGet]
     [AllowAnonymous]
@@ -4554,4 +4696,26 @@ public class SrvColumnDefinitionsFile
 public class UpdateHiddenServersRequest
 {
     public List<string> HiddenNames { get; set; } = new();
+}
+
+public class SrvSavedFiltersFile
+{
+    public List<SrvSavedFilter> Filters { get; set; } = new();
+}
+
+public class SrvSavedFilter
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string CreatedBy { get; set; } = "";
+    public bool IsGlobal { get; set; }
+    public Dictionary<string, object> Filters { get; set; } = new();
+    public string SearchTerm { get; set; } = "";
+    public string CreatedAt { get; set; } = "";
+    public string UpdatedAt { get; set; } = "";
+}
+
+public class SrvSavedFilterDeleteRequest
+{
+    public string Id { get; set; } = "";
 }

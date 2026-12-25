@@ -3451,34 +3451,26 @@
                     <!-- שדות סיכום משמרת -->
                     <div id="shiftSummaryFields" style="display: none;">
                         <div class="form-group">
-                            <label class="form-label">תקלות במשמרת</label>
+                            <label class="form-label" data-shift-field="incidents">תקלות במשמרת</label>
                             <textarea id="incidentsInput" class="form-textarea" rows="3"></textarea>
                         </div>
-                        <div class="form-group">
-                            <label class="form-label">התראות פתוחות</label>
-                            <textarea id="openAlertsInput" class="form-textarea" rows="3"></textarea>
-                            
-                            <!-- מיכל להתראות עם תמונות -->
-                            <div class="alert-items-section">
-                                <div id="alertItemsContainer" class="alert-items-container">
-                                    <!-- תאי התראה יתווספו כאן דינמית -->
-                                </div>
-                                <button type="button" class="btn-secondary add-alert-item-btn" 
-                                        onclick="messagesManager.addAlertItem()">
-                                    <i class="fas fa-plus"></i> הוסף תא התראה
-                                </button>
+                        <div class="form-group" id="shiftOpenAlertsChecklistGroup">
+                            <label class="form-label">התראות פתוחות מהמשמרת</label>
+                            <div id="shiftOpenAlertsChecklist" class="shift-open-alerts-checklist">
+                                <div class="shift-open-alerts-loading">טוען התראות פתוחות...</div>
                             </div>
+                            <textarea id="openAlertsInput" class="form-textarea" aria-hidden="true" tabindex="-1" style="display: none;"></textarea>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">פעולות מיוחדות</label>
+                            <label class="form-label" data-shift-field="specialActions">פעולות מיוחדות</label>
                             <textarea id="specialActionsInput" class="form-textarea" rows="3"></textarea>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">מידע כללי</label>
+                            <label class="form-label" data-shift-field="generalInfo">מידע כללי</label>
                             <textarea id="generalInfoInput" class="form-textarea" rows="3"></textarea>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">דברים פתוחים ממשמרות קודמות</label>
+                            <label class="form-label" data-shift-field="openItems">דברים פתוחים ממשמרות קודמות</label>
                             <textarea id="openItemsInput" class="form-textarea" rows="3"></textarea>
                         </div>
                     </div>

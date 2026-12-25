@@ -3828,15 +3828,19 @@ ${base64Data}`;
             html += `</div>`;
         }
 
-        if (message.openAlerts) {
+        if (message.openAlerts || (message.openAlertUpdates && message.openAlertUpdates.length)) {
             html += `<div class="summary-section">`;
-            html += `<strong><i class="fas fa-bell"></i> התראות פתוחות:</strong> `;
+            html += `<strong><i class="fas fa-bell"></i> התראות פתוחות מהמשמרת:</strong> `;
 
+            const alertSummary = message.openAlerts || (message.openAlertUpdates || [])
+                .map(alert => alert.title || alert.Title || '')
+                .filter(Boolean)
+                .join(', ');
             // Check if content contains tables
-            if (message.openAlerts.includes('<table')) {
+            if (alertSummary.includes('<table')) {
                 html += `<span class="table-indicator"><i class="fas fa-table"></i> מכיל טבלה</span>`;
             } else {
-                html += `${this.truncateText(message.openAlerts, 50)}`;
+                html += `${this.truncateText(alertSummary, 50)}`;
             }
 
             html += `</div>`;
@@ -4021,6 +4025,15 @@ ${base64Data}`;
             }
 
 
+            if (messageData.category === 'סיכומי משמרת') {
+                const shiftValidation = this._validateShiftSummaryForm();
+                if (!shiftValidation.ok) {
+                    NotificationManager.show(shiftValidation.error, 'error');
+                    return;
+                }
+                messageData.openAlertUpdates = shiftValidation.updates;
+            }
+
             // Validation: Due date is required for "בקשות וביצוע" and 'סיכומי משמרת' category
             if (messageData.category === 'בקשות וביצוע' || messageData.category === 'סיכומי משמרת') {
                 const dueDateValue = document.getElementById('messageDueDateHidden').value;
@@ -4047,26 +4060,15 @@ ${base64Data}`;
             // מערך לשמירת כל הבטחות העלאת הקבצים
             const uploadPromises = [];
             const uploadedFiles = {
-                alertImages: [],
                 attachments: []
             };
 
             // טיפול בקטגוריית סיכומי משמרת
             if (messageData.category === 'סיכומי משמרת') {
                 // 1. איסוף כל הקבצים להעלאה - תמונות התראות
-                const alertItemElements = document.querySelectorAll('.alert-item');
+                const alertItemElements = document.querySelectorAll('#shiftOpenAlertsChecklist .shift-open-alert-row');
                 for (const element of alertItemElements) {
-                    const text = element.querySelector('.alert-text').value;
-                    const hasText = text !== '';
-                    const hasImage = !!(element.file || element.dataset.imagePath);
-                    // ← תיקון: דלג על פריטים ריקים לחלוטין (ללא טקסט וללא תמונה)
-                    if (!hasText && !hasImage) {
-                        continue;
-                    }
-
-                    // אם יש קובץ תמונה חדש להעלאה
                     if (element.file) {
-                        // יצירת שם ייחודי לקובץ אם צריך
                         if (element.file.name === 'image.png' || element.file.name === 'Screenshot.png') {
                             const uniqueId = Date.now() + '_' + Math.random().toString(36).substring(2, 9);
                             const fileExtension = element.file.name.split('.').pop();
@@ -4074,34 +4076,15 @@ ${base64Data}`;
                             element.file = new File([element.file], newFileName, { type: element.file.type });
                         }
 
-                        // הוספת הבטחת העלאה למערך
                         uploadPromises.push(
                             (async () => {
-                                try {
-                                    const uploadResult = await this.uploadFile(element.file, messageData.id || 'temp');
-                                    if (uploadResult.success) {
-                                        uploadedFiles.alertImages.push({
-                                            text: text,
-                                            imagePath: uploadResult.filePath
-                                        });
-                                    }
-                                } catch (error) {
-                                    console.error("Error uploading alert image:", error);
+                                const uploadResult = await this.uploadFile(element.file, messageData.id || 'temp');
+                                if (!uploadResult.success) {
+                                    throw new Error(uploadResult.error || 'שגיאה בהעלאת תמונת התראה');
                                 }
+                                element.dataset.imagePath = uploadResult.filePath;
                             })()
                         );
-                    } else if (element.dataset.imagePath) {
-                        // אם יש נתיב תמונה קיים
-                        uploadedFiles.alertImages.push({
-                            text: text,
-                            imagePath: element.dataset.imagePath
-                        });
-                    } else {
-                        // יש טקסט אבל אין תמונה
-                        uploadedFiles.alertImages.push({
-                            text: text,
-                            imagePath: null
-                        });
                     }
                 }
 
@@ -4146,10 +4129,6 @@ ${base64Data}`;
                 await Promise.all(uploadPromises);
 
                 // 4. עדכון נתוני ההודעה עם הקבצים שהועלו
-                if (uploadedFiles.alertImages.length > 0) {
-                    messageData.alertItems = uploadedFiles.alertImages;
-                }
-
                 if (uploadedFiles.attachments.length > 0) {
                     messageData.attachments = uploadedFiles.attachments;
                 }
@@ -4168,6 +4147,7 @@ ${base64Data}`;
                 messageData.specialActions = document.getElementById('specialActionsInput')?.value || '';
                 messageData.generalInfo = document.getElementById('generalInfoInput')?.value || '';
                 messageData.openItems = document.getElementById('openItemsInput')?.value || '';
+                messageData.openAlertUpdates = this._collectShiftOpenAlertUpdates();
             }
 
             // טיפול בהעלאת קבצים
@@ -4432,6 +4412,7 @@ ${base64Data}`;
                 messageData.specialActions = document.getElementById('specialActionsInput')?.value || '';
                 messageData.generalInfo = document.getElementById('generalInfoInput')?.value || '';
                 messageData.openItems = document.getElementById('openItemsInput')?.value || '';
+                messageData.openAlertUpdates = this._collectShiftOpenAlertUpdates();
 
                 // ← שחזר את dailyTasksSummary
                 if (existingTasksSummary) {
@@ -5291,6 +5272,47 @@ ${base64Data}`;
             alertItemsHtml += `</div>`;
         }
 
+        let shiftAlertUpdatesHtml = '';
+        const shiftAlertUpdates = Array.isArray(messageData.openAlertUpdates)
+            ? messageData.openAlertUpdates
+            : [];
+        if (shiftAlertUpdates.length > 0) {
+            shiftAlertUpdatesHtml = `
+<h3 style="margin-top:30px; border-top:1px solid #ddd; padding-top:15px;">🔔 התראות פתוחות מהמשמרת</h3>
+<div style="margin-top:15px;">`;
+
+            for (const alert of shiftAlertUpdates) {
+                const title = alert.title || alert.Title || '';
+                const status = alert.status || alert.Status || '';
+                const update = alert.update || alert.Update || '';
+                const imagePath = alert.imagePath || alert.ImagePath || '';
+                shiftAlertUpdatesHtml += `
+    <div style="margin-bottom:20px; padding:15px; background:#f8f9fa; border:1px solid #ddd; border-radius:5px;">
+        <strong>${this.escapeHtml(title)}</strong>
+        ${status ? `<div>${this.escapeHtml(status)}</div>` : ''}
+        ${update ? `<p style="margin-bottom:10px; white-space:pre-wrap;">${this.escapeHtml(update)}</p>` : ''}`;
+
+                if (imagePath) {
+                    try {
+                        const base64Image = await this.convertImageToBase64ForEmail(imagePath);
+                        if (base64Image) {
+                            shiftAlertUpdatesHtml += `
+        <div style="text-align:center; margin-top:10px;">
+            <img src="${base64Image}" alt="תמונת התראה"
+                 style="max-width:100%; max-height:300px; border:1px solid #ddd; border-radius:5px;" />
+        </div>`;
+                        }
+                    } catch (error) {
+                        console.error(`Error processing shift alert image ${imagePath}:`, error);
+                    }
+                }
+
+                shiftAlertUpdatesHtml += '</div>';
+            }
+
+            shiftAlertUpdatesHtml += '</div>';
+        }
+
         // וודא שיש DOCTYPE ותגיות HTML מלאות
         return `<!DOCTYPE html>
 <html dir="rtl" lang="he">
@@ -5375,14 +5397,15 @@ ${this.formatContentWithTables(messageData.incidents)}
     </pre>
     ` : '<h3>⚠️ תקלות במשמרת</h3><p class="section-empty">לא דווחו תקלות במשמרת זו</p>'}
 
-    ${messageData.openAlerts ? `
-    <h3>🔔 התראות פתוחות</h3>
+    ${messageData.openAlerts && shiftAlertUpdates.length === 0 ? `
+    <h3>🔔 התראות פתוחות מהמשמרת</h3>
     <pre>
 ${this.formatContentWithTables(messageData.openAlerts)}
     </pre>
     ` : ''}
 
     ${alertItemsHtml}
+    ${shiftAlertUpdatesHtml}
 
     ${messageData.specialActions && messageData.specialActions.trim() !== '' ? `
     <h3>✅ פעולות מיוחדות</h3>
@@ -6163,12 +6186,6 @@ ${data.base64Data}`;
                     this.showExistingEmails([message.attachedEmail]);
                 }
 
-                // הצג שדה openAlerts אם יש תוכן
-                const openAlertsInput = document.getElementById('openAlertsInput');
-                if (openAlertsInput) {
-                    openAlertsInput.style.display =
-                        openAlertsInput.value ? 'block' : 'none';
-                }
             } else if (message.category === 'רשימות' || message.category === 'דוחות UC4') {
                 if (message.csvFilePath) {
                     this.showExistingCsvFile(message.csvFilePath);
@@ -6535,11 +6552,8 @@ ${data.base64Data}`;
                 document.getElementById('emailUploadField').style.display = 'block';
 
                 this._showDailyTasksCheckbox();
+                this._prepareShiftSummaryHardening();
                 setTimeout(() => this.setupShiftSummaryFormatting(), 50);
-                const openAlertsInput = document.getElementById('openAlertsInput');
-                if (openAlertsInput) {
-                    openAlertsInput.style.display = openAlertsInput.value ? 'block' : 'none';
-                }
 
                 const shiftAttachmentsField = document.getElementById('shiftAttachmentsField');
                 if (shiftAttachmentsField && document.getElementById('emailUploadField')) {
@@ -7182,9 +7196,11 @@ ${data.base64Data}`;
                     if (file) {
                         // בדוק אם ההדבקה היא בתוך textarea של התראה
                         const activeElement = document.activeElement;
-                        if (activeElement && activeElement.classList.contains('alert-text')) {
-                            // מצא את ה-alert-item המכיל את ה-textarea
-                            const alertItem = activeElement.closest('.alert-item');
+                        if (activeElement && (
+                            activeElement.classList.contains('alert-text')
+                            || activeElement.classList.contains('shift-open-alert-update')
+                        )) {
+                            const alertItem = activeElement.closest('.alert-item, .shift-open-alert-row');
                             if (alertItem) {
                                 // מנע את ברירת המחדל של הדבקה
                                 e.preventDefault();
@@ -9205,7 +9221,7 @@ ${data.base64Data}`;
                     // בדוק אם זה קובץ תמונה
                     if (file.type.startsWith('image/')) {
                         // מצא את ה-alert-item המכיל את אזור ההעלאה
-                        const alertItem = uploadArea.closest('.alert-item');
+                        const alertItem = uploadArea.closest('.alert-item, .shift-open-alert-row');
                         if (alertItem) {
                             // מצא את האלמנטים הרלוונטיים
                             const imageInput = alertItem.querySelector('.alert-image-input');
@@ -9537,6 +9553,9 @@ ${data.base64Data}`;
             document.getElementById('specialActionsInput').value = message.specialActions || '';
             document.getElementById('generalInfoInput').value = message.generalInfo || '';
             document.getElementById('openItemsInput').value = message.openItems || '';
+            this._prepareShiftSummaryHardening().then(() => {
+                this._loadShiftOpenAlertsChecklist(message.openAlertUpdates || []);
+            });
 
             // איפוס תצוגות מקדימות של טבלאות
             const tablePreviewContainers = document.querySelectorAll('.table-preview-container');
@@ -9551,11 +9570,6 @@ ${data.base64Data}`;
             } else if (message.attachedEmail) {
                 // טיפול במייל בודד (לתאימות לאחור) 
                 this.showExistingEmails([message.attachedEmail]);
-            }
-
-            const openAlertsInput = document.getElementById('openAlertsInput');
-            if (openAlertsInput) {
-                openAlertsInput.style.display = openAlertsInput.value ? 'block' : 'none';
             }
 
             // Load existing alert items
@@ -13751,23 +13765,26 @@ ${data.base64Data}`;
             html += '</div>';
         }
 
-        // Display alert items if they exist
-        if (message.alertItems && Array.isArray(message.alertItems) && message.alertItems.length > 0) {
+        const shiftAlertUpdates = Array.isArray(message.openAlertUpdates) ? message.openAlertUpdates : [];
+        if (shiftAlertUpdates.length > 0) {
             html += '<div class="summary-section-full">';
-            html += '<h4><i class="fas fa-bell"></i> התראות</h4>';
+            html += '<h4><i class="fas fa-bell"></i> התראות פתוחות מהמשמרת</h4>';
 
-            message.alertItems.forEach(item => {
+            shiftAlertUpdates.forEach(alert => {
+                const title = alert.title || alert.Title || '';
+                const status = alert.status || alert.Status || '';
+                const update = alert.update || alert.Update || '';
+                const imagePath = alert.imagePath || alert.ImagePath || '';
                 html += '<div class="alert-item-display" style="display:block; width:100%;">';
-
-                // טקסט - תמיד מעל
                 html += `<div class="alert-text-display" 
                   style="display:block; width:100%; margin-bottom:10px;">
-                 ${item.Text || ''}
+                 <strong>${this._escShift(title)}</strong>
+                 ${status ? `<div>${this._escShift(status)}</div>` : ''}
+                 ${update ? `<div>${this._escShift(update).replace(/\n/g, '<br>')}</div>` : ''}
              </div>`;
 
-                // תמונה - מתחת לטקסט
-                if (item.ImagePath) {
-                    const encodedPath = encodeURIComponent(item.ImagePath);
+                if (imagePath) {
+                    const encodedPath = encodeURIComponent(imagePath);
                     html += `<div class="alert-image-display" 
                       style="display:block; width:100%; margin-top:8px;">
                     <img src="/Messages/GetImageFile?filePath=${encodedPath}" 
@@ -13793,9 +13810,39 @@ ${data.base64Data}`;
             });
 
             html += '</div>';
-        } else if (message.openAlerts) {
+        }
+
+        // Keep showing image attachments saved by older shift summaries.
+        if (message.alertItems && Array.isArray(message.alertItems) && message.alertItems.length > 0) {
             html += '<div class="summary-section-full">';
-            html += '<h4><i class="fas fa-bell"></i> התראות פתוחות</h4>';
+            html += '<h4><i class="fas fa-bell"></i> תמונות התראות</h4>';
+            message.alertItems.forEach(item => {
+                const text = item.Text || item.text || '';
+                const imagePath = item.ImagePath || item.imagePath || '';
+                const encodedPath = imagePath ? encodeURIComponent(imagePath) : '';
+                html += '<div class="alert-item-display" style="display:block; width:100%;">';
+                html += `<div class="alert-text-display" style="display:block; width:100%; margin-bottom:10px;">${this._escShift(text)}</div>`;
+                if (imagePath) {
+                    html += `<div class="alert-image-display" style="display:block; width:100%; margin-top:8px;">
+                        <img src="/Messages/GetImageFile?filePath=${encodedPath}" alt="תמונת התראה"
+                             style="display:block; max-width:100%; height:auto;"
+                             onclick="messagesManager.openImageInFullscreen('${encodedPath}', 'תמונת התראה')">
+                        <div class="image-actions">
+                            <button class="image-action-btn"
+                                    onclick="messagesManager.downloadAttachment('${encodedPath}'); return false;"
+                                    title="הורד תמונה"><i class="fas fa-download"></i></button>
+                            <button class="image-action-btn"
+                                    onclick="messagesManager.openImageInFullscreen('${encodedPath}', 'תמונת התראה'); return false;"
+                                    title="הגדל תמונה"><i class="fas fa-search-plus"></i></button>
+                        </div>
+                    </div>`;
+                }
+                html += '</div>';
+            });
+            html += '</div>';
+        } else if (shiftAlertUpdates.length === 0 && message.openAlerts) {
+            html += '<div class="summary-section-full">';
+            html += '<h4><i class="fas fa-bell"></i> התראות פתוחות מהמשמרת</h4>';
             html += `<div class="formatted-content">${this.formatContentWithTables(message.openAlerts)}</div>`;
             html += '</div>';
         }
@@ -24249,6 +24296,174 @@ ${data.base64Data}`;
         }
     `;
         document.head.appendChild(style);
+    }
+
+    async _prepareShiftSummaryHardening() {
+        try {
+            const cfgRes = await fetch('/Messages/GetShiftSummaryConfig', { credentials: 'include' });
+            const cfgData = await cfgRes.json();
+            this._shiftSummaryConfig = cfgData.config || {};
+            this._applyShiftSummaryFieldRules(this._shiftSummaryConfig);
+        } catch (err) {
+            console.warn('Shift summary config load failed:', err);
+            this._shiftSummaryConfig = this._shiftSummaryConfig || {};
+        }
+
+        await this._loadShiftOpenAlertsChecklist();
+    }
+
+    _applyShiftSummaryFieldRules(config) {
+        const fields = config?.fields || [];
+        fields.forEach(field => {
+            const label = document.querySelector(`[data-shift-field="${field.key}"]`);
+            if (!label) return;
+            const requiredMark = field.required ? ' *' : '';
+            if (!label.dataset.baseLabel) {
+                label.dataset.baseLabel = label.textContent.replace(/\s*\*$/, '').trim();
+            }
+            label.textContent = `${label.dataset.baseLabel}${requiredMark}`;
+            const input = document.getElementById(field.inputId);
+            if (input) input.required = !!field.required;
+        });
+    }
+
+    async _loadShiftOpenAlertsChecklist(existingUpdates = null) {
+        const container = document.getElementById('shiftOpenAlertsChecklist');
+        if (!container) return;
+
+        container.innerHTML = '<div class="shift-open-alerts-loading">טוען התראות פתוחות...</div>';
+
+        try {
+            const res = await fetch('/Messages/GetOpenAlertsForShift', { credentials: 'include' });
+            const data = await res.json();
+            const alerts = data.alerts || [];
+            this._shiftOpenAlerts = alerts;
+
+            const statusOptions = this._shiftSummaryConfig?.openAlerts?.statusOptions
+                || ['עדיין פתוחה', 'בטיפול', 'נסגרה', 'הועברה למשמרת הבאה'];
+
+            if (alerts.length === 0) {
+                container.innerHTML = `
+                    <div class="shift-open-alerts-empty">
+                        אין התראות פתוחות כרגע. ניתן להמשיך בסיכום המשמרת.
+                    </div>`;
+                return;
+            }
+
+            const openAlertsInput = document.getElementById('openAlertsInput');
+            if (openAlertsInput) {
+                openAlertsInput.value = alerts.map(alert => alert.title || alert.id).join('\n');
+            }
+
+            const updatesById = {};
+            (existingUpdates || []).forEach(u => {
+                const alertId = u?.alertId || u?.AlertId;
+                if (alertId) updatesById[alertId] = u;
+            });
+
+            container.innerHTML = alerts.map(alert => {
+                const saved = updatesById[alert.id] || {};
+                const imagePath = saved.imagePath || saved.ImagePath || '';
+                const savedStatus = saved.status || saved.Status;
+                const savedUpdate = saved.update || saved.Update || '';
+                const options = statusOptions.map(opt =>
+                    `<option value="${this._escShift(opt)}" ${savedStatus === opt ? 'selected' : ''}>${this._escShift(opt)}</option>`
+                ).join('');
+                return `
+                <div class="shift-open-alert-row" data-alert-id="${this._escShift(alert.id)}">
+                    <div class="shift-open-alert-meta">
+                        <strong class="shift-open-alert-title">${this._escShift(alert.title || alert.id)}</strong>
+                        <span>${this._escShift(alert.severity || '')}</span>
+                        <span>${this._escShift(alert.system || '')}</span>
+                        <span>${this._escShift(alert.status || '')}</span>
+                    </div>
+                    <select class="form-select shift-open-alert-status" required>
+                        <option value="">בחר סטטוס *</option>
+                        ${options}
+                    </select>
+                    <textarea class="form-textarea shift-open-alert-update" rows="2"
+                        placeholder="עדכון חובה להתראה זו">${this._escShift(savedUpdate)}</textarea>
+                    <div class="alert-image-container">
+                        <div class="alert-image-upload" ${imagePath ? 'style="display:none;"' : ''}>
+                            <i class="fas fa-image"></i>
+                            <span>הוסף תמונה</span>
+                            <input type="file" class="alert-image-input" accept="image/*">
+                        </div>
+                        <div class="alert-image-preview" ${imagePath ? '' : 'style="display:none;"'}>
+                            <img src="${imagePath ? `/Messages/GetImageFile?filePath=${encodeURIComponent(imagePath)}` : ''}"
+                                 alt="תצוגה מקדימה">
+                            <button type="button" class="remove-alert-image">
+                                <i class="fas fa-times"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+
+            container.querySelectorAll('.shift-open-alert-row').forEach(row => {
+                const saved = updatesById[row.dataset.alertId] || {};
+                const imagePath = saved.imagePath || saved.ImagePath;
+                if (imagePath) row.dataset.imagePath = imagePath;
+                this.setupAlertItemEventListeners(row);
+            });
+        } catch (err) {
+            container.innerHTML = `<div class="shift-open-alerts-empty">לא ניתן לטעון התראות פתוחות: ${this._escShift(err.message)}</div>`;
+        }
+    }
+
+    _collectShiftOpenAlertUpdates() {
+        const rows = document.querySelectorAll('#shiftOpenAlertsChecklist .shift-open-alert-row');
+        return [...rows].map(row => ({
+            alertId: row.getAttribute('data-alert-id') || '',
+            title: row.querySelector('.shift-open-alert-title')?.textContent || '',
+            status: row.querySelector('.shift-open-alert-status')?.value || '',
+            update: row.querySelector('.shift-open-alert-update')?.value || '',
+            imagePath: row.dataset.imagePath || ''
+        }));
+    }
+
+    _validateShiftSummaryForm() {
+        const config = this._shiftSummaryConfig || {};
+        const fields = config.fields || [];
+        for (const field of fields) {
+            const input = document.getElementById(field.inputId);
+            const value = (input?.value || '').trim();
+            if (field.required && !value) {
+                return { ok: false, error: `שדה חובה חסר: ${field.label || field.key}`, updates: [] };
+            }
+            if ((field.minLength || 0) > 0 && value.length < field.minLength) {
+                return { ok: false, error: `שדה ${field.label || field.key} קצר מדי`, updates: [] };
+            }
+        }
+
+        const updates = this._collectShiftOpenAlertUpdates();
+        const requireStatus = config.openAlerts?.requireStatusPerAlert !== false;
+        const requireUpdate = config.openAlerts?.requireUpdatePerAlert !== false;
+        const minLen = config.openAlerts?.updateMinLength ?? 2;
+        const alerts = this._shiftOpenAlerts || [];
+
+        for (const alert of alerts) {
+            const match = updates.find(u => u.alertId === alert.id);
+            if (!match) {
+                return { ok: false, error: `חובה לתעד עדכון להתראה: ${alert.title || alert.id}`, updates };
+            }
+            if (requireStatus && !match.status) {
+                return { ok: false, error: `חובה לבחור סטטוס להתראה: ${alert.title || alert.id}`, updates };
+            }
+            if (requireUpdate && (match.update || '').trim().length < minLen) {
+                return { ok: false, error: `חובה לרשום עדכון להתראה: ${alert.title || alert.id}`, updates };
+            }
+        }
+
+        return { ok: true, updates };
+    }
+
+    _escShift(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
     }
 }
 

@@ -1,26 +1,37 @@
 [
   {
     "Id": "msg-sys-1",
-    "Title": "חלון תחזוקה הלילה",
-    "Content": "בין 02:00 ל-04:00 תתבצע תחזוקה על שרת הדוחות SRV-RPT-01. שאר המערכות נשארות זמינות.",
+    "Title": "\u05D7\u05DC\u05D5\u05DF \u05EA\u05D7\u05D6\u05D5\u05E7\u05D4 \u05D4\u05DC\u05D9\u05DC\u05D4",
+    "Content": "\u05D1\u05D9\u05DF 02:00 \u05DC-04:00 \u05EA\u05EA\u05D1\u05E6\u05E2 \u05EA\u05D7\u05D6\u05D5\u05E7\u05D4 \u05E2\u05DC \u05E9\u05E8\u05EA \u05D4\u05D3\u05D5\u05D7\u05D5\u05EA SRV-RPT-01. \u05E9\u05D0\u05E8 \u05D4\u05DE\u05E2\u05E8\u05DB\u05D5\u05EA \u05E0\u05E9\u05D0\u05E8\u05D5\u05EA \u05D6\u05DE\u05D9\u05E0\u05D5\u05EA.",
     "CreatedAt": "2026-11-07T06:30:00",
-    "CreatedBy": "גלית",
+    "CreatedBy": "\u05D2\u05DC\u05D9\u05EA",
     "IsActive": true,
     "TargetUserIds": [],
     "TargetRoles": [],
     "IsEdited": false,
-    "Acknowledgments": []
+    "EditedAt": null,
+    "Acknowledgments": [
+      {
+        "UserId": "admin-default-001",
+        "Username": "admin",
+        "DisplayName": "\u05DE\u05E0\u05D4\u05DC \u05DE\u05E2\u05E8\u05DB\u05EA",
+        "AcknowledgedAt": "2026-12-25T14:36:53.6595008Z"
+      }
+    ]
   },
   {
     "Id": "msg-sys-2",
-    "Title": "שני עובדים חדשים ממתינים בספר הטלפונים",
-    "Content": "ליאור ברק והילה גולן נוספו בייצוא האחרון וממתינים לאישור מנהל.",
+    "Title": "\u05E9\u05E0\u05D9 \u05E2\u05D5\u05D1\u05D3\u05D9\u05DD \u05D7\u05D3\u05E9\u05D9\u05DD \u05DE\u05DE\u05EA\u05D9\u05E0\u05D9\u05DD \u05D1\u05E1\u05E4\u05E8 \u05D4\u05D8\u05DC\u05E4\u05D5\u05E0\u05D9\u05DD",
+    "Content": "\u05DC\u05D9\u05D0\u05D5\u05E8 \u05D1\u05E8\u05E7 \u05D5\u05D4\u05D9\u05DC\u05D4 \u05D2\u05D5\u05DC\u05DF \u05E0\u05D5\u05E1\u05E4\u05D5 \u05D1\u05D9\u05D9\u05E6\u05D5\u05D0 \u05D4\u05D0\u05D7\u05E8\u05D5\u05DF \u05D5\u05DE\u05DE\u05EA\u05D9\u05E0\u05D9\u05DD \u05DC\u05D0\u05D9\u05E9\u05D5\u05E8 \u05DE\u05E0\u05D4\u05DC.",
     "CreatedAt": "2026-11-07T07:10:00",
     "CreatedBy": "admin",
     "IsActive": true,
     "TargetUserIds": [],
-    "TargetRoles": ["Admin"],
+    "TargetRoles": [
+      "Admin"
+    ],
     "IsEdited": false,
+    "EditedAt": null,
     "Acknowledgments": []
   }
 ]

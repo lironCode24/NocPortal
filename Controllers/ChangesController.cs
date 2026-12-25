@@ -28,6 +28,9 @@ public class ChangesController : Controller
     private static readonly string CAB_NOTICE_TEMPLATE_PATH =
         PortalPaths.UnderFiles(@"CAB_Automation\cab_notice_template.json");
 
+    private static readonly string THURSDAY_CAB_EMAIL_CONFIG_PATH =
+        PortalPaths.UnderFiles(@"CAB_Automation\thursday_cab_email_config.json");
+
     private static readonly string CAB_SUMMARIES_PATH =
         PortalPaths.UnderFiles(@"CAB_Automation\summaries");
 
@@ -2474,8 +2477,13 @@ public class ChangesController : Controller
             if (_thursdayCabEmailTimerInitialized) return;
             _thursdayCabEmailTimerInitialized = true;
 
+            var config  = LoadThursdayCabEmailConfig();
             var now     = DateTime.Now;
-            var nextRun = GetNextThursdayAt(now, hour: 11, minute: 5);
+            var nextRun = GetNextWeekdayAt(
+                now,
+                ParseDayOfWeek(config.DayOfWeek),
+                config.Hour,
+                config.Minute);
 
             var initialDelay = nextRun - now;
             // בדיקה כל 24 שעות - הטיימר עצמו בודק אם היום חמישי
@@ -2498,112 +2506,216 @@ public class ChangesController : Controller
 
     private static DateTime GetNextThursdayAt(
         DateTime from, int hour, int minute)
+        => GetNextWeekdayAt(from, DayOfWeek.Thursday, hour, minute);
+
+    private static DateTime GetNextWeekdayAt(
+        DateTime from, DayOfWeek day, int hour, int minute)
     {
         var candidate = new DateTime(
             from.Year, from.Month, from.Day,
             hour, minute, 0
         );
 
-        // קדם עד שמגיעים ליום חמישי
-        while (candidate.DayOfWeek != DayOfWeek.Thursday)
+        while (candidate.DayOfWeek != day)
             candidate = candidate.AddDays(1);
 
-        // אם כבר עברנו את השעה היום (וזה חמישי) - קח שבוע הבא
         if (candidate <= from)
             candidate = candidate.AddDays(7);
 
         return candidate;
     }
 
+    private static DayOfWeek ParseDayOfWeek(string? value)
+    {
+        if (Enum.TryParse<DayOfWeek>(value, true, out var day))
+            return day;
+        return DayOfWeek.Thursday;
+    }
+
+    private static ThursdayCabEmailConfig LoadThursdayCabEmailConfig()
+    {
+        try
+        {
+            if (System.IO.File.Exists(THURSDAY_CAB_EMAIL_CONFIG_PATH))
+            {
+                var json = System.IO.File.ReadAllText(THURSDAY_CAB_EMAIL_CONFIG_PATH, Encoding.UTF8);
+                var cfg = JsonSerializer.Deserialize<ThursdayCabEmailConfig>(json,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (cfg != null) return cfg;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ThursdayCabEmail] Config load failed: {ex.Message}");
+        }
+
+        return new ThursdayCabEmailConfig();
+    }
+
+    private static void SaveThursdayCabEmailConfig(ThursdayCabEmailConfig config)
+    {
+        var dir = Path.GetDirectoryName(THURSDAY_CAB_EMAIL_CONFIG_PATH);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            Directory.CreateDirectory(dir);
+
+        var json = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
+        System.IO.File.WriteAllText(THURSDAY_CAB_EMAIL_CONFIG_PATH, json, Encoding.UTF8);
+    }
+
+    private bool CanManageThursdayCabEmail()
+    {
+        var config = LoadThursdayCabEmailConfig();
+        var roles = config.AllowedRoles ?? new List<string> { "Admin", "NOC" };
+        return roles.Any(role => User.IsInRole(role));
+    }
+
     private static void SendThursdayCabEmail()
     {
         try
         {
-            var now = DateTime.Now;
-
-            if (now.DayOfWeek != DayOfWeek.Thursday)
+            var config = LoadThursdayCabEmailConfig();
+            if (!config.Enabled)
             {
-                Console.WriteLine(
-                    $"[ThursdayCabEmail] Skipping - today is " +
-                    $"{now.DayOfWeek} ({now:dd/MM/yyyy}), not Thursday");
+                Console.WriteLine("[ThursdayCabEmail] Skipping - disabled in config");
                 return;
             }
 
-            Console.WriteLine(
-                $"[ThursdayCabEmail] Sending CAB reminder for " +
-                $"{now:dd/MM/yyyy HH:mm:ss}");
+            var now = DateTime.Now;
+            var scheduledDay = ParseDayOfWeek(config.DayOfWeek);
 
-            string dateDisplay = now.ToString("dd/MM/yyyy");
-            string cabUrl = "https://nocport-p1apw1/dashboards?dashboard=changes";
+            if (now.DayOfWeek != scheduledDay)
+            {
+                Console.WriteLine(
+                    $"[ThursdayCabEmail] Skipping - today is " +
+                    $"{now.DayOfWeek} ({now:dd/MM/yyyy}), not {scheduledDay}");
+                return;
+            }
 
-            var subject = $"תזכורת: הכנת דוח CAB שבועי - {dateDisplay}";
-
-                // ── גוף המייל ───────────────────────────────────────────
-                var body = $@"
-                <p style=""margin:0 0 16px 0;font-size:16px;color:#1E293B;"">
-                שלום,<br>
-                תזכורת שבועית להכנת דוח ה CAB לישיבה הקרובה.
-                </p>
-
-                <table cellpadding=""0"" cellspacing=""0"" border=""0"" style=""width:100%;"">
-                    <tr>
-                        <td style=""padding:7px 0;font-size:15px;color:#64748B;
-                                width:40%;border-bottom:1px solid #E2E8F0;"">
-                            תאריך
-                        </td>
-                        <td style=""padding:7px 0;font-size:15px;color:#1E293B;
-                                font-weight:600;border-bottom:1px solid #E2E8F0;"">
-                            {dateDisplay}
-                        </td>
-                    </tr>
-                </table>
-
-                <p style=""margin:16px 0 0 0;padding:10px 14px;
-                        border-right:3px solid #D97706;
-                        font-size:15px;color:#92400E;
-                        background-color:transparent;line-height:1.6;"">
-                    <strong>שלבי ההכנה:</strong>
-                    <br>
-                    היכנס ל 
-                    <a href=""{cabUrl}""
-                    style=""color:#2563EB;font-weight:600;text-decoration:none;"">
-                    NOC Portal
-                    </a>
-                    <br>
-                    לחץ על כפתור <strong>הכן CAB</strong>
-                </p>";
-
-                // ── בנה HTML מלא דרך EmailService ───────────────────────
-                var htmlBody = _emailService.BuildAlarmEmailHtml(
-                    accentColor:    "#7C3AED",
-                    headerTitle:    "תזכורת הכנת CAB שבועי",
-                    headerSubtitle: dateDisplay,
-                    bodyContent:    body);
-
-                var encodedSubject =
-                    "=?UTF-8?B?" +
-                    Convert.ToBase64String(
-                        System.Text.Encoding.UTF8.GetBytes(subject)) +
-                    "?=";
-
-                // ── שלח לכל הנמענים ─────────────────────────────────────
-                var toAddresses  = new List<string> { "talyoh@menoramivt.co.il" };
-                var ccAddresses  = new List<string> { "lirongo@menoramivt.co.il" };
-
-                SendCabReminderEmail(
-                    subject:     encodedSubject,
-                    htmlBody:    htmlBody,
-                    toAddresses: toAddresses,
-                    ccAddresses: ccAddresses);
-
-            Console.WriteLine(
-                $"[ThursdayCabEmail] Reminder sent successfully for {dateDisplay}");
+            var result = SendThursdayCabReport(dryRun: false, triggeredBy: "system");
+            Console.WriteLine($"[ThursdayCabEmail] {result.Message}");
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[ThursdayCabEmail] Error: {ex.Message}");
             Console.WriteLine($"[ThursdayCabEmail] Stack: {ex.StackTrace}");
         }
+    }
+
+    private static ThursdayCabSendResult SendThursdayCabReport(bool dryRun, string triggeredBy)
+    {
+        var config = LoadThursdayCabEmailConfig();
+        var (from, to) = GetCurrentCabDateRange();
+        var cabChanges = LoadCabChangesForEmail(from, to);
+        var dateRange = $"{from:dd/MM/yyyy} - {to:dd/MM/yyyy}";
+        var fileName = $"CAB_Changes_{from:yyyy-MM-dd}.xls";
+        byte[]? excelBytes = cabChanges.Count > 0
+            ? BuildCabAsExcel(cabChanges, from, to)
+            : null;
+
+        var result = new ThursdayCabSendResult
+        {
+            DryRun = dryRun,
+            DateRange = dateRange,
+            ChangeCount = cabChanges.Count,
+            ChangeNumbers = cabChanges.Select(c => c.Number).ToList(),
+            To = config.To ?? new List<string>(),
+            Cc = config.Cc ?? new List<string>(),
+            AttachmentName = excelBytes != null ? fileName : null,
+            AttachmentBytes = excelBytes?.Length ?? 0
+        };
+
+        if (config.SkipIfNoChanges && cabChanges.Count == 0)
+        {
+            result.Success = true;
+            result.Message = $"No CAB changes for {dateRange}; skipped by config";
+            return result;
+        }
+
+        var subject = (config.SubjectTemplate ?? "דוח CAB שבועי - {dateRange}")
+            .Replace("{dateRange}", dateRange)
+            .Replace("{count}", cabChanges.Count.ToString());
+        var body = BuildCabEmailBody(dateRange) +
+            $"\n\nמספר שינויים בדוח: {cabChanges.Count}";
+
+        if (dryRun)
+        {
+            result.Success = true;
+            result.Message = $"Dry-run OK: {cabChanges.Count} changes for {dateRange}";
+            _auditLog?.Log(new AuditLogEntry
+            {
+                EventType = AuditEventTypes.EmailSent,
+                Username = triggeredBy,
+                IpAddress = "system",
+                Details = $"CAB weekly email dry-run | To={string.Join(", ", result.To)} | Count={cabChanges.Count} | Range={dateRange}",
+                Success = true
+            });
+            return result;
+        }
+
+        var encodedSubject =
+            "=?UTF-8?B?" +
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(subject)) +
+            "?=";
+
+        SendCabEmailWithAttachment(
+            subject: encodedSubject,
+            body: body,
+            excelBytes: excelBytes ?? Array.Empty<byte>(),
+            fileName: fileName,
+            toAddresses: result.To,
+            ccAddresses: result.Cc);
+
+        result.Success = true;
+        result.Message = $"CAB weekly email sent for {dateRange} ({cabChanges.Count} changes)";
+        return result;
+    }
+
+    private static List<ChangeItem> LoadCabChangesForEmail(DateTime from, DateTime to)
+    {
+        if (!System.IO.File.Exists(AGGREGATED_CHANGES_PATH))
+            return new List<ChangeItem>();
+
+        var json = System.IO.File.ReadAllText(AGGREGATED_CHANGES_PATH, Encoding.UTF8);
+        var allChanges = JsonSerializer.Deserialize<List<ChangeItem>>(json,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? new List<ChangeItem>();
+
+        return allChanges.Where(c => IsCabChangeInRange(c, from, to))
+            .OrderBy(c => StaticTryParseDate(StaticGetEffectiveStartTime(c)) ?? DateTime.MaxValue)
+            .ToList();
+    }
+
+    private static bool IsCabChangeInRange(ChangeItem c, DateTime from, DateTime to)
+    {
+        var s = (c.Status ?? "").ToLower().Trim();
+        if (s is "cancelled" or "canceled" or "בוטל" or "pending" or "ממתין" or "rejected")
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(c.ManualCabDate))
+        {
+            var manualDate = StaticTryParseDate(c.ManualCabDate);
+            if (manualDate.HasValue && manualDate.Value >= from && manualDate.Value <= to)
+                return true;
+        }
+
+        var needCabVal = (c.NeedCab ?? "").ToLower().Trim();
+        bool isCab = needCabVal is "cab" or "yes" or "כן";
+
+        bool cabThisWeek = false;
+        if (isCab && !string.IsNullOrEmpty(c.CabDate))
+        {
+            var cabDateObj = StaticTryParseDate(c.CabDate);
+            if (cabDateObj.HasValue)
+                cabThisWeek = cabDateObj.Value >= from && cabDateObj.Value <= to;
+        }
+
+        var startDate = StaticTryParseDate(StaticGetEffectiveStartTime(c));
+        bool activityThisWeek =
+            startDate.HasValue &&
+            startDate.Value >= from &&
+            startDate.Value <= to;
+
+        return cabThisWeek || activityThisWeek;
     }
 
     private static void SendCabReminderEmail(
@@ -2689,55 +2801,10 @@ public class ChangesController : Controller
             if (!System.IO.File.Exists(AGGREGATED_CHANGES_PATH))
                 return Json(new { success = false, message = "קובץ שינויים לא נמצא" });
 
-            string json = System.IO.File.ReadAllText(
-                AGGREGATED_CHANGES_PATH, Encoding.UTF8);
-
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            };
-
-            var allChanges = JsonSerializer
-                .Deserialize<List<ChangeItem>>(json, options)
-                ?? new List<ChangeItem>();
-
             var (nextSunday, sundayAfterNext) = GetCurrentCabDateRange();
 
-            // *** סינון זהה ל-BuildCabExcelBytes ***
-            var cabChanges = allChanges.Where(c =>
-            {
-                // דלג על מבוטלים
-                var s = (c.Status ?? "").ToLower().Trim();
-                if (s == "cancelled" || s == "canceled" || s == "בוטל")
-                    return false;
-
-                // בדוק needCab
-                var needCabVal = (c.NeedCab ?? "").ToLower().Trim();
-                bool isCab = needCabVal == "cab"  ||
-                            needCabVal == "yes"  ||
-                            needCabVal == "כן";
-
-                // בדוק CAB Date
-                bool cabThisWeek = false;
-                if (isCab && !string.IsNullOrEmpty(c.CabDate))
-                {
-                    var cabDateObj = StaticTryParseDate(c.CabDate);
-                    if (cabDateObj.HasValue)
-                        cabThisWeek = cabDateObj.Value >= nextSunday &&
-                                    cabDateObj.Value <= sundayAfterNext;
-                }
-
-                // בדוק תאריך פעילות
-                string startStr  = StaticGetEffectiveStartTime(c);
-                var    startDate = StaticTryParseDate(startStr);
-                bool   activityThisWeek =
-                    startDate.HasValue &&
-                    startDate.Value >= nextSunday &&
-                    startDate.Value <= sundayAfterNext;
-
-                return cabThisWeek || activityThisWeek;
-
-            }).ToList();
+            // Same filter as the CAB dashboard tab and Thursday email attachment.
+            var cabChanges = LoadCabChangesForEmail(nextSunday, sundayAfterNext);
 
             // מיון לפי תאריך
             cabChanges = cabChanges
@@ -2785,51 +2852,13 @@ public class ChangesController : Controller
                 PropertyNameCaseInsensitive = true
             };
 
-            var allChanges = JsonSerializer
-                .Deserialize<List<ChangeItem>>(json, options)
-                ?? new List<ChangeItem>();
-
             var (nextSunday, sundayAfterNext) = GetCurrentCabDateRange();
 
             Console.WriteLine(
                 $"[ThursdayCabEmail] CAB range: " +
                 $"{nextSunday:dd/MM/yyyy} - {sundayAfterNext:dd/MM/yyyy}");
 
-            // *** סנן שינויים רלוונטיים ל-CAB ***
-            var cabChanges = allChanges.Where(c =>
-            {
-                // דלג על מבוטלים
-                var s = (c.Status ?? "").ToLower().Trim();
-                if (s == "cancelled" || s == "canceled" || s == "בוטל")
-                    return false;
-
-                // בדוק needCab
-                var needCabVal = (c.NeedCab ?? "").ToLower().Trim();
-                bool isCab = needCabVal == "cab"  ||
-                            needCabVal == "yes"  ||
-                            needCabVal == "כן";
-
-                // בדוק CAB Date
-                bool cabThisWeek = false;
-                if (isCab && !string.IsNullOrEmpty(c.CabDate))
-                {
-                    var cabDateObj = StaticTryParseDate(c.CabDate);
-                    if (cabDateObj.HasValue)
-                        cabThisWeek = cabDateObj.Value >= nextSunday &&
-                                    cabDateObj.Value <=  sundayAfterNext;
-                }
-
-                // בדוק תאריך פעילות
-                string startStr   = StaticGetEffectiveStartTime(c);
-                var    startDate  = StaticTryParseDate(startStr);
-                bool   activityThisWeek =
-                    startDate.HasValue &&
-                    startDate.Value >= nextSunday &&
-                    startDate.Value <=  sundayAfterNext;
-
-                return cabThisWeek || activityThisWeek;
-
-            }).ToList();
+            var cabChanges = LoadCabChangesForEmail(nextSunday, sundayAfterNext);
 
             if (!cabChanges.Any())
             {
@@ -4140,6 +4169,72 @@ public class ChangesController : Controller
             "</body></html>";
     }
 
+    [HttpGet]
+    public IActionResult GetThursdayCabEmailConfig()
+    {
+        if (!CanManageThursdayCabEmail())
+            return Json(new { success = false, message = "אין הרשאה" });
+
+        return Json(new { success = true, config = LoadThursdayCabEmailConfig() });
+    }
+
+    [HttpPost]
+    public IActionResult UpdateThursdayCabEmailConfig([FromBody] ThursdayCabEmailConfig config)
+    {
+        if (!User.IsInRole("Admin"))
+            return Json(new { success = false, message = "אין הרשאה" });
+        if (config == null)
+            return Json(new { success = false, message = "נתונים חסרים" });
+
+        SaveThursdayCabEmailConfig(config);
+        _auditLog?.Log(new AuditLogEntry
+        {
+            EventType = AuditEventTypes.PermissionsChanged,
+            Username = User.Identity?.Name ?? "system",
+            IpAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "",
+            Details = $"Thursday CAB email config updated | To={string.Join(", ", config.To ?? new List<string>())}",
+            Success = true
+        });
+        return Json(new { success = true, config });
+    }
+
+    [HttpPost]
+    public IActionResult SendThursdayCabEmailNow(bool dryRun = true)
+    {
+        if (!CanManageThursdayCabEmail())
+            return Json(new { success = false, message = "אין הרשאה" });
+
+        try
+        {
+            var result = SendThursdayCabReport(dryRun, User.Identity?.Name ?? "manual");
+            return Json(new
+            {
+                success = result.Success,
+                message = result.Message,
+                dryRun = result.DryRun,
+                dateRange = result.DateRange,
+                changeCount = result.ChangeCount,
+                changeNumbers = result.ChangeNumbers,
+                to = result.To,
+                cc = result.Cc,
+                attachmentName = result.AttachmentName,
+                attachmentBytes = result.AttachmentBytes
+            });
+        }
+        catch (Exception ex)
+        {
+            _auditLog?.Log(new AuditLogEntry
+            {
+                EventType = AuditEventTypes.EmailFailed,
+                Username = User.Identity?.Name ?? "manual",
+                IpAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "",
+                Details = $"CAB weekly email manual send failed | DryRun={dryRun} | Error={ex.Message}",
+                Success = false
+            });
+            return Json(new { success = false, message = ex.Message });
+        }
+    }
+
 }
 
 public class ChangeItem
@@ -4338,4 +4433,32 @@ public class PreActivityReminderRequest
     public string System         { get; set; } = string.Empty;
     public string ExecutingTeam  { get; set; } = string.Empty;
     public string Link           { get; set; } = string.Empty;
+}
+
+public class ThursdayCabEmailConfig
+{
+    public bool Enabled { get; set; } = true;
+    public string DayOfWeek { get; set; } = "Thursday";
+    public int Hour { get; set; } = 11;
+    public int Minute { get; set; } = 5;
+    public List<string> To { get; set; } = new() { "talyoh@menoramivt.net" };
+    public List<string> Cc { get; set; } = new() { "lirongo@menoramivt.co.il" };
+    public bool AttachReport { get; set; } = true;
+    public bool SkipIfNoChanges { get; set; } = false;
+    public string SubjectTemplate { get; set; } = "דוח CAB שבועי - {dateRange}";
+    public List<string> AllowedRoles { get; set; } = new() { "Admin", "NOC" };
+}
+
+public class ThursdayCabSendResult
+{
+    public bool Success { get; set; }
+    public bool DryRun { get; set; }
+    public string Message { get; set; } = "";
+    public string DateRange { get; set; } = "";
+    public int ChangeCount { get; set; }
+    public List<string> ChangeNumbers { get; set; } = new();
+    public List<string> To { get; set; } = new();
+    public List<string> Cc { get; set; } = new();
+    public string? AttachmentName { get; set; }
+    public int AttachmentBytes { get; set; }
 }

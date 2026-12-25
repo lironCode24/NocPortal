@@ -524,6 +524,34 @@ public class MessagesController : Controller
         }
     }
 
+    [HttpGet]
+    public IActionResult GetShiftSummaryConfig()
+    {
+        try
+        {
+            return Json(new { success = true, config = LoadShiftSummaryConfig() });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message, config = DefaultShiftSummaryConfig() });
+        }
+    }
+
+    [HttpGet]
+    public IActionResult GetOpenAlertsForShift()
+    {
+        try
+        {
+            var config = LoadShiftSummaryConfig();
+            var alerts = LoadOpenAlertsForShift(config);
+            return Json(new { success = true, alerts, count = alerts.Count });
+        }
+        catch (Exception ex)
+        {
+            return Json(new { success = false, error = ex.Message, alerts = new List<object>() });
+        }
+    }
+
     [HttpPost]
     public IActionResult AddMessage([FromBody] MessageRequest request)
     {
@@ -533,6 +561,10 @@ public class MessagesController : Controller
             {
                 return Json(new { success = false, error = "כותרת ותוכן הודעה נדרשים" });
             }
+
+            var shiftError = ValidateShiftSummaryRequest(request);
+            if (!string.IsNullOrEmpty(shiftError))
+                return Json(new { success = false, error = shiftError });
 
             // Create base message object with new ID
             string newMessageId = Guid.NewGuid().ToString();
@@ -798,6 +830,8 @@ public class MessagesController : Controller
                     newMessage["specialActions"] = request.SpecialActions;
                     newMessage["generalInfo"] = request.GeneralInfo;
                     newMessage["openItems"] = request.OpenItems;
+                    if (request.OpenAlertUpdates != null)
+                        newMessage["openAlertUpdates"] = request.OpenAlertUpdates;
                     
                     if (request.DailyTasksSummary != null)
                     {
@@ -1305,6 +1339,10 @@ public class MessagesController : Controller
     {
         try
         {
+            var shiftError = ValidateShiftSummaryRequest(request);
+            if (!string.IsNullOrEmpty(shiftError))
+                return Json(new { success = false, error = shiftError });
+
             if (string.IsNullOrEmpty(request.Id) || string.IsNullOrEmpty(request.Title))
             {
                 return Json(new { success = false, error = "מזהה וכותרת נדרשים" });
@@ -1545,6 +1583,8 @@ public class MessagesController : Controller
                             updatedMessage["specialActions"] = request.SpecialActions;
                             updatedMessage["generalInfo"] = request.GeneralInfo;
                             updatedMessage["openItems"] = request.OpenItems;
+                            if (request.OpenAlertUpdates != null)
+                                updatedMessage["openAlertUpdates"] = request.OpenAlertUpdates;
                             if (request.DailyTasksSummary != null)
                             {
                                 updatedMessage["dailyTasksSummary"] = request.DailyTasksSummary;
@@ -6974,8 +7014,221 @@ public class MessagesController : Controller
             {
                 throw new Exception($"שגיאה בכתיבה לקובץ: {ex.Message}");
             }
-        }
     }
+
+    private static readonly string ShiftSummaryConfigPath =
+        PortalPaths.UnderFiles(@"shift_summary_config.json");
+
+    private static readonly string AlertsCachePath =
+        PortalPaths.UnderFiles(@"alerts_cache.json");
+
+    private Dictionary<string, object> DefaultShiftSummaryConfig()
+    {
+        return new Dictionary<string, object>
+        {
+            ["version"] = 1,
+            ["fields"] = new object[]
+            {
+                new { key = "incidents", inputId = "incidentsInput", label = "תקלות במשמרת", required = false, minLength = 0 },
+                new { key = "openAlerts", inputId = "openAlertsInput", label = "התראות פתוחות מהמשמרת", required = false, minLength = 0 },
+                new { key = "specialActions", inputId = "specialActionsInput", label = "פעולות מיוחדות", required = false, minLength = 0 },
+                new { key = "generalInfo", inputId = "generalInfoInput", label = "מידע כללי", required = false, minLength = 0 },
+                new { key = "openItems", inputId = "openItemsInput", label = "דברים פתוחים ממשמרות קודמות", required = false, minLength = 0 }
+            },
+            ["openAlerts"] = new
+            {
+                pullFromShift = true,
+                requireUpdatePerAlert = true,
+                requireStatusPerAlert = true,
+                updateMinLength = 2,
+                statusOptions = new[] { "עדיין פתוחה", "בטיפול", "נסגרה", "הועברה למשמרת הבאה" }
+            }
+        };
+    }
+
+    private JsonElement LoadShiftSummaryConfig()
+    {
+        if (!System.IO.File.Exists(ShiftSummaryConfigPath))
+        {
+            var fallback = JsonSerializer.Serialize(DefaultShiftSummaryConfig());
+            return JsonSerializer.Deserialize<JsonElement>(fallback);
+        }
+
+        var json = System.IO.File.ReadAllText(ShiftSummaryConfigPath, Encoding.UTF8);
+        return JsonSerializer.Deserialize<JsonElement>(json);
+    }
+
+    private List<Dictionary<string, string>> LoadOpenAlertsForShift(JsonElement config)
+    {
+        var result = new List<Dictionary<string, string>>();
+        if (!System.IO.File.Exists(AlertsCachePath))
+            return result;
+
+        var json = System.IO.File.ReadAllText(AlertsCachePath, Encoding.UTF8);
+        if (string.IsNullOrWhiteSpace(json))
+            return result;
+
+        using var doc = JsonDocument.Parse(json);
+        JsonElement alertsEl = doc.RootElement;
+        if (alertsEl.ValueKind == JsonValueKind.Object)
+        {
+            if (alertsEl.TryGetProperty("alerts", out var nested))
+                alertsEl = nested;
+            else if (alertsEl.TryGetProperty("Alerts", out var nestedPascal))
+                alertsEl = nestedPascal;
+        }
+
+        if (alertsEl.ValueKind != JsonValueKind.Array)
+            return result;
+
+        var openValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "open", "opened", "assigned", "assign", "in progress", "acknowledged",
+            "ack", "OPEN", "ACK", "ASSIGN",
+            "פתוח", "פתוחה", "בטיפול"
+        };
+
+        if (config.ValueKind == JsonValueKind.Object &&
+            config.TryGetProperty("openAlerts", out var openCfg) &&
+            openCfg.TryGetProperty("openStatusValues", out var statusArr) &&
+            statusArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in statusArr.EnumerateArray())
+            {
+                var val = item.GetString();
+                if (!string.IsNullOrWhiteSpace(val))
+                    openValues.Add(val);
+            }
+        }
+
+        foreach (var alert in alertsEl.EnumerateArray())
+        {
+            if (alert.ValueKind != JsonValueKind.Object)
+                continue;
+
+            var status = ReadAlertProp(alert, "status", "Status", "state", "State");
+            var closed = ReadAlertProp(alert, "closed", "Closed", "isClosed");
+            bool isClosed = string.Equals(status, "CLOSED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "BLACKOUT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(closed, "true", StringComparison.OrdinalIgnoreCase);
+            bool isOpen = !isClosed && (string.IsNullOrWhiteSpace(status)
+                || openValues.Contains(status.Trim())
+                || status.IndexOf("open", StringComparison.OrdinalIgnoreCase) >= 0
+                || status.Contains("פתוח"));
+
+            if (!isOpen)
+                continue;
+
+            var id = ReadAlertProp(alert, "id", "Id", "alertId", "AlertId", "eventId", "_id");
+            var title = ReadAlertProp(alert, "title", "Title", "name", "Name", "message", "Message", "msg", "alert", "Alert");
+            var severity = ReadAlertProp(alert, "severity", "Severity", "priority", "Priority");
+            var system = ReadAlertProp(alert, "system", "System", "host", "Host", "hostname", "Hostname", "mx_host", "ci", "CI");
+
+            if (string.IsNullOrWhiteSpace(id))
+                id = Guid.NewGuid().ToString("N");
+            if (string.IsNullOrWhiteSpace(title))
+                title = id;
+
+            result.Add(new Dictionary<string, string>
+            {
+                ["id"] = id,
+                ["title"] = title,
+                ["status"] = status ?? "",
+                ["severity"] = severity ?? "",
+                ["system"] = system ?? ""
+            });
+        }
+
+        return result;
+    }
+
+    private static string ReadAlertProp(JsonElement alert, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (alert.TryGetProperty(name, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.String)
+                    return prop.GetString() ?? "";
+                if (prop.ValueKind == JsonValueKind.Number || prop.ValueKind == JsonValueKind.True || prop.ValueKind == JsonValueKind.False)
+                    return prop.ToString();
+            }
+        }
+        return "";
+    }
+
+    private string? ValidateShiftSummaryRequest(MessageRequest request)
+    {
+        if (request == null)
+            return null;
+        if (!string.Equals(request.Category, "סיכומי משמרת", StringComparison.Ordinal))
+            return null;
+
+        JsonElement config;
+        try { config = LoadShiftSummaryConfig(); }
+        catch { return null; }
+
+        if (config.ValueKind == JsonValueKind.Object &&
+            config.TryGetProperty("fields", out var fields) &&
+            fields.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var field in fields.EnumerateArray())
+            {
+                var key = field.TryGetProperty("key", out var keyEl) ? keyEl.GetString() : "";
+                var required = field.TryGetProperty("required", out var reqEl) && reqEl.ValueKind == JsonValueKind.True;
+                var minLength = field.TryGetProperty("minLength", out var minEl) && minEl.TryGetInt32(out var minVal) ? minVal : 0;
+                var label = field.TryGetProperty("label", out var labelEl) ? labelEl.GetString() : key;
+                var value = key switch
+                {
+                    "incidents" => request.Incidents,
+                    "openAlerts" => request.OpenAlerts,
+                    "specialActions" => request.SpecialActions,
+                    "generalInfo" => request.GeneralInfo,
+                    "openItems" => request.OpenItems,
+                    _ => null
+                } ?? "";
+
+                if (required && string.IsNullOrWhiteSpace(value))
+                    return $"שדה חובה חסר בסיכום משמרת: {label}";
+                if (minLength > 0 && value.Trim().Length < minLength)
+                    return $"שדה {label} חייב להכיל לפחות {minLength} תווים";
+            }
+        }
+
+        bool requireUpdate = true;
+        bool requireStatus = true;
+        int updateMinLength = 2;
+        if (config.ValueKind == JsonValueKind.Object &&
+            config.TryGetProperty("openAlerts", out var oaCfg))
+        {
+            if (oaCfg.TryGetProperty("requireUpdatePerAlert", out var ru) && ru.ValueKind == JsonValueKind.False)
+                requireUpdate = false;
+            if (oaCfg.TryGetProperty("requireStatusPerAlert", out var rs) && rs.ValueKind == JsonValueKind.False)
+                requireStatus = false;
+            if (oaCfg.TryGetProperty("updateMinLength", out var um) && um.TryGetInt32(out var umVal))
+                updateMinLength = umVal;
+        }
+
+        var openAlerts = LoadOpenAlertsForShift(config);
+        if (openAlerts.Count == 0)
+            return null;
+
+        var updates = request.OpenAlertUpdates ?? new List<ShiftOpenAlertUpdate>();
+        foreach (var alert in openAlerts)
+        {
+            var match = updates.FirstOrDefault(u =>
+                string.Equals(u.AlertId, alert["id"], StringComparison.OrdinalIgnoreCase));
+            if (match == null)
+                return $"חובה לתעד סטטוס/עדכון להתראה הפתוחה: {alert["title"]}";
+            if (requireStatus && string.IsNullOrWhiteSpace(match.Status))
+                return $"חובה לבחור סטטוס להתראה הפתוחה: {alert["title"]}";
+            if (requireUpdate && (match.Update ?? "").Trim().Length < updateMinLength)
+                return $"חובה לרשום עדכון להתראה הפתוחה: {alert["title"]}";
+        }
+
+        return null;
+    }
+}
 
 public class AddEmailMappingsRequest
 {
@@ -6991,7 +7244,7 @@ public class EmailMapping
 public class AlertItem
 {
     public string Text { get; set; }
-    public string ImagePath { get; set; }
+    public string? ImagePath { get; set; }
 }
 
 public class MessageRequest
@@ -7020,6 +7273,7 @@ public class MessageRequest
     public string OpenItems { get; set; }
     public List<string> Attachments { get; set; } // קבצים מצורפים לסיכומי משמרת
     public List<AlertItem> AlertItems { get; set; }
+    public List<ShiftOpenAlertUpdate> OpenAlertUpdates { get; set; }
     public object DailyTasksSummary { get; set; }
 
     public EntryPermitData EntryPermitData { get; set; }
@@ -7111,6 +7365,16 @@ public class ShiftSummaryMessage : BaseMessage
     public string GeneralInfo { get; set; } // מידע כללי
     public string OpenItems { get; set; } // דברים פתוחים ממשמרות קודמות
     public List<string> Attachments { get; set; } // קבצים מצורפים
+    public List<ShiftOpenAlertUpdate> OpenAlertUpdates { get; set; }
+}
+
+public class ShiftOpenAlertUpdate
+{
+    public string AlertId { get; set; }
+    public string Title { get; set; }
+    public string Status { get; set; }
+    public string Update { get; set; }
+    public string ImagePath { get; set; }
 }
 
 // כללי - נשאר כמו היום

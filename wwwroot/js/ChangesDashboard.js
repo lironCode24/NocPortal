@@ -420,6 +420,19 @@ class ChangesDashboard {
                     ` : ''}
 
                     ${this._canViewCab() ? `
+                    <button class="cd-prepare-cab-btn" id="cdThursdayCabDryRunBtn"
+                        title="בדיקת שליחת דוח CAB בלי לשלוח מייל">
+                        <i class="fas fa-vial"></i>
+                        Dry-run CAB
+                    </button>
+                    <button class="cd-prepare-cab-btn" id="cdThursdayCabSendBtn"
+                        title="שלח עכשיו את דוח ה-CAB עם הקובץ המצורף">
+                        <i class="fas fa-paper-plane"></i>
+                        שלח דוח CAB
+                    </button>
+                    ` : ''}
+
+                    ${this._canViewCab() ? `
                     <button class="cd-global-refresh-btn" id="cdGlobalRefreshBtn"
                         title="רענן נתונים מהשרת">
                         <i class="fas fa-sync-alt"></i>
@@ -657,6 +670,15 @@ class ChangesDashboard {
                 }
             }
         });
+
+        const thursdayDryRunBtn = document.getElementById('cdThursdayCabDryRunBtn');
+        if (thursdayDryRunBtn) {
+            thursdayDryRunBtn.addEventListener('click', () => this._sendThursdayCabEmail(true));
+        }
+        const thursdaySendBtn = document.getElementById('cdThursdayCabSendBtn');
+        if (thursdaySendBtn) {
+            thursdaySendBtn.addEventListener('click', () => this._sendThursdayCabEmail(false));
+        }
 
         const prepareCabBtn = document.getElementById('cdPrepareCabBtn');
         if (prepareCabBtn) {
@@ -26150,5 +26172,23 @@ ${domainTableHtml}
     }
             `;
         document.head.appendChild(style);
+    }
+
+    async _sendThursdayCabEmail(dryRun) {
+        try {
+            const res = await fetch(`/Changes/SendThursdayCabEmailNow?dryRun=${dryRun ? 'true' : 'false'}`, {
+                method: 'POST',
+                credentials: 'include'
+            });
+            const data = await res.json();
+            if (!data.success) {
+                this._showErrorIndicator(data.message || 'שליחת דוח CAB נכשלה');
+                return;
+            }
+            const summary = `${data.message || ''} | ${data.changeCount || 0} שינויים | ${(data.to || []).join(', ')}`;
+            alert(summary);
+        } catch (err) {
+            this._showErrorIndicator('שגיאה בשליחת דוח CAB: ' + err.message);
+        }
     }
 }

@@ -36168,3 +36168,52 @@ details[open] > summary .chevron-icon {
     line-height: 1;
     color: #333;
 }
+
+.shift-open-alerts-checklist {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 280px;
+    overflow: auto;
+    padding: 8px;
+    border: 1px solid #dbe3f0;
+    border-radius: 10px;
+    background: #f8fafc;
+}
+.shift-open-alert-row {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.4fr) 160px minmax(180px, 1.6fr) 150px;
+    gap: 8px;
+    align-items: start;
+    padding: 8px;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+}
+.shift-open-alert-title {
+    overflow-wrap: anywhere;
+}
+.shift-open-alert-row .alert-image-container {
+    width: 100%;
+}
+.shift-open-alert-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.82rem;
+}
+.shift-open-alerts-empty,
+.shift-open-alerts-loading {
+    color: #64748b;
+    font-size: 0.85rem;
+    padding: 8px;
+}
+@media (max-width: 900px) {
+    .shift-open-alert-row {
+        grid-template-columns: minmax(0, 1fr) 150px;
+    }
+    .shift-open-alert-meta,
+    .shift-open-alert-row .shift-open-alert-update {
+        grid-column: 1 / -1;
+    }
+}

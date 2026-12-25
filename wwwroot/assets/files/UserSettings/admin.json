@@ -43,20 +43,20 @@
     "searchTerm": "",
     "sortColumn": null,
     "sortDirection": "asc",
-    "timestamp": "2026-12-03T10:32:05.720Z"
+    "timestamp": "2026-12-25T15:05:08.940Z"
   },
   "sectionStates": {
-    "shifts": true,
+    "shifts": false,
     "employeeTasks": true,
     "phoneDirectory": false,
     "activityManagement": false,
     "procedures": false,
-    "messages": false,
+    "messages": true,
     "dailyTasks": false,
-    "teamLinks": false,
-    "datacenter": false,
-    "alerts": false,
-    "changes": false
+    "teamLinks": true,
+    "datacenter": true,
+    "alerts": true,
+    "changes": true
   },
   "dashboardColorTheme": "dark",
   "noc-sections-default-order": {
@@ -172,56 +172,9 @@
     "ASSIGN"
   ],
   "alertsKnownIds": [
-    "8a7956348a6a457b",
-    "8e81595c6eb7479f",
-    "63929c1cefa64fa0",
-    "eeb0c9ee8dec4dd7",
-    "9c4d7ef55f464293",
-    "8d4fd44d2b2840d5",
-    "06488968b29f42f9",
-    "1f5bfd6398db4254",
-    "e39e0895253d4925",
-    "b74df55f04324e0b",
-    "aca3af388a694737",
-    "2dd58ec5b9da42c6",
-    "ce9c0c781dd749fc",
-    "036bc604cdde4e11",
-    "f3fb20e3383a48ec",
-    "eb45773c075e4d44",
-    "55848f8d722a452d",
-    "1d2c28a61ab54581",
-    "195bbfb6c31b4d41",
-    "7094e9d95f2e480f",
-    "118ba1172f1746f0",
-    "f4209614395d4ee4",
-    "716b6de3ab9c426e",
-    "a6f427d00a6847a3",
-    "03adebbc96774318",
-    "75519bcfc02a4d24",
-    "0207fbace6a3493b",
-    "a523c002bbc341fa",
-    "20e5c61a7ff54ae9",
-    "42d9f167e44943cb",
-    "540af1fe71044867",
-    "e3a4a951bec14a62",
-    "db0f27fbacf946d7",
-    "0794e84bf3104d01",
-    "5f45c04d19204c29",
-    "c743a42fea424af7",
-    "d35a5054aeb54521",
-    "81c755622a7c46a0",
-    "02b9275bad224a7d",
-    "9a7f88a71de5487a",
-    "a2d029e7f8b843d4",
-    "e5210ea631214dcc",
-    "dc97a9ad49544366",
-    "b394d152d1c14016",
-    "0f38fe2baeb741df",
-    "222e2f5c477f45ee",
-    "2e199f069fe54036",
-    "1a3fe2e5adf940d0",
-    "d525b725e1e947ee",
-    "3455fbc6276749a9"
+    "ALT-1001",
+    "ALT-1002",
+    "ALT-0999"
   ],
   "alertsProcedurePopupShown": [
     "1f5bfd6398db4254",
@@ -2581,5 +2534,29 @@
       "fromFileCache": true
     }
   },
-  "rackMetricsDashboard_cacheTime": 1794068957521
+  "rackMetricsDashboard_cacheTime": 1794068957521,
+  "srvFilters_v1": {
+    "environment": "all",
+    "isVirtual": "all",
+    "systemStatus": "all",
+    "isHealthy": "all",
+    "department": "all",
+    "team": "all",
+    "os": "all",
+    "bigfixStatus": "all",
+    "systemName": "all",
+    "systemManager": "all",
+    "bootType": "all",
+    "domain": "all",
+    "canShutdown": "all",
+    "shutdownStatus": "all",
+    "catalogNumber": "all",
+    "isHidden": "all"
+  },
+  "srvSort_v1": {
+    "col": "name",
+    "dir": "asc"
+  },
+  "srvView_v1": "table",
+  "srvPageSize_v1": 50
 }

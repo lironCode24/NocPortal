@@ -1,0 +1,196 @@
+﻿{
+  "Version": "1.0",
+  "LastUpdated": "2026-12-25 16:40",
+  "UpdatedBy": "admin",
+  "Columns": [
+    {
+      "Key": "name",
+      "Label": "?? ???",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 0,
+      "Width": null
+    },
+    {
+      "Key": "scannedVia",
+      "Label": "????? IP",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 1,
+      "Width": null
+    },
+    {
+      "Key": "environment",
+      "Label": "?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 2,
+      "Width": null
+    },
+    {
+      "Key": "isVirtual",
+      "Label": "???",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 3,
+      "Width": null
+    },
+    {
+      "Key": "os",
+      "Label": "?? ?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 4,
+      "Width": null
+    },
+    {
+      "Key": "systemName",
+      "Label": "?? ?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 5,
+      "Width": null
+    },
+    {
+      "Key": "catalogNumber",
+      "Label": "??? ?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 6,
+      "Width": null
+    },
+    {
+      "Key": "systemStatus",
+      "Label": "?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 7,
+      "Width": null
+    },
+    {
+      "Key": "systemManager",
+      "Label": "???? ?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 8,
+      "Width": null
+    },
+    {
+      "Key": "team",
+      "Label": "????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 9,
+      "Width": null
+    },
+    {
+      "Key": "department",
+      "Label": "?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 10,
+      "Width": null
+    },
+    {
+      "Key": "domain",
+      "Label": "????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 11,
+      "Width": null
+    },
+    {
+      "Key": "bootType",
+      "Label": "?? ?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 12,
+      "Width": null
+    },
+    {
+      "Key": "canShutdown",
+      "Label": "???",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 13,
+      "Width": null
+    },
+    {
+      "Key": "ShutdownStatus",
+      "Label": "???",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 14,
+      "Width": null
+    },
+    {
+      "Key": "site",
+      "Label": "???",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 15,
+      "Width": null
+    },
+    {
+      "Key": "isHealthy",
+      "Label": "??????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 16,
+      "Width": null
+    },
+    {
+      "Key": "notes",
+      "Label": "?????",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 17,
+      "Width": null
+    },
+    {
+      "Key": "bigfixStatus",
+      "Label": "Updates",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 18,
+      "Width": null
+    },
+    {
+      "Key": "bigfixDate",
+      "Label": "bigfixDate",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 19,
+      "Width": null
+    },
+    {
+      "Key": "ping",
+      "Label": "PING",
+      "DefaultVisible": true,
+      "AlwaysVisible": false,
+      "CanReorder": true,
+      "SortOrder": 20,
+      "Width": null
+    }
+  ]
+}

@@ -37,6 +37,12 @@ public class UserSettingsController : ControllerBase
         return "anonymous";
     }
 
+    private bool IsGuestUser()
+    {
+        return User?.Identity?.IsAuthenticated != true
+            || string.IsNullOrWhiteSpace(User?.Identity?.Name);
+    }
+
     // ── טען את כל ההגדרות ──
     [HttpGet("GetAll")]
     public IActionResult GetAll()
@@ -44,6 +50,19 @@ public class UserSettingsController : ControllerBase
         try
         {
             var userId = GetCurrentUserId();
+
+            // Guest / anonymous sessions must not hydrate persisted dashboard filters.
+            if (IsGuestUser())
+            {
+                return Ok(new
+                {
+                    success = true,
+                    userId = "anonymous",
+                    isGuest = true,
+                    settings = new Dictionary<string, object>()
+                });
+            }
+
             var filePath = GetUserFilePath(userId);
 
             Dictionary<string, object> settings;
@@ -64,6 +83,7 @@ public class UserSettingsController : ControllerBase
             {
                 success = true,
                 userId = userId,
+                isGuest = false,
                 settings = settings
             });
         }
@@ -89,6 +109,16 @@ public class UserSettingsController : ControllerBase
                     success = false,
                     error = "נתונים חסרים"
                 });
+
+            if (IsGuestUser())
+            {
+                return Ok(new
+                {
+                    success = true,
+                    skipped = true,
+                    reason = "guest"
+                });
+            }
 
             var userId = GetCurrentUserId();
             var filePath = GetUserFilePath(userId);
@@ -156,6 +186,11 @@ public class UserSettingsController : ControllerBase
                     success = false,
                     error = "מפתח חסר"
                 });
+
+            if (IsGuestUser())
+            {
+                return Ok(new { success = true, skipped = true, reason = "guest" });
+            }
 
             var userId = GetCurrentUserId();
             var filePath = GetUserFilePath(userId);

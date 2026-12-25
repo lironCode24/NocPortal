@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "notes": "Field rules are intentionally config-driven so the team can finalize required fields without code changes.",
+  "fields": [
+    {
+      "key": "incidents",
+      "inputId": "incidentsInput",
+      "label": "תקלות במשמרת",
+      "required": false,
+      "minLength": 0
+    },
+    {
+      "key": "openAlerts",
+      "inputId": "openAlertsInput",
+      "label": "התראות פתוחות מהמשמרת",
+      "required": false,
+      "minLength": 0
+    },
+    {
+      "key": "specialActions",
+      "inputId": "specialActionsInput",
+      "label": "פעולות מיוחדות",
+      "required": false,
+      "minLength": 0
+    },
+    {
+      "key": "generalInfo",
+      "inputId": "generalInfoInput",
+      "label": "מידע כללי",
+      "required": false,
+      "minLength": 0
+    },
+    {
+      "key": "openItems",
+      "inputId": "openItemsInput",
+      "label": "דברים פתוחים ממשמרות קודמות",
+      "required": false,
+      "minLength": 0
+    }
+  ],
+  "openAlerts": {
+    "pullFromShift": true,
+    "requireUpdatePerAlert": true,
+    "requireStatusPerAlert": true,
+    "updateMinLength": 2,
+    "statusOptions": [
+      "עדיין פתוחה",
+      "בטיפול",
+      "נסגרה",
+      "הועברה למשמרת הבאה"
+    ],
+    "openStatusValues": [
+      "open",
+      "OPEN",
+      "ACK",
+      "ASSIGN",
+      "פתוח",
+      "פתוחה",
+      "assigned",
+      "ASSIGNED",
+      "in progress",
+      "In Progress",
+      "acknowledged"
+    ]
+  }
+}

@@ -317,5 +317,126 @@
     "IpAddress": "::1",
     "Details": "כניסה מוצלחת | Role: Admin",
     "Success": true
+  },
+  {
+    "Id": "ed63552b-de71-4182-b420-4070e45524c5",
+    "Timestamp": "2026-12-25T14:35:51.0611132Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
+  },
+  {
+    "Id": "1c20f2d1-4263-460e-992c-f3c126417dff",
+    "Timestamp": "2026-12-25T14:35:51.4729562Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "admin",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "CAB weekly email dry-run | To=talyoh@menoramivt.net | Count=0 | Range=27/12/2026 - 03/01/2027",
+    "Success": true
+  },
+  {
+    "Id": "a401d991-06aa-4a37-875b-3c90ee13e6f5",
+    "Timestamp": "2026-12-25T14:36:11.6900928Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
+  },
+  {
+    "Id": "134302d4-05bc-4fb0-ade1-22f26217742f",
+    "Timestamp": "2026-12-25T14:36:53.7886Z",
+    "EventType": "MESSAGE_ACKNOWLEDGED",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "אישור קריאת הודעה: חלון תחזוקה הלילה",
+    "Success": true
+  },
+  {
+    "Id": "d2479b92-a7f2-4f73-a801-9c60febd06b9",
+    "Timestamp": "2026-12-25T14:37:04.0063434Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל talyoh@menoramivt.co.il | סוג: MESSAGE_ACKNOWLEDGED | שגיאה: The operation has timed out.",
+    "Success": false
+  },
+  {
+    "Id": "330afee8-fff5-432d-8b0b-bfa906bbcacc",
+    "Timestamp": "2026-12-25T14:37:14.0458584Z",
+    "EventType": "EMAIL_FAILED",
+    "Username": "system",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "שליחה נכשלה אל lirongo@menoramivt.co.il | סוג: MESSAGE_ACKNOWLEDGED | שגיאה: The operation has timed out.",
+    "Success": false
+  },
+  {
+    "Id": "98269cf6-9d62-41b8-b21e-b4263b15e5ee",
+    "Timestamp": "2026-12-25T14:39:15.8722936Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
+  },
+  {
+    "Id": "52cc3ef6-7131-4a51-ac99-4f17480b7378",
+    "Timestamp": "2026-12-25T14:39:16.130512Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "admin",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "CAB weekly email dry-run | To=talyoh@menoramivt.net | Count=3 | Range=27/12/2026 - 03/01/2027",
+    "Success": true
+  },
+  {
+    "Id": "5f5a2a12-6fdb-413a-b901-9fd73c94bf4a",
+    "Timestamp": "2026-12-25T14:47:35.011627Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
+  },
+  {
+    "Id": "c299d8e3-bacb-4611-864f-6382e687cb57",
+    "Timestamp": "2026-12-25T14:48:01.6182894Z",
+    "EventType": "EMAIL_SENT",
+    "Username": "admin",
+    "UserId": "",
+    "PerformedBy": "",
+    "IpAddress": "system",
+    "Details": "CAB weekly email dry-run | To=talyoh@menoramivt.net | Count=0 | Range=27/12/2026 - 03/01/2027",
+    "Success": true
+  },
+  {
+    "Id": "e792ddbd-eb71-4549-85b7-48f5b6ed4c3b",
+    "Timestamp": "2026-12-25T14:48:07.0876041Z",
+    "EventType": "LOGOUT",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "יציאה מהמערכת",
+    "Success": true
   }
 ]

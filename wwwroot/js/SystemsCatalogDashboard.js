@@ -77,13 +77,18 @@ class SystemsCatalogDashboard {
             console.warn('AdminColumnManager not loaded yet');
         }
 
+        if (typeof userSettings?.initialize === 'function') {
+            await userSettings.initialize();
+        }
+        this._loadPreferences();
         this.addStyles();
         this.renderShell();
         this.bindEvents();
-        this._applyPendingFilter();
         await this._loadCurrentUser();
+        this._loadPreferences();
         await this._loadColumnDefinitionsFromServer();
         await this.loadData();
+        this._applyPendingFilter();
     }
 
     async _loadColumnDefinitionsFromServer() {
@@ -533,14 +538,19 @@ class SystemsCatalogDashboard {
 
         if (!catalogNumber) {
             try {
-                catalogNumber = sessionStorage.getItem('srv_pending_filter_catalogNumber');
-                if (catalogNumber) sessionStorage.removeItem('srv_pending_filter_catalogNumber');
+                catalogNumber = sessionStorage.getItem('srv_pending_filter_catalogNumber')
+                    || sessionStorage.getItem('sc_pending_filter_number');
             } catch (e) { }
         }
+        try {
+            sessionStorage.removeItem('srv_pending_filter_catalogNumber');
+            sessionStorage.removeItem('srv_pending_filter_systemName');
+            sessionStorage.removeItem('sc_pending_filter_number');
+            sessionStorage.removeItem('sc_pending_filter_name');
+        } catch (e) { }
 
         if (catalogNumber) {
-            this.filters.number = String(filterNumber);
-            this._savePreferences();
+            this.filters.number = String(catalogNumber);
             this.applyFiltersAndSort();
             this.renderContent();
             this.updateStats();
@@ -562,14 +572,15 @@ class SystemsCatalogDashboard {
         if (!systemName) {
             try {
                 systemName = sessionStorage.getItem('srv_pending_filter_systemName');
-                if (systemName) sessionStorage.removeItem('srv_pending_filter_systemName');
             } catch (e) { }
         }
+        try {
+            sessionStorage.removeItem('srv_pending_filter_systemName');
+        } catch (e) { }
 
         if (!systemName) return;
 
         this.filters.name = systemName;
-        this._savePreferences();
         this.applyFiltersAndSort();
         this.renderContent();
         this.updateStats();
@@ -9791,7 +9802,11 @@ class SystemsCatalogDashboard {
             };
 
             return `
-        <tr class="sc-gaps-tr" data-gap-type="${this.escHtml(g.gapType)}">
+        <tr class="sc-gaps-tr" data-gap-type="${this.escHtml(g.gapType)}"
+            data-search="${this.escHtml([
+                g.gapType, g.catalogNumber, g.catalogValue, g.serverValue,
+                (g.affectedServers || []).join(' ')
+            ].filter(Boolean).join(' ').toLowerCase())}">
             <td class="sc-gaps-td sc-gaps-td-type">
                 <span class="sc-gaps-type-badge"
                       style="color:${cfg.color};
@@ -9866,6 +9881,15 @@ class SystemsCatalogDashboard {
 
         container.innerHTML = `
 
+    <!-- ── חיפוש ── -->
+    <div class="sc-gaps-search-bar" style="padding:10px 16px;border-bottom:1px solid #1e1e3a">
+        <input id="scGapsSearch" class="sc-search-input" type="text"
+               placeholder="חיפוש לפי מספר קטלוג, שם מערכת, ערך או שרת..."
+               style="width:100%;padding:8px 12px;border-radius:8px;
+                      border:1px solid #2a2a4a;background:#0f0f1e;color:#ddd"/>
+        <div id="scGapsSearchCount" style="margin-top:6px;font-size:0.75rem;color:#888"></div>
+    </div>
+
     <!-- ── סיכום ── -->
     <div class="sc-gaps-summary-bar">
         <div class="sc-gaps-total-badge">
@@ -9935,25 +9959,48 @@ class SystemsCatalogDashboard {
         // ─── שמור נתונים לייצוא ───
         this._currentGaps = gaps;
         this._currentGapsData = data;
+        this._gapsTypeFilter = null;
+        this._gapsSearchTerm = '';
+
+        const searchInput = document.getElementById('scGapsSearch');
+        searchInput?.addEventListener('input', () => {
+            this._gapsSearchTerm = searchInput.value || '';
+            this._applyGapsFilters();
+        });
     }
 
     // ─── סנן טבלת פערים לפי סוג ──────────────────────────────────
     _filterGapsTable(gapType) {
+        this._gapsTypeFilter = gapType || null;
+        this._applyGapsFilters();
+    }
+
+    _applyGapsFilters() {
         const tbody = document.getElementById('scGapsTbody');
         if (!tbody) return;
 
+        const gapType = this._gapsTypeFilter;
+        const term = (this._gapsSearchTerm || '').trim().toLowerCase();
         const clearBtn = document.getElementById('scGapsClearFilter');
+        let visible = 0;
 
         tbody.querySelectorAll('tr.sc-gaps-tr').forEach(row => {
-            if (!gapType || row.dataset.gapType === gapType) {
-                row.style.display = '';
-            } else {
-                row.style.display = 'none';
-            }
+            const typeOk = !gapType || row.dataset.gapType === gapType;
+            const searchOk = !term || (row.dataset.search || '').includes(term);
+            const show = typeOk && searchOk;
+            row.style.display = show ? '' : 'none';
+            if (show) visible++;
         });
 
         if (clearBtn) {
             clearBtn.style.display = gapType ? 'flex' : 'none';
+        }
+
+        const countEl = document.getElementById('scGapsSearchCount');
+        if (countEl) {
+            countEl.textContent = term || gapType
+                ? `מוצגים ${visible} פערים`
+                : '';
         }
 
         // ─── הדגש pill פעיל ───
@@ -13829,7 +13876,6 @@ class SystemsCatalogDashboard {
             } else {
                 window._srvDashboard.filters.systemName = systemName;
             }
-            window._srvDashboard._savePreferences();
             window._srvDashboard.applyFiltersAndSort();
             window._srvDashboard.renderContent();
             window._srvDashboard.updateStats();
@@ -14255,8 +14301,15 @@ class SystemsCatalogDashboard {
         return 'sc-badge-neutral';
     }
 
+    _isGuestSession() {
+        if (typeof userSettings?.isGuest === 'function' && userSettings.isGuest())
+            return true;
+        return !this.currentUser || this.currentUser === 'מערכת';
+    }
+
     _savePreferences() {
         try {
+            if (this._isGuestSession()) return;
             // המר Sets למערכים לפני שמירה
             const filtersToSave = {};
             Object.entries(this.filters).forEach(([k, v]) => {
@@ -14280,6 +14333,10 @@ class SystemsCatalogDashboard {
 
     _loadPreferences() {
         try {
+            if (typeof userSettings?.isGuest === 'function' && userSettings.isGuest()) {
+                Object.keys(this.filters).forEach(k => { this.filters[k] = 'all'; });
+                return;
+            }
             const f = userSettings.getItem(this.LS_FILTERS);
             if (f) {
                 const parsed = JSON.parse(f);

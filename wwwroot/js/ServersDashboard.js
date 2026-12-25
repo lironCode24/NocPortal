@@ -40,6 +40,9 @@ class ServersDashboard {
         this.LS_COL_VISIBLE = 'srvColVisible_v1';
 
         this._serverColDefs = null; // הגדרות עמודות מהשרת
+        this._userColCustomized = false;
+        this._savedFilters = [];
+        this._activeSavedFilterId = null;
 
         // ─── שחזר העדפות ───
         this._loadPreferences();
@@ -78,20 +81,30 @@ class ServersDashboard {
             console.error(`Container #${this.containerId} not found`);
             return;
         }
+        if (typeof userSettings?.initialize === 'function') {
+            await userSettings.initialize();
+        }
+        await this._loadCurrentUser();
+        this._loadPreferences();
+
         this.addStyles();
         this.renderShell();
         this.bindEvents();
+        await this._loadSavedFilters();
         await this.loadData();
         // ─── בדוק אם יש פילטר ממתין מקטלוג המערכות ───
         this._applyPendingFilter();
 
-        // ─── טען הגדרות עמודות מהשרת ───
+        // ─── טען הגדרות עמודות מהשרת ואז רנדר מחדש ───
         await this._loadColumnDefinitionsFromServer();
+        this.applyFiltersAndSort();
+        this.renderContent();
+        this.updateStats();
 
         window._srvDashboard = this;
         this.loadBigFixData(false);
         this.loadNutanixApiSyncData(false);
-        await this._loadCurrentUser();
+        this._updateAdminUI();
     }
 
     // ══════════════════════════════════════════════════════════
@@ -108,25 +121,22 @@ class ServersDashboard {
 
         if (!filterNumber) {
             try {
-                filterNumber = sessionStorage.getItem('sc_pending_filter_number');
-                if (filterNumber) sessionStorage.removeItem('sc_pending_filter_number');
+                filterNumber = sessionStorage.getItem('srv_pending_filter_catalogNumber')
+                    || sessionStorage.getItem('sc_pending_filter_number');
+                sessionStorage.removeItem('srv_pending_filter_catalogNumber');
+                sessionStorage.removeItem('sc_pending_filter_number');
+            } catch (e) { }
+        } else {
+            try {
+                sessionStorage.removeItem('srv_pending_filter_catalogNumber');
+                sessionStorage.removeItem('sc_pending_filter_number');
             } catch (e) { }
         }
 
         if (filterNumber) {
-            // ─── מצא מערכת לפי מספר ───
-            const system = this.allServers.find(s =>
-                String(s.catalogNumber || '') === String(filterNumber)
-            );
+            this.filters.catalogNumber = String(filterNumber);
 
-            if (system) {
-                this.filters.catalogNumber = String(filterNumber);
-            } else {
-                // fallback - חפש לפי catalogNumber ישירות
-                this.filters.catalogNumber = String(filterNumber);
-            }
-
-            this._savePreferences();
+            // Navigation filters stay in-memory and are not persisted.
             this.applyFiltersAndSort();
             this.renderContent();
             this.updateStats();
@@ -146,15 +156,21 @@ class ServersDashboard {
 
         if (!systemName) {
             try {
-                systemName = sessionStorage.getItem('sc_pending_filter_name');
-                if (systemName) sessionStorage.removeItem('sc_pending_filter_name');
+                systemName = sessionStorage.getItem('srv_pending_filter_systemName')
+                    || sessionStorage.getItem('sc_pending_filter_name');
+                sessionStorage.removeItem('srv_pending_filter_systemName');
+                sessionStorage.removeItem('sc_pending_filter_name');
+            } catch (e) { }
+        } else {
+            try {
+                sessionStorage.removeItem('srv_pending_filter_systemName');
+                sessionStorage.removeItem('sc_pending_filter_name');
             } catch (e) { }
         }
 
         if (!systemName) return;
 
-        this.filters.name = systemName;
-        this._savePreferences();
+        this.filters.systemName = systemName;
         this.applyFiltersAndSort();
         this.renderContent();
         this.updateStats();
@@ -216,6 +232,7 @@ class ServersDashboard {
             }
 
             // ─── מילוי ברקע - ללא חסימה ───────────────────────────
+            this._fillMissingMetadataFromCatalog().then(() =>
             this._fillMissingManagersFromCatalog().then(() => {
                 this._autoFillMissingOrgInfo().then(() => {
                     // ── רענן שקט רק אם היו שינויים ──────────────
@@ -223,7 +240,7 @@ class ServersDashboard {
                     this.renderContent();
                     this.updateStats();
                 });
-            }).catch(err => {
+            })).catch(err => {
                 console.warn('Background fill error:', err);
             });
 
@@ -2594,10 +2611,7 @@ class ServersDashboard {
                         class="srv-edit-input"
                         value="${this.escHtml(server.catalogNumber || '')}"
                         placeholder="מספר קטלוג..."
-                        readonly
-                        style="opacity:0.6;cursor:not-allowed;
-                                background:rgba(255,255,255,0.02);"
-                        title="מספר קטלוג מתמלא אוטומטית לפי שם המערכת"/>
+                        title="הזן מספר קטלוג כדי למלא שם מערכת, צוות, מחלקה ותחום"/>
                 </div>
             </div>
 
@@ -2914,6 +2928,7 @@ class ServersDashboard {
         );
         // ─── כשבוחרים שם מערכת - מלא מנהל השרת אוטומטית ───
         this._watchSystemNameForManager('srvEditSystemName', 'srvEditManager', 'srvEdit');
+        this._watchCatalogNumberForMetadata('srvEditCatalog', 'srvEdit');
 
         // ─── אירועים ─────────────────────────────────────────
         const closeModal = () => {
@@ -3714,8 +3729,12 @@ class ServersDashboard {
     async _loadSystemsCatalog() {
         if (this._systemsCatalog) return this._systemsCatalog;
         try {
-            const res = await fetch('/SystemsCatalog/GetSystems',
+            let res = await fetch('/SystemsCatalog/GetSystems',
                 { credentials: 'include' });
+            if (!res.ok) {
+                res = await fetch('/SystemsCatalog/GetSystemsPublic',
+                    { credentials: 'include' });
+            }
             const data = await res.json();
             this._systemsCatalog = data.systems || [];
         } catch {
@@ -4960,6 +4979,9 @@ class ServersDashboard {
                         <button id="srvClearFilters" class="srv-clear-filters-btn" title="נקה הכל">
                             <i class="fas fa-filter-circle-xmark"></i> נקה הכל
                         </button>
+                        <button id="srvSavedFiltersBtn" class="srv-saved-filters-btn" title="פילטרים שמורים">
+                            <i class="fas fa-bookmark"></i> פילטרים שמורים
+                        </button>
                             <!-- תגיות פילטרים פעילים - מחוץ לפופאפ -->
                             <div id="srvActiveFilterTags" class="srv-active-filter-tags"></div>
                         </div>
@@ -5491,10 +5513,7 @@ class ServersDashboard {
                         id="srvAddCatalog"
                         class="srv-edit-input"
                         placeholder="מספר קטלוג..."
-                        readonly
-                        style="opacity:0.6;cursor:not-allowed;
-                                background:rgba(255,255,255,0.02);"
-                        title="מספר קטלוג מתמלא אוטומטית לפי שם המערכת"/>
+                        title="הזן מספר קטלוג כדי למלא שם מערכת, צוות, מחלקה ותחום"/>
                 </div>
             </div>
 
@@ -5630,6 +5649,7 @@ class ServersDashboard {
 
         // ─── כשבוחרים שם מערכת - מלא מנהל השרת ומספר קטלוג אוטומטית ───
         this._watchSystemNameForManager('srvAddSystemName', 'srvAddManager', 'srvAdd');
+        this._watchCatalogNumberForMetadata('srvAddCatalog', 'srvAdd');
         // ─── אירועים ─────────────────────────────────────────
         const closeModal = () => modal.remove();
 
@@ -7181,10 +7201,12 @@ class ServersDashboard {
             const colDef = this._serverColDefs.find(c => c.key === key);
             if (!colDef) return;
 
-            // ─── בדוק אם גלוי ───
-            const isVisible = userVisible.hasOwnProperty(key)
-                ? userVisible[key]
-                : colDef.defaultVisible;
+            // Required columns always show. Otherwise user prefs win, then server default.
+            const isVisible = colDef.alwaysVisible
+                ? true
+                : (userVisible.hasOwnProperty(key)
+                    ? userVisible[key]
+                    : colDef.defaultVisible);
 
             if (!isVisible) return;
 
@@ -7627,12 +7649,15 @@ _applyUserColSettings(modal) {
 
     // ─── שמור ב-localStorage ───
     try {
-        userSettings.setItem(this.LS_COL_ORDER,
-            JSON.stringify(newOrder));
-        userSettings.setItem(this.LS_COL_VISIBLE,
-            JSON.stringify(newVisible));
+        if (!this._isGuestSession()) {
+            userSettings.setItem(this.LS_COL_ORDER,
+                JSON.stringify(newOrder));
+            userSettings.setItem(this.LS_COL_VISIBLE,
+                JSON.stringify(newVisible));
+        }
     } catch(e) {}
 
+    this._userColCustomized = true;
     this._userColOrder   = newOrder;
     this._userColVisible = newVisible;
 
@@ -7644,9 +7669,12 @@ _applyUserColSettings(modal) {
 // ─── איפוס הגדרות עמודות אישיות ──────────────────────────────
 _resetUserColSettings() {
     try {
-        userSettings.removeItem(this.LS_COL_ORDER);
-        userSettings.removeItem(this.LS_COL_VISIBLE);
+        if (!this._isGuestSession()) {
+            userSettings.removeItem(this.LS_COL_ORDER);
+            userSettings.removeItem(this.LS_COL_VISIBLE);
+        }
     } catch(e) {}
+    this._userColCustomized = false;
 
     // ─── חזור לברירת מחדל מהשרת ───
     if (this._serverColDefs) {
@@ -8281,7 +8309,15 @@ async _saveAdminColDefs(modalEl) {
         if (!data.success)
             throw new Error(data.error || 'שגיאה בשמירה');
 
-        // ─── עדכן הגדרות מקומיות ───
+        // Admin default/required changes must win over stale personal prefs.
+        this._userColCustomized = false;
+        try {
+            if (!this._isGuestSession()) {
+                userSettings.removeItem(this.LS_COL_VISIBLE);
+                userSettings.removeItem(this.LS_COL_ORDER);
+            }
+        } catch (e) { }
+
         await this._loadColumnDefinitionsFromServer();
 
         modalEl.remove();
@@ -9059,9 +9095,14 @@ async _saveAdminColDefs(modalEl) {
         );
         const catalogNumber = server?.catalogNumber || null;
         try {
-            sessionStorage.setItem('sc_pending_filter_name', systemName);
+            sessionStorage.removeItem('sc_pending_filter_name');
+            sessionStorage.removeItem('sc_pending_filter_number');
+            sessionStorage.removeItem('srv_pending_filter_systemName');
+            sessionStorage.removeItem('srv_pending_filter_catalogNumber');
             if (catalogNumber) {
-                sessionStorage.setItem('sc_pending_filter_number', catalogNumber);
+                sessionStorage.setItem('srv_pending_filter_catalogNumber', catalogNumber);
+            } else if (systemName) {
+                sessionStorage.setItem('srv_pending_filter_systemName', systemName);
             }
         } catch (e) { }
 
@@ -12964,6 +13005,11 @@ async _saveAdminColDefs(modalEl) {
                 }
             }
 
+            if (e.target.closest('#srvSavedFiltersBtn')) {
+                this._openSavedFiltersModal();
+                return;
+            }
+
             // רענון
             if (e.target.closest('#srvRefreshBtn'))
                 this.loadData();
@@ -15851,8 +15897,16 @@ async _saveAdminColDefs(modalEl) {
     }
 
     // עדכן _savePreferences():
+    _isGuestSession() {
+        if (typeof userSettings?.isGuest === 'function' && userSettings.isGuest())
+            return true;
+        return !this.currentUser || this.currentUser === 'מערכת';
+    }
+
     _savePreferences() {
         try {
+            if (this._isGuestSession()) return;
+
             const filtersToSave = {};
             Object.entries(this.filters).forEach(([k, v]) => {
                 filtersToSave[k] = v instanceof Set ? [...v] : v;
@@ -15867,12 +15921,12 @@ async _saveAdminColDefs(modalEl) {
             userSettings.setItem(this.LS_VIEW, this.viewMode);
             userSettings.setItem(this.LS_PAGE_SIZE, String(this.pageSize));
 
-            // ─── שמור העדפות עמודות ───
-            if (this._userColVisible) {
+            // Persist column prefs only after an explicit user customization.
+            if (this._userColCustomized && this._userColVisible) {
                 userSettings.setItem(this.LS_COL_VISIBLE,
                     JSON.stringify(this._userColVisible));
             }
-            if (this._userColOrder) {
+            if (this._userColCustomized && this._userColOrder) {
                 userSettings.setItem(this.LS_COL_ORDER,
                     JSON.stringify(this._userColOrder));
             }
@@ -15881,6 +15935,12 @@ async _saveAdminColDefs(modalEl) {
 
     _loadPreferences() {
         try {
+            if (typeof userSettings?.isGuest === 'function' && userSettings.isGuest()) {
+                Object.keys(this.filters).forEach(k => { this.filters[k] = 'all'; });
+                this.searchTerm = '';
+                return;
+            }
+
             const f = userSettings.getItem(this.LS_FILTERS);
             if (f) {
                 const parsed = JSON.parse(f);
@@ -15902,10 +15962,16 @@ async _saveAdminColDefs(modalEl) {
 
             // ─── טען העדפות עמודות ───
             const cv = userSettings.getItem(this.LS_COL_VISIBLE);
-            if (cv) this._userColVisible = JSON.parse(cv);
+            if (cv) {
+                this._userColVisible = JSON.parse(cv);
+                this._userColCustomized = true;
+            }
 
             const co = userSettings.getItem(this.LS_COL_ORDER);
-            if (co) this._userColOrder = JSON.parse(co);
+            if (co) {
+                this._userColOrder = JSON.parse(co);
+                this._userColCustomized = true;
+            }
 
         } catch (e) { }
     }
@@ -17145,10 +17211,12 @@ async _saveAdminColDefs(modalEl) {
             let savedOrder   = null;
 
             try {
-                const savedVis = userSettings.getItem(this.LS_COL_VISIBLE);
-                const savedOrd = userSettings.getItem(this.LS_COL_ORDER);
-                if (savedVis) savedVisible = JSON.parse(savedVis);
-                if (savedOrd) savedOrder   = JSON.parse(savedOrd);
+                if (!this._isGuestSession() && this._userColCustomized) {
+                    const savedVis = userSettings.getItem(this.LS_COL_VISIBLE);
+                    const savedOrd = userSettings.getItem(this.LS_COL_ORDER);
+                    if (savedVis) savedVisible = JSON.parse(savedVis);
+                    if (savedOrd) savedOrder   = JSON.parse(savedOrd);
+                }
             } catch(e) {}
 
             // ─── בנה ברירות מחדל מהגדרות השרת ───
@@ -17164,12 +17232,20 @@ async _saveAdminColDefs(modalEl) {
 
             // ─── ברירת מחדל: הגדרות שרת ───
             // ─── אם יש העדפות אישיות: הן גוברות ───
-            if (savedVisible) {
-                // מזג: הגדרות שרת כבסיס, העדפות אישיות גוברות
+            if (savedVisible && this._userColCustomized && !this._isGuestSession()) {
                 this._userColVisible = { ...serverDefaultVisible, ...savedVisible };
+                this._serverColDefs.forEach(col => {
+                    if (col.alwaysVisible) this._userColVisible[col.key] = true;
+                    if (!col.alwaysVisible && col.defaultVisible === false &&
+                        savedVisible[col.key] === undefined) {
+                        this._userColVisible[col.key] = false;
+                    }
+                });
             } else {
-                // אין העדפות - השתמש בברירת מחדל של השרת
                 this._userColVisible = { ...serverDefaultVisible };
+                this._serverColDefs.forEach(col => {
+                    if (col.alwaysVisible) this._userColVisible[col.key] = true;
+                });
             }
 
             // ─── בנה סדר סופי ───
@@ -18456,6 +18532,25 @@ async _saveAdminColDefs(modalEl) {
         }
         .srv-clear-filters-btn:hover {
             background: rgba(239,68,68,0.2);
+        }
+        .srv-saved-filters-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 10px;
+            background: rgba(99,102,241,0.14);
+            border: 1px solid rgba(99,102,241,0.35);
+            border-radius: 6px;
+            color: #a5b4fc;
+            font-size: 0.82rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            white-space: nowrap;
+        }
+        .srv-saved-filters-btn:hover {
+            background: rgba(99,102,241,0.24);
+            border-color: rgba(99,102,241,0.55);
+            color: #c7d2fe;
         }
 
         /* ══ Buttons ══ */
@@ -25725,6 +25820,18 @@ async _saveAdminColDefs(modalEl) {
             background: rgba(239,68,68,0.14);
         }
 
+        [data-theme="light"] .srv-saved-filters-btn {
+            background: rgba(99,102,241,0.08);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        [data-theme="light"] .srv-saved-filters-btn:hover {
+            background: rgba(99,102,241,0.15);
+            border-color: rgba(99,102,241,0.4);
+        }
+
         /* ── Active Filter Tags ── */
         [data-theme="light"] .srv-active-filter-tags {
             background: transparent;
@@ -31579,5 +31686,262 @@ async _saveAdminColDefs(modalEl) {
         }
         `;
         document.head.appendChild(style);
+    }
+
+    _catalogField(match, camel, pascal) {
+        return match?.[camel] || match?.[pascal] || '';
+    }
+
+    async _applyCatalogMetadataToForm(catalogNumber, prefix) {
+        const number = String(catalogNumber || '').trim();
+        if (!number) return;
+        const catalog = await this._loadSystemsCatalog();
+        const match = catalog.find(s =>
+            String(this._catalogField(s, 'number', 'Number')).trim() === number
+        );
+        if (!match) return;
+
+        const fills = [
+            { id: `${prefix}SystemName`, val: this._catalogField(match, 'name', 'Name') },
+            { id: `${prefix}Team`, val: this._catalogField(match, 'team', 'Team') },
+            { id: `${prefix}Dept`, val: this._catalogField(match, 'department', 'Department') },
+            { id: `${prefix}Domain`, val: this._catalogField(match, 'domain', 'Domain') },
+            { id: `${prefix}Manager`, val: this._catalogField(match, 'systemManager', 'SystemManager') }
+        ];
+
+        fills.forEach(({ id, val }) => {
+            const el = document.getElementById(id);
+            if (el && val) {
+                el.value = val;
+                el.classList.add('srv-autofilled');
+                setTimeout(() => el.classList.remove('srv-autofilled'), 2500);
+            }
+        });
+    }
+
+    _watchCatalogNumberForMetadata(catalogInputId, prefix) {
+        const input = document.getElementById(catalogInputId);
+        if (!input) return;
+        let lastValue = input.value;
+        const checkAndFill = async () => {
+            const currentValue = input.value.trim();
+            if (!currentValue || currentValue === lastValue) return;
+            lastValue = currentValue;
+            try {
+                await this._applyCatalogMetadataToForm(currentValue, prefix);
+            } catch (err) {
+                console.warn('_watchCatalogNumberForMetadata error:', err);
+            }
+        };
+        input.addEventListener('change', checkAndFill);
+        input.addEventListener('blur', checkAndFill);
+        if (input.value.trim()) {
+            this._applyCatalogMetadataToForm(input.value.trim(), prefix);
+        }
+    }
+
+    async _fillMissingMetadataFromCatalog() {
+        const needsFill = this.allServers.filter(s =>
+            s.catalogNumber && String(s.catalogNumber).trim() !== '' &&
+            (!s.systemName || !s.team || !s.department || !s.domain)
+        );
+        if (needsFill.length === 0) return;
+
+        const catalog = await this._loadSystemsCatalog();
+        if (!catalog.length) return;
+
+        for (const srv of needsFill) {
+            const match = catalog.find(s =>
+                String(this._catalogField(s, 'number', 'Number')).trim() ===
+                String(srv.catalogNumber).trim()
+            );
+            if (!match) continue;
+
+            const updates = {};
+            const name = this._catalogField(match, 'name', 'Name');
+            const team = this._catalogField(match, 'team', 'Team');
+            const department = this._catalogField(match, 'department', 'Department');
+            const domain = this._catalogField(match, 'domain', 'Domain');
+            if (!srv.systemName && name) { srv.systemName = name; updates.systemName = name; }
+            if (!srv.team && team) { srv.team = team; updates.team = team; }
+            if (!srv.department && department) { srv.department = department; updates.department = department; }
+            if (!srv.domain && domain) { srv.domain = domain; updates.domain = domain; }
+
+            if (Object.keys(updates).length === 0) continue;
+            if (this._isGuestSession()) continue;
+
+            try {
+                await fetch('/Servers/UpdateMultipleServers', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    body: JSON.stringify({
+                        serverNames: [srv.name],
+                        updates
+                    })
+                });
+            } catch (err) {
+                console.warn('_fillMissingMetadataFromCatalog save failed:', err);
+            }
+        }
+    }
+
+    async _loadSavedFilters() {
+        if (this._isGuestSession()) {
+            this._savedFilters = [];
+            return;
+        }
+        try {
+            const res = await fetch('/Servers/GetSavedFilters', { credentials: 'include' });
+            const data = await res.json();
+            this._savedFilters = data.filters || [];
+        } catch (err) {
+            console.warn('_loadSavedFilters error:', err);
+            this._savedFilters = [];
+        }
+    }
+
+    _openSavedFiltersModal() {
+        document.getElementById('srvSavedFiltersModal')?.remove();
+        const modal = document.createElement('div');
+        modal.id = 'srvSavedFiltersModal';
+        modal.className = 'srv-modal-overlay';
+        const guest = this._isGuestSession();
+        const rows = (this._savedFilters || []).map(f => `
+            <div class="srv-saved-filter-row" data-id="${this.escHtml(f.id)}">
+                <button class="srv-saved-filter-apply" data-id="${this.escHtml(f.id)}">${this.escHtml(f.name)}</button>
+                ${guest ? '' : `
+                <button class="srv-saved-filter-update" data-id="${this.escHtml(f.id)}" title="עדכן מהפילטר הנוכחי">עדכן</button>
+                <button class="srv-saved-filter-delete" data-id="${this.escHtml(f.id)}" title="מחק">מחק</button>`}
+            </div>`).join('') || '<div style="color:#888;padding:8px">אין פילטרים שמורים</div>';
+
+        modal.innerHTML = `
+        <div class="srv-modal" style="max-width:520px;width:95%">
+            <div class="srv-modal-header">
+                <h3 class="srv-modal-title"><i class="fas fa-bookmark"></i> פילטרים שמורים</h3>
+                <button class="srv-modal-close" id="srvSavedFiltersClose">&times;</button>
+            </div>
+            <div style="padding:16px;display:flex;flex-direction:column;gap:10px">
+                ${guest ? '<div style="color:#f59e0b">משתמש אורח לא יכול לשמור פילטרים.</div>' : `
+                <div style="display:flex;gap:8px">
+                    <input id="srvSavedFilterName" class="srv-edit-input" placeholder="שם הפילטר"/>
+                    <button id="srvSavedFilterSaveBtn" class="srv-btn">שמור נוכחי</button>
+                </div>`}
+                <div id="srvSavedFiltersList">${rows}</div>
+            </div>
+        </div>`;
+        document.body.appendChild(modal);
+
+        modal.querySelector('#srvSavedFiltersClose')?.addEventListener('click', () => modal.remove());
+        modal.querySelector('#srvSavedFilterSaveBtn')?.addEventListener('click', () => this._saveCurrentFilter());
+        modal.querySelectorAll('.srv-saved-filter-apply').forEach(btn => {
+            btn.addEventListener('click', () => this._applySavedFilter(btn.dataset.id));
+        });
+        modal.querySelectorAll('.srv-saved-filter-update').forEach(btn => {
+            btn.addEventListener('click', () => this._updateSavedFilter(btn.dataset.id));
+        });
+        modal.querySelectorAll('.srv-saved-filter-delete').forEach(btn => {
+            btn.addEventListener('click', () => this._deleteSavedFilter(btn.dataset.id));
+        });
+    }
+
+    _serializeCurrentFilters() {
+        const filters = {};
+        Object.entries(this.filters).forEach(([k, v]) => {
+            filters[k] = v instanceof Set ? [...v] : v;
+        });
+        return filters;
+    }
+
+    async _saveCurrentFilter() {
+        if (this._isGuestSession()) {
+            this.showToast('משתמש אורח לא יכול לשמור פילטרים', 'error');
+            return;
+        }
+        const name = document.getElementById('srvSavedFilterName')?.value?.trim();
+        if (!name) {
+            this.showToast('יש להזין שם לפילטר', 'error');
+            return;
+        }
+        const res = await fetch('/Servers/SaveSavedFilter', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({
+                name,
+                filters: this._serializeCurrentFilters(),
+                searchTerm: this.searchTerm || ''
+            })
+        });
+        const data = await res.json();
+        if (!data.success) {
+            this.showToast(data.error || 'שמירה נכשלה', 'error');
+            return;
+        }
+        await this._loadSavedFilters();
+        this._openSavedFiltersModal();
+        this.showToast('הפילטר נשמר', 'success');
+    }
+
+    async _updateSavedFilter(id) {
+        const existing = this._savedFilters.find(f => f.id === id);
+        if (!existing) return;
+        const res = await fetch('/Servers/SaveSavedFilter', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({
+                id,
+                name: existing.name,
+                isGlobal: existing.isGlobal,
+                filters: this._serializeCurrentFilters(),
+                searchTerm: this.searchTerm || ''
+            })
+        });
+        const data = await res.json();
+        if (!data.success) {
+            this.showToast(data.error || 'עדכון נכשל', 'error');
+            return;
+        }
+        await this._loadSavedFilters();
+        this._openSavedFiltersModal();
+        this.showToast('הפילטר עודכן', 'success');
+    }
+
+    async _deleteSavedFilter(id) {
+        const res = await fetch('/Servers/DeleteSavedFilter', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ id })
+        });
+        const data = await res.json();
+        if (!data.success) {
+            this.showToast(data.error || 'מחיקה נכשלה', 'error');
+            return;
+        }
+        await this._loadSavedFilters();
+        this._openSavedFiltersModal();
+        this.showToast('הפילטר נמחק', 'success');
+    }
+
+    _applySavedFilter(id) {
+        const filter = this._savedFilters.find(f => f.id === id);
+        if (!filter) return;
+        const incoming = filter.filters || {};
+        Object.keys(this.filters).forEach(key => {
+            if (incoming[key] !== undefined) {
+                this.filters[key] = Array.isArray(incoming[key]) ? new Set(incoming[key]) : incoming[key];
+            }
+        });
+        this.searchTerm = filter.searchTerm || '';
+        this._activeSavedFilterId = id;
+        this._savePreferences();
+        this.applyFiltersAndSort();
+        this.renderContent();
+        this.updateStats();
+        this._restoreFilterSelects();
+        document.getElementById('srvSavedFiltersModal')?.remove();
+        this.showToast(`הוחל פילטר: ${filter.name}`, 'success');
     }
 }

@@ -11,6 +11,7 @@ class UserSettingsManager {
         this._apiBase = '/UserSettings';
         this._useFallback = false;
         this._userId = null;
+        this._isGuest = true;
         this._initialized = false;
         this._initPromise = null;
 
@@ -42,6 +43,9 @@ class UserSettingsManager {
             if (data.success && data.settings) {
                 this._cache = data.settings;
                 this._userId = data.userId || null;
+                this._isGuest = data.isGuest === true
+                    || !data.userId
+                    || data.userId === 'anonymous';
             }
 
             this._cacheLoaded = true;
@@ -84,6 +88,13 @@ class UserSettingsManager {
     // ==========================================
     // getItem - קריאת ערך מהמטמון (סינכרוני)
     // ==========================================
+    isGuest() {
+        if (!this._initialized) return false;
+        return this._isGuest === true
+            || !this._userId
+            || this._userId === 'anonymous';
+    }
+
     getItem(key) {
         if (!this._initialized) {
             return this._rawLocalStorageGet(key);
@@ -114,6 +125,15 @@ class UserSettingsManager {
         if (this._isSetting) return;
         this._isSetting = true;
         try {
+            if (this.isGuest()) {
+                if (typeof value === 'string') {
+                    try { this._cache[key] = JSON.parse(value); }
+                    catch { this._cache[key] = value; }
+                } else {
+                    this._cache[key] = value;
+                }
+                return;
+            }
             // נסה לפרסר כ-JSON, אם נכשל - שמור כ-string
             if (typeof value === 'string') {
                 try {
@@ -138,6 +158,7 @@ class UserSettingsManager {
     // ==========================================
     removeItem(key) {
         delete this._cache[key];
+        if (this.isGuest()) return;
         try {
             localStorage.removeItem(key);
         } catch { /* ignore */ }

@@ -1018,7 +1018,7 @@ class ManagementDashboard {
         const sections = [
             { field:'incidents',      label:'תקלות',
             icon:'fa-exclamation-triangle' },
-            { field:'openAlerts',     label:'התראות פתוחות',
+            { field:'openAlerts',     label:'התראות פתוחות מהמשמרת',
             icon:'fa-bell' },
             { field:'specialActions', label:'פעולות מיוחדות',
             icon:'fa-tasks' },

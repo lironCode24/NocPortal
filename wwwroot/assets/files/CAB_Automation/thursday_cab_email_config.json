@@ -1,0 +1,19 @@
+{
+  "enabled": true,
+  "dayOfWeek": "Thursday",
+  "hour": 11,
+  "minute": 5,
+  "to": [
+    "talyoh@menoramivt.net"
+  ],
+  "cc": [
+    "lirongo@menoramivt.co.il"
+  ],
+  "attachReport": true,
+  "skipIfNoChanges": false,
+  "subjectTemplate": "דוח CAB שבועי - {dateRange}",
+  "allowedRoles": [
+    "Admin",
+    "NOC"
+  ]
+}
