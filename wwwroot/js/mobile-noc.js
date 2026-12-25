@@ -1,5 +1,34 @@
 (function () {
-    const state = { alerts: [], servers: [], changes: [], phones: [] };
+    const demoAlerts = [
+        {
+            severity: 'CRITICAL',
+            status: 'OPEN',
+            message: 'דמו: עומס CPU חריג בשרת APP-DEMO-01',
+            host: 'APP-DEMO-01',
+            hostAddress: '192.0.2.10',
+            assignee: 'צוות NOC',
+            isDemo: true
+        },
+        {
+            severity: 'MAJOR',
+            status: 'ACK',
+            message: 'דמו: אובדן תקשורת מול מתג LAB-DEMO-SW-02',
+            host: 'LAB-DEMO-SW-02',
+            hostAddress: '198.51.100.20',
+            assignee: 'צוות תקשורת',
+            isDemo: true
+        },
+        {
+            severity: 'MAJOR',
+            status: 'OPEN',
+            message: 'דמו: נפח אחסון מתקרב לסף בשרת DB-DEMO-03',
+            host: 'DB-DEMO-03',
+            hostAddress: '203.0.113.30',
+            assignee: 'צוות תשתיות',
+            isDemo: true
+        }
+    ];
+    const state = { alerts: demoAlerts, servers: [], changes: [], phones: [] };
     let activeTab = 'alerts';
 
     const $ = (id) => document.getElementById(id);
@@ -39,7 +68,10 @@
             return `<article class="alert-card">
                 <div class="severity-strip ${cls}" title="${escapeHtml(severity)}"></div>
                 <div class="alert-body">
-                    <div class="alert-message">${escapeHtml(a.message || a.host || 'התראה')}</div>
+                    <div class="alert-message">
+                        ${escapeHtml(a.message || a.host || 'התראה')}
+                        ${a.isDemo ? '<span class="demo-badge">דמו</span>' : ''}
+                    </div>
                     <div class="alert-meta">
                         אחראי: <strong>${escapeHtml(responsible)}</strong>
                         ${a.host ? ` · שרת: ${escapeHtml(a.host)}` : ''}
@@ -132,7 +164,7 @@
 
             state.alerts = (alertsResult.alerts || []).filter((a) =>
                 ['OPEN', 'ACK', 'ASSIGN'].includes(String(a.status || '').toUpperCase())
-            );
+            ).concat(demoAlerts);
             state.servers = serversResult.servers || [];
             state.changes = changesResult.success ? (changesResult.changes || []) : [];
             state.phones = Array.isArray(phones) ? phones : [];
@@ -142,7 +174,9 @@
             renderActive();
         } catch (error) {
             $('lastUpdated').textContent = 'שגיאה ברענון';
-            document.querySelectorAll('.content-list').forEach((list) =>
+            state.alerts = demoAlerts;
+            renderAlerts();
+            document.querySelectorAll('.content-list:not(#alertsList)').forEach((list) =>
                 list.innerHTML = '<div class="empty-state">לא ניתן לטעון נתונים</div>'
             );
             console.error(error);
@@ -165,6 +199,7 @@
     $('mobileSearch').addEventListener('input', renderActive);
     $('refreshButton').addEventListener('click', refresh);
 
+    renderAlerts();
     refresh();
     setInterval(refresh, 60000);
 })();

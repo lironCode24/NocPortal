@@ -23,6 +23,7 @@
         <button type="button" data-tab="servers">שרתים</button>
         <button type="button" data-tab="changes">שינויים</button>
         <button type="button" data-tab="phones">טלפונים</button>
+        <button type="button" data-tab="dashboards">דשבורדים</button>
     </nav>
 
     <main class="mobile-main">
@@ -41,6 +42,24 @@
         </section>
         <section id="phonesTab" class="mobile-tab-panel">
             <div id="phonesList" class="content-list"></div>
+        </section>
+        <section id="dashboardsTab" class="mobile-tab-panel">
+            <a class="all-dashboards-link" href="/Dashboards">לכל הדשבורדים <span aria-hidden="true">←</span></a>
+            <div class="mobile-dashboard-grid">
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=data-center">DATA CENTER</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=suite-results">סוויטות בדיקות</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=recent-tests">תוצאות בדיקות</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=rack-metrics">ארונות PDU</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=alerts">אירועי NOC</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=changes">שינויים ו-CAB</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=servers">שרתים ומערכות</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=systems-catalog">קטלוג מערכות</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=activities">ניהול פעילות</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=org-tree">מבנה ארגוני</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=employee-tasks">משימות עובדים</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=achievements">יעדים והישגים</a>
+                <a class="mobile-dashboard-link" href="/Dashboards?dashboard=management">דשבורד הנהלה</a>
+            </div>
         </section>
     </main>
 
