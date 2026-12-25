@@ -69,6 +69,7 @@ public class ChangesController : Controller
     // GET /Changes/GetChanges?page=1&pageSize=100&search=
     // -------------------------------------------------------
     [HttpGet]
+    [Microsoft.AspNetCore.Authorization.AllowAnonymous]
     public IActionResult GetChanges(int page = 1, int pageSize = 100, string search = "")
     {
         try

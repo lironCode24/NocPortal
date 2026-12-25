@@ -10,6 +10,7 @@ using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Hosting;
 using System.Diagnostics; 
 using NocPortal.Services;
+using Microsoft.AspNetCore.Authorization;
 
 public static class HttpClientExtensions
 {
@@ -146,6 +147,7 @@ public class AlertsController : Controller
     }
 
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetAlerts(int minutes = 1440)
     {
         try

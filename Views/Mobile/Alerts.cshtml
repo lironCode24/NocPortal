@@ -1,0 +1,49 @@
+@{
+    Layout = null;
+}
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+    <title>חדר בקרה - נייד</title>
+    <link rel="stylesheet" href="/css/mobile-noc.css" asp-append-version="true" />
+</head>
+<body>
+    <header class="mobile-header">
+        <div>
+            <strong>NOC</strong>
+            <span id="lastUpdated">מתחבר...</span>
+        </div>
+        <button id="refreshButton" type="button" aria-label="רענון">↻</button>
+    </header>
+
+    <nav class="mobile-tabs" aria-label="קטגוריות">
+        <button type="button" class="active" data-tab="alerts">התראות</button>
+        <button type="button" data-tab="servers">שרתים</button>
+        <button type="button" data-tab="changes">שינויים</button>
+        <button type="button" data-tab="phones">טלפונים</button>
+    </nav>
+
+    <main class="mobile-main">
+        <div class="search-wrap">
+            <input id="mobileSearch" type="search" placeholder="חיפוש..." autocomplete="off" />
+        </div>
+
+        <section id="alertsTab" class="mobile-tab-panel active">
+            <div id="alertsList" class="content-list"></div>
+        </section>
+        <section id="serversTab" class="mobile-tab-panel">
+            <div id="serversList" class="content-list"></div>
+        </section>
+        <section id="changesTab" class="mobile-tab-panel">
+            <div id="changesList" class="content-list"></div>
+        </section>
+        <section id="phonesTab" class="mobile-tab-panel">
+            <div id="phonesList" class="content-list"></div>
+        </section>
+    </main>
+
+    <script src="/js/mobile-noc.js" asp-append-version="true"></script>
+</body>
+</html>

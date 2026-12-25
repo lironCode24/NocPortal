@@ -28,6 +28,12 @@ namespace MyWebApp.Controllers
         [HttpGet]
         public IActionResult Landing()
         {
+            var host = Request.Host.Host ?? string.Empty;
+            if (host.Contains("menora-org-chart-binprd", StringComparison.OrdinalIgnoreCase))
+            {
+                return RedirectToAction("Alerts", "Mobile");
+            }
+
             if (User.Identity?.IsAuthenticated == true)
             {
                 if (User.IsInRole("Admin") || User.IsInRole("NOC"))

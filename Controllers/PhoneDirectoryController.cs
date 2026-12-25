@@ -17,6 +17,7 @@ public class PhoneDirectoryController : Controller
     private readonly string csvPath = PortalPaths.UnderFiles(@"phone_directory.csv");
 
     [HttpGet]
+    [AllowAnonymous]
     public IActionResult GetPhoneDirectory()
     {
         try
