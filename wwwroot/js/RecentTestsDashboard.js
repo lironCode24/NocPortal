@@ -265,7 +265,7 @@ class RecentTestsDashboard {
             const [permsRes, usersRes] = await Promise.all([
                 fetch('/SuiteResults/GetSuitePermissions',
                     { credentials: 'include' }),
-                fetch('/SuiteResults/GetAllUsers',
+                fetch('/Auth/GetAllUsers?scope=suite',
                     { credentials: 'include' })
             ]);
 

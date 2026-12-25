@@ -2038,7 +2038,7 @@ class ManagementDashboard {
 
     async _loadAllUsers() {
         try {
-            const res  = await fetch('/DataCenter/GetAllUsers');
+            const res  = await fetch('/Auth/GetAllUsers?scope=datacenter');
             const data = await res.json();
             // תמיכה במבנים שונים של תגובה
             this.allUsers = data.users ?? data ?? [];

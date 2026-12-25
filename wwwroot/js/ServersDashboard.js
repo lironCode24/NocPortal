@@ -10309,7 +10309,7 @@ async _saveAdminColDefs(modalEl) {
             const [permsRes, usersRes] = await Promise.all([
                 fetch('/Servers/GetServersPermissions',
                     { credentials: 'include' }),
-                fetch('/Servers/GetAllUsers',
+                fetch('/Auth/GetAllUsers?scope=servers',
                     { credentials: 'include' })
             ]);
 

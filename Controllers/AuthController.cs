@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using NocPortal.Models;
 using NocPortal.Services;
 using System.Security.Claims;
+using System.Text.Json;
 
 namespace NocPortal.Controllers
 {
@@ -663,6 +664,102 @@ namespace NocPortal.Controllers
             ViewBag.UnapprovedUsers = _userService.GetUnapprovedUsers();
             // מציג את ה-View הקיים של ניהול משתמשים
             return View("AdminPanel");
+        }
+
+        [HttpGet]
+        public IActionResult GetAllUsers([FromQuery] string? scope)
+        {
+            if (!TryGetUsersPermissionPath(scope, out var permissionsPath, out var allowLegacyAdmins))
+                return BadRequest(new { success = false, error = "תחום לא תקין" });
+
+            try
+            {
+                if (!CanManageUsers(permissionsPath, allowLegacyAdmins))
+                    return Json(new { success = false, error = "אין הרשאה" });
+
+                var users = _userService.GetAllUsers()
+                    .Select(u => new
+                    {
+                        username = u.Username,
+                        displayName = u.DisplayName ?? u.Username,
+                        role = u.Role.ToString()
+                    })
+                    .OrderBy(u => u.displayName)
+                    .ToList();
+
+                return Json(new { success = true, users });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to retrieve users for scope {Scope}", scope);
+                return Json(new { success = false, error = ex.Message });
+            }
+        }
+
+        private bool TryGetUsersPermissionPath(
+            string? scope,
+            out string permissionsPath,
+            out bool allowLegacyAdmins)
+        {
+            allowLegacyAdmins = false;
+            var fileName = scope?.ToLowerInvariant() switch
+            {
+                "datacenter" => "datacenter_permissions.json",
+                "servers" => "servers_permissions.json",
+                "catalog" => "catalog_permissions.json",
+                "suite" => "suite_permissions.json",
+                _ => null
+            };
+
+            if (fileName == null)
+            {
+                permissionsPath = string.Empty;
+                return false;
+            }
+
+            allowLegacyAdmins = scope!.Equals("suite", StringComparison.OrdinalIgnoreCase) == false;
+            permissionsPath = PortalPaths.UnderFiles(fileName);
+            return true;
+        }
+
+        private bool CanManageUsers(string permissionsPath, bool allowLegacyAdmins)
+        {
+            var role = User?.FindFirst("role")?.Value
+                ?? User?.FindFirst(ClaimTypes.Role)?.Value
+                ?? string.Empty;
+            if (User?.IsInRole("Admin") == true ||
+                User?.IsInRole("admin") == true ||
+                role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            var username = User?.Identity?.Name
+                ?? User?.FindFirst("username")?.Value
+                ?? string.Empty;
+            if (username.Contains('\\'))
+                username = username.Split('\\').Last();
+            username = username.Trim();
+
+            if (string.IsNullOrWhiteSpace(username))
+                return false;
+
+            var admins = System.IO.File.Exists(permissionsPath)
+                ? JsonSerializer.Deserialize<UserListPermissions>(
+                    System.IO.File.ReadAllText(permissionsPath),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true })?.Admins
+                    ?? new List<string>()
+                : new List<string> { "talyoh" };
+
+            if (admins.Contains(username, StringComparer.OrdinalIgnoreCase))
+                return true;
+
+            return allowLegacyAdmins &&
+                new[] { "talyoh", "admin", "administrator" }
+                    .Contains(username, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private sealed class UserListPermissions
+        {
+            public List<string> Admins { get; set; } = new();
         }
 
         // ── API: Get All Users (לבחירת הרשאות) ────────────────────────

@@ -14417,7 +14417,7 @@ class SystemsCatalogDashboard {
             // ─── טען הרשאות ומשתמשים במקביל ───
             const [permsRes, usersRes] = await Promise.all([
                 fetch('/SystemsCatalog/GetPermissions', { credentials: 'include' }),
-                fetch('/SystemsCatalog/GetAllUsers', { credentials: 'include' })
+                fetch('/Auth/GetAllUsers?scope=catalog', { credentials: 'include' })
             ]);
 
             const permsData = await permsRes.json();

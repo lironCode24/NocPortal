@@ -3984,38 +3984,6 @@ public IActionResult SearchServer(string name)
         }
     }
 
-    // ─── GET: קבל רשימת משתמשים ─────────────────────────────────
-    [HttpGet]
-    public IActionResult GetAllUsers()
-    {
-        try
-        {
-            if (!IsCurrentUserAdmin())
-                return Json(new { success = false, error = "אין הרשאה" });
-
-            // ─── קרא משתמשים מ-UserService (זהה לקטלוג) ────────
-            var users = _userService.GetAllUsers();
-
-            return Json(new
-            {
-                success = true,
-                users   = users
-                    .Select(u => new
-                    {
-                        username    = u.Username,
-                        displayName = u.DisplayName ?? u.Username,
-                        role        = u.Role.ToString()
-                    })
-                    .OrderBy(u => u.displayName)
-                    .ToList()
-            });
-        }
-        catch (Exception ex)
-        {
-            return Json(new { success = false, error = ex.Message });
-        }
-    }
-
     private static readonly string _savedFiltersPath =
         PortalPaths.UnderFiles(@"servers_saved_filters.json");
     private static readonly object _savedFiltersLock = new object();

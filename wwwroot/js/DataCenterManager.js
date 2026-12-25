@@ -121,7 +121,7 @@ class DataCenterManager {
         // ─── טען רשימת משתמשים ───
         let allUsers = [];
         try {
-            const uRes = await fetch('/DataCenter/GetAllUsers',
+            const uRes = await fetch('/Auth/GetAllUsers?scope=datacenter',
                 { credentials: 'include' });
             const uData = await uRes.json();
             if (uData.success) allUsers = uData.users || [];

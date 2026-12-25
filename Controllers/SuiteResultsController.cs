@@ -1227,35 +1227,6 @@ public class SuiteResultsController : Controller
         }
     }
 
-    // ─── GET: קבל רשימת משתמשים ─────────────────────────────────
-    [HttpGet]
-    public IActionResult GetAllUsers()
-    {
-        try
-        {
-            if (!IsSuiteAdmin())
-                return Json(new { success = false, message = "אין הרשאה" });
-
-            // ─── קרא משתמשים מ-UserService ───
-            var users = _userService.GetAllUsers();
-            
-            return Json(new
-            {
-                success = true,
-                users = users.Select(u => new
-                {
-                    username    = u.Username,
-                    displayName = u.DisplayName ?? u.Username,
-                    role        = u.Role.ToString()     // ← המרה ל-string
-                }).OrderBy(u => u.displayName).ToList()
-            });
-        }
-        catch (Exception ex)
-        {
-            return Json(new { success = false, error = ex.Message });
-        }
-    }
-
     // ==========================================
     // GET: בדיקת תוצאה אחרונה של Run All
     // ==========================================

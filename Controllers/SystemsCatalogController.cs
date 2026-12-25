@@ -2474,36 +2474,6 @@ public class SystemsCatalogController : Controller
         }
     }
 
-    // ─── GET: קבל רשימת משתמשים ─────────────────────────────────
-    [HttpGet]
-    [Authorize]
-    public IActionResult GetAllUsers()
-    {
-        try
-        {
-            if (!IsCurrentUserAdmin())
-                return Json(new { success = false, error = "אין הרשאה" });
-
-            // ─── קרא משתמשים מ-UserService ───
-            var users = _userService.GetAllUsers();
-            
-            return Json(new
-            {
-                success = true,
-                users = users.Select(u => new
-                {
-                    username    = u.Username,
-                    displayName = u.DisplayName ?? u.Username,
-                    role        = u.Role.ToString()     // ← המרה ל-string
-                }).OrderBy(u => u.displayName).ToList()
-            });
-        }
-        catch (Exception ex)
-        {
-            return Json(new { success = false, error = ex.Message });
-        }
-    }
-
     // ─── טען הרשאות ─────────────────────────────────────────────
     private CatalogPermissions LoadPermissions()
     {
