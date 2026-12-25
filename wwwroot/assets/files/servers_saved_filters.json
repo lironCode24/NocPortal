@@ -1,3 +1,32 @@
 ﻿{
-  "Filters": []
+  "Filters": [
+    {
+      "Id": "6ac6ddee281b43f08fe808d2c4d0077b",
+      "Name": "v",
+      "CreatedBy": "admin",
+      "IsGlobal": false,
+      "Filters": {
+        "environment": "all",
+        "isVirtual": "all",
+        "systemStatus": "all",
+        "isHealthy": "all",
+        "department": "all",
+        "team": "all",
+        "os": "all",
+        "bigfixStatus": "all",
+        "systemName": "\u05DE\u05E2\u05E8\u05DB\u05D5\u05EA \u05D0\u05D9\u05EA\u05D5\u05E8 \u05DE\u05D5\u05D8\u05D1\u05D9\u05DD",
+        "systemManager": "all",
+        "bootType": "all",
+        "domain": "all",
+        "site": "all",
+        "canShutdown": "all",
+        "shutdownStatus": "all",
+        "catalogNumber": "all",
+        "isHidden": "all"
+      },
+      "SearchTerm": "",
+      "CreatedAt": "2026-12-25 17:09:00",
+      "UpdatedAt": "2026-12-25 17:12:30"
+    }
+  ]
 }

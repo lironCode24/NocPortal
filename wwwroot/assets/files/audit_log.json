@@ -438,5 +438,27 @@
     "IpAddress": "::1",
     "Details": "יציאה מהמערכת",
     "Success": true
+  },
+  {
+    "Id": "fbd667da-0b30-467a-a8fd-e11511eeabf0",
+    "Timestamp": "2026-12-25T15:06:52.5559483Z",
+    "EventType": "LOGOUT",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "יציאה מהמערכת",
+    "Success": true
+  },
+  {
+    "Id": "043d9f6f-e379-4fdc-acd1-0acd87f7d411",
+    "Timestamp": "2026-12-25T15:06:58.2671945Z",
+    "EventType": "LOGIN",
+    "Username": "admin",
+    "UserId": "admin-default-001",
+    "PerformedBy": "",
+    "IpAddress": "::1",
+    "Details": "כניסה מוצלחת | Role: Admin",
+    "Success": true
   }
 ]

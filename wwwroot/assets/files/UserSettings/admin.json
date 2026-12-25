@@ -2548,6 +2548,7 @@
     "systemManager": "all",
     "bootType": "all",
     "domain": "all",
+    "site": "all",
     "canShutdown": "all",
     "shutdownStatus": "all",
     "catalogNumber": "all",

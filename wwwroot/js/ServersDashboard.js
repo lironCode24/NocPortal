@@ -19,6 +19,7 @@ class ServersDashboard {
             systemManager: 'all',
             bootType: 'all',
             domain: 'all',
+            site: 'all',
             canShutdown: 'all',
             shutdownStatus: 'all',
             catalogNumber: 'all',
@@ -19703,6 +19704,104 @@ async _saveAdminColDefs(modalEl) {
             border-top: 1px solid #2a2a4e;
             justify-content: flex-end;
         }
+        #srvSavedFiltersModal .srv-saved-filters-content {
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-save-row {
+            display: flex;
+            gap: 8px;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-save-row .srv-edit-input {
+            flex: 1;
+            min-width: 0;
+        }
+        #srvSavedFiltersModal #srvSavedFiltersList {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            max-height: 50vh;
+            overflow-y: auto;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-row {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto auto;
+            align-items: center;
+            gap: 8px;
+            padding: 8px;
+            background: #252535;
+            border: 1px solid #3a3a5a;
+            border-radius: 8px;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-row button {
+            min-height: 34px;
+            border-radius: 6px;
+            font: inherit;
+            cursor: pointer;
+            transition: background 0.2s, border-color 0.2s, color 0.2s;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-apply {
+            padding: 7px 10px;
+            background: rgba(99,102,241,0.12);
+            border: 1px solid rgba(99,102,241,0.3);
+            color: #c7d2fe;
+            text-align: right;
+            overflow-wrap: anywhere;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-apply:hover {
+            background: rgba(99,102,241,0.24);
+            border-color: rgba(99,102,241,0.55);
+        }
+        #srvSavedFiltersModal .srv-saved-filter-update {
+            padding: 6px 10px;
+            background: rgba(59,130,246,0.12);
+            border: 1px solid rgba(59,130,246,0.3);
+            color: #93c5fd;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-update:hover {
+            background: rgba(59,130,246,0.24);
+        }
+        #srvSavedFiltersModal .srv-saved-filter-delete {
+            padding: 6px 10px;
+            background: rgba(239,68,68,0.1);
+            border: 1px solid rgba(239,68,68,0.3);
+            color: #fca5a5;
+        }
+        #srvSavedFiltersModal .srv-saved-filter-delete:hover {
+            background: rgba(239,68,68,0.2);
+        }
+        #srvSavedFiltersModal #srvSavedFilterSaveBtn {
+            padding: 7px 12px;
+            background: #4f46e5;
+            border: 1px solid #6366f1;
+            border-radius: 6px;
+            color: #fff;
+            font: inherit;
+            white-space: nowrap;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        #srvSavedFiltersModal #srvSavedFilterSaveBtn:hover {
+            background: #4338ca;
+        }
+        #srvSavedFiltersModal .srv-saved-filters-empty {
+            padding: 10px;
+            color: #a1a1aa;
+            text-align: center;
+        }
+        @media (max-width: 480px) {
+            #srvSavedFiltersModal .srv-saved-filter-row {
+                grid-template-columns: minmax(0, 1fr) auto;
+            }
+            #srvSavedFiltersModal .srv-saved-filter-apply {
+                grid-column: 1 / -1;
+            }
+            #srvSavedFiltersModal .srv-saved-filter-save-row {
+                flex-direction: column;
+            }
+        }
 
         /* ══ Info Grid במודל ══ */
         .srv-modal-info-grid {
@@ -23043,6 +23142,47 @@ async _saveAdminColDefs(modalEl) {
         [data-theme="light"] .srv-modal-footer {
             border-top: 1px solid #eee;
             background: #f9f9f9;
+        }
+
+        [data-theme="light"] #srvSavedFiltersModal .srv-modal-title {
+            color: #1f2937;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-modal-title i {
+            color: #4f46e5;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-modal-close {
+            color: #6b7280;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-row {
+            background: #f8f9fc;
+            border-color: #d8dbea;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-apply {
+            background: rgba(99,102,241,0.07);
+            border-color: rgba(99,102,241,0.25);
+            color: #4338ca;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-apply:hover {
+            background: rgba(99,102,241,0.14);
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-update {
+            background: rgba(59,130,246,0.08);
+            border-color: rgba(59,130,246,0.25);
+            color: #1d4ed8;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-update:hover {
+            background: rgba(59,130,246,0.16);
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-delete {
+            background: rgba(239,68,68,0.06);
+            border-color: rgba(239,68,68,0.22);
+            color: #b91c1c;
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filter-delete:hover {
+            background: rgba(239,68,68,0.14);
+        }
+        [data-theme="light"] #srvSavedFiltersModal .srv-saved-filters-empty {
+            color: #6b7280;
         }
 
         [data-theme="light"] .srv-edit-input {
@@ -31813,7 +31953,7 @@ async _saveAdminColDefs(modalEl) {
                 ${guest ? '' : `
                 <button class="srv-saved-filter-update" data-id="${this.escHtml(f.id)}" title="עדכן מהפילטר הנוכחי">עדכן</button>
                 <button class="srv-saved-filter-delete" data-id="${this.escHtml(f.id)}" title="מחק">מחק</button>`}
-            </div>`).join('') || '<div style="color:#888;padding:8px">אין פילטרים שמורים</div>';
+            </div>`).join('') || '<div class="srv-saved-filters-empty">אין פילטרים שמורים</div>';
 
         modal.innerHTML = `
         <div class="srv-modal" style="max-width:520px;width:95%">
@@ -31821,9 +31961,9 @@ async _saveAdminColDefs(modalEl) {
                 <h3 class="srv-modal-title"><i class="fas fa-bookmark"></i> פילטרים שמורים</h3>
                 <button class="srv-modal-close" id="srvSavedFiltersClose">&times;</button>
             </div>
-            <div style="padding:16px;display:flex;flex-direction:column;gap:10px">
+            <div class="srv-saved-filters-content">
                 ${guest ? '<div style="color:#f59e0b">משתמש אורח לא יכול לשמור פילטרים.</div>' : `
-                <div style="display:flex;gap:8px">
+                <div class="srv-saved-filter-save-row">
                     <input id="srvSavedFilterName" class="srv-edit-input" placeholder="שם הפילטר"/>
                     <button id="srvSavedFilterSaveBtn" class="srv-btn">שמור נוכחי</button>
                 </div>`}
@@ -31930,11 +32070,17 @@ async _saveAdminColDefs(modalEl) {
         if (!filter) return;
         const incoming = filter.filters || {};
         Object.keys(this.filters).forEach(key => {
-            if (incoming[key] !== undefined) {
-                this.filters[key] = Array.isArray(incoming[key]) ? new Set(incoming[key]) : incoming[key];
-            }
+            this.filters[key] = 'all';
+        });
+        Object.entries(incoming).forEach(([key, value]) => {
+            if (!Object.prototype.hasOwnProperty.call(this.filters, key)) return;
+            this.filters[key] = Array.isArray(value) ? new Set(value) : value;
         });
         this.searchTerm = filter.searchTerm || '';
+        const searchInput = document.getElementById('srvSearch');
+        if (searchInput) searchInput.value = this.searchTerm;
+        const clearSearchBtn = document.getElementById('srvClearSearch');
+        if (clearSearchBtn) clearSearchBtn.style.display = this.searchTerm ? 'flex' : 'none';
         this._activeSavedFilterId = id;
         this._savePreferences();
         this.applyFiltersAndSort();
